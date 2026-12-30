@@ -12,23 +12,28 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  CARGO_BUILD_JOBS: '1'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_RELEASE_LTO: thin
+
 jobs:
-  windows:
+  workspace-tests:
+    name: Windows workspace tests
     runs-on: windows-2025
     timeout-minutes: 120
-    defaults:
-      run:
-        shell: pwsh
-    env:
-      CARGO_BUILD_JOBS: '1'
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_RELEASE_LTO: thin
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - &checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
 
-      - name: Set up Rust 1.99 and build toolchain
+      - &toolchain
+        name: Set up Rust 1.99 and build toolchain
         run: |
           rustup toolchain install 1.99.0-x86_64-pc-windows-msvc --profile minimal
           if ($LASTEXITCODE) { throw 'Rust installation failed' }
@@ -46,7 +51,8 @@ jobs:
           $vars | Where-Object { $_ -match '^(LIB|INCLUDE)=' } | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           if (-not ($vars -match '^LIB=') -or -not ($vars -match '^INCLUDE=')) { throw 'MSVC environment is incomplete' }
 
-      - name: Fetch and verify native test runtimes
+      - &pdfium
+        name: Fetch and verify PDFium
         run: |
           # Keep DLL versions/hashes synchronized with third_party_licenses/PROVENANCE.md.
           $runtime = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'mtt-runtime')).FullName
@@ -65,6 +71,9 @@ jobs:
           }
           "PDFIUM_DYNAMIC_LIB_PATH=$pdfBin" >> $env:GITHUB_ENV
 
+      - name: Fetch and verify libmpv for testing
+        run: |
+          $runtime = Join-Path $env:RUNNER_TEMP 'mtt-runtime'
           $mpvFile = 'mpv-dev-x86_64-20260419-git-06f4ce7.7z'
           $mpvArchive = Join-Path $runtime $mpvFile
           $mpvUrl = "https://downloads.sourceforge.net/project/mpv-player-windows/libmpv/$mpvFile"
@@ -96,10 +105,17 @@ jobs:
           cargo +1.99.0-x86_64-pc-windows-msvc test --locked --workspace
           if ($LASTEXITCODE) { throw 'Workspace tests failed' }
 
+  release-build:
+    name: Windows release build (test artifact)
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - *checkout
+      - *toolchain
+      - *pdfium
+
       - name: Build x64 release
         run: |
-          # Debug and release together can exceed the standard runner's available disk.
-          Remove-Item -LiteralPath 'target\debug' -Recurse -Force
           cargo +1.99.0-x86_64-pc-windows-msvc build --locked --workspace --release
           if ($LASTEXITCODE) { throw 'Release build failed' }
 
