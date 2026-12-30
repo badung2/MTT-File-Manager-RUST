@@ -49,7 +49,7 @@ fn probe_native_alloc(atlas:&mut TextureAtlas,metrics:&StyledMetrics,glyph_id:Gl
 '''
 f.write_text(s,encoding="utf-8")
 mod=dst/"src"/"text"/"mod.rs"
-mod.write_text(mod.read_text()+"\npub use font::{NativeGlyphMask,NativeGlyphRasterizer,install_native_glyph_rasterizer};\n",encoding="utf-8")
-toml=folder/"Cargo.toml"; t=toml.read_text()
+mod.write_text(mod.read_text(encoding="utf-8")+"\npub use font::{NativeGlyphMask,NativeGlyphRasterizer,install_native_glyph_rasterizer};\n",encoding="utf-8")
+toml=folder/"Cargo.toml"; t=toml.read_text(encoding="utf-8")
 if "[patch.crates-io]" not in t:
-    toml.write_text(t+'\n[patch.crates-io]\nepaint={path=".work/epaint"}\n')
+    toml.write_text(t+'\n[patch.crates-io]\nepaint={path=".work/epaint"}\n',encoding='utf-8')
