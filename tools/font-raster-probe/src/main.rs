@@ -1,3 +1,10 @@
+mod fixed_fork {
+    mod egui {
+        pub use epaint::text::{FontData, FontTweak};
+        pub use epaint;
+    }
+    include!("fixed_fork_functions.rs");
+}
 use epaint::{Color32, FontColorTransferFunction, FontId, TextOptions};
 use epaint::text::{FontData, FontDefinitions, FontFamily, Fonts, FontTweak, HintingTarget, SmoothHinting};
 use std::{fs, io::{self, Write}, path::Path, sync::Arc};
@@ -19,7 +26,7 @@ fn main() {
         ("standard", true, false, true, true, 0.85, false),
         ("vertical-only", true, true, true, true, 0.85, false),
         ("unhinted", false, false, false, false, 0.85, false),
-        ("neutral-gamma", true, false, false, false, 1.0, false),
+        ("fixed-source", true, false, true, true, 0.85, false),
         ("segoe-grid", true, false, false, false, 0.85, true),
     ] {
         let mut defs = FontDefinitions::default();
@@ -41,6 +48,14 @@ fn main() {
             subpixel_binning: Some(false),
             ..Default::default()
         })));
+        if name == "fixed-source" {
+            let fixed = fixed_fork::with_hinting(FontData::from_owned(malgun.clone()), false, true);
+            for label in ["Malgun Gothic", "맑은 고딕"] {
+                let selected = fixed_fork::hinted_font(malgun.clone(), 0, label);
+                assert_eq!(selected.tweak, fixed.tweak);
+            }
+            defs.font_data.insert("win-ko".into(), Arc::new(fixed));
+        }
         defs.families.get_mut(&FontFamily::Proportional).unwrap()
             .splice(0..0, ["win-latin".into(), "win-ko".into()]);
         let mut fonts = Fonts::new(TextOptions {

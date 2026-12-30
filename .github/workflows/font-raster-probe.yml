@@ -16,16 +16,34 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-      - name: Render native Windows typography reference
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 7f0838cdd86812e08b1e0cf600b08365b8e87831
+          path: font-fix
+          persist-credentials: false
+      - name: Render the committed fork code and compare glyph masks
         run: |
+          rustup toolchain install 1.99.0-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
           $fonts = Join-Path $env:WINDIR 'Fonts'
           if (-not (Test-Path (Join-Path $fonts 'malgun.ttf'))) {
             Add-WindowsCapability -Online -Name 'Language.Fonts.Kore~~~und-KORE~0.0.1.0'
           }
-          powershell.exe -NoProfile -Sta -File native.ps1
-          if ($LASTEXITCODE) { throw 'Native typography reference failed' }
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: font-native-comparison
-          path: tools/font-raster-probe/out-native
-          retention-days: 2
+          @'
+          from pathlib import Path
+          src = Path("../../font-fix/src/ui/fonts.rs").read_text(encoding="utf-8")
+          start = src.index("fn hinted_font")
+          end = src.index(chr(10) + "enum FontBytes", start)
+          result = src[start:end].replace("fn hinted_font", "pub fn hinted_font", 1).replace("fn with_hinting", "pub fn with_hinting", 1)
+          Path("src/fixed_fork_functions.rs").write_text(result, encoding="utf-8")
+          '@ | python -
+          if ($LASTEXITCODE) { throw 'Source extraction failed' }
+          cargo +1.99.0-x86_64-pc-windows-msvc run -- $fonts
+          if ($LASTEXITCODE) { throw 'Font raster comparison failed' }
+          foreach ($dpi in '1', '1.25', '1.5') {
+            $expected = (Get-FileHash -LiteralPath "out/standard-$dpi.bmp").Hash
+            $actual = (Get-FileHash -LiteralPath "out/fixed-source-$dpi.bmp").Hash
+            $old = (Get-FileHash -LiteralPath "out/shipped-$dpi.bmp").Hash
+            if (($expected -ne $actual) -or ($actual -eq $old)) { throw "Unexpected glyph masks at $dpi DPI scale" }
+            Write-Host "Committed font source: identical to selected A/B candidate, changed from baseline (DPI scale $dpi)."
+          }
