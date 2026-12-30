@@ -1,0 +1,41 @@
+name: Verify exact-pixel Graphics Capture of the MTT window
+on:
+  push:
+    branches: [font-wgc-smoke]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  validate:
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: 18224400168
+          run-id: 52700853710
+          github-token: ${{ github.token }}
+          path: native-app-baseline
+      - name: Build Windows.Graphics.Capture helper with the runner SDK
+        run: ./tools/wgc/build-windows.ps1 -OutputDirectory wgc-tools
+      - name: Capture only MTT's own surface
+        run: |
+          $fonts = Join-Path $env:WINDIR 'Fonts'
+          if (-not (Test-Path (Join-Path $fonts 'malgun.ttf'))) {
+            Add-WindowsCapability -Online -Name 'Language.Fonts.Kore~~~und-KORE~0.0.1.0'
+          }
+          powershell.exe -NoProfile -Sta -File tools/wgc/capture-mtt.ps1 -Baseline native-app-baseline -Candidate native-app-baseline -CaptureHelper wgc-tools/mtt-window-capture.exe
+          if ($LASTEXITCODE) { throw "MTT screenshot harness exit code: $LASTEXITCODE" }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: MTT-real-window-96dpi
+          path: native-ui-captures/
+          if-no-files-found: warn
+          retention-days: 7
