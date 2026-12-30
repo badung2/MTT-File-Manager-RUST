@@ -29,10 +29,20 @@ jobs:
               [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
               [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point p);
               [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h,uint f);
+              [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
+              [DllImport("user32.dll")] static extern void keybd_event(byte key,byte scan,uint flags,UIntPtr extra);
+              public static void ShowDesktop() {
+                  keybd_event(0x5b,0,0,UIntPtr.Zero); keybd_event(0x44,0,0,UIntPtr.Zero);
+                  keybd_event(0x44,0,2,UIntPtr.Zero); keybd_event(0x5b,0,2,UIntPtr.Zero);
+                  Thread.Sleep(700);
+              }
               [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
               [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint x,uint y,int d,UIntPtr e);
               public static bool IsTaskbarPoint(IntPtr tray,int x,int y) {
-                  return GetAncestor(WindowFromPoint(new Point{X=x,Y=y}),2)==tray;
+                  var hit=GetAncestor(WindowFromPoint(new Point{X=x,Y=y}),2);
+                  uint wanted, observed; GetWindowThreadProcessId(tray,out wanted); GetWindowThreadProcessId(hit,out observed);
+                  Console.WriteLine("Taskbar hit test: point={0},{1}; shell PID={2}; hit PID={3}",x,y,wanted,observed);
+                  return wanted!=0 && observed==wanted;
               }
               public static void Click(int x,int y,bool right) {
                   if(!SetCursorPos(x,y)) throw new InvalidOperationException("Cursor move failed");
@@ -55,6 +65,7 @@ jobs:
           if (Get-Process -Name Taskmgr -ErrorAction SilentlyContinue) {
               throw 'Expected no existing Task Manager process on this disposable runner.'
           }
+          [StockTaskbarProbe]::ShowDesktop()
           $tray=[StockTaskbarProbe]::FindWindow('Shell_TrayWnd',$null)
           if ($tray -eq [IntPtr]::Zero -or -not [StockTaskbarProbe]::IsWindowVisible($tray)) {
               throw 'The hosted runner has no visible desktop taskbar.'
