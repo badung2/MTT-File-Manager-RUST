@@ -43,15 +43,16 @@ impl<'a> Group<'a> {
             );
         }
         ui.add_space(SPACE_SM);
+        let fill = theme::effects::overlay(ui.ctx(), colors.card);
         let inner = egui::Frame::new()
-            .fill(theme::effects::overlay(ui.ctx(), colors.card))
+            .fill(fill)
             .stroke(egui::Stroke::new(1.0, colors.card_border))
             .corner_radius(CARD_RADIUS)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 0.0;
                 use_card_control_colors(ui, &colors);
-                add_rows(&mut Card { ui, rows: 0 })
+                crate::ui::fonts::native::with_background(fill, || add_rows(&mut Card { ui, rows: 0 }))
             })
             .inner;
         ui.add_space(SPACE_XL);

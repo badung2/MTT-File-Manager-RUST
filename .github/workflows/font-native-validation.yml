@@ -1,0 +1,29 @@
+name: Validate native font rendering integration
+on:
+  push:
+    branches: [font-native-integration]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Test the actual Rust-to-Windows paint adapter
+        run: |
+          rustup toolchain install 1.99.0-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          $fonts = Join-Path $env:WINDIR 'Fonts'
+          if (-not (Test-Path (Join-Path $fonts 'malgun.ttf'))) {
+            Add-WindowsCapability -Online -Name 'Language.Fonts.Kore~~~und-KORE~0.0.1.0'
+          }
+          Copy-Item src/ui/fonts/native.rs tools/native-font-check/src/fonts/
+          Copy-Item src/ui/fonts/native tools/native-font-check/src/fonts/ -Recurse
+          cargo +1.99.0-x86_64-pc-windows-msvc test --manifest-path tools/native-font-check/Cargo.toml -- --nocapture
+          if ($LASTEXITCODE) { throw 'Windows native paint adapter tests failed' }

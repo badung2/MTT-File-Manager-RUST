@@ -12,7 +12,7 @@ pub(crate) fn remember(ctx: &egui::Context, enabled: bool) {
     ctx.request_repaint();
 }
 
-fn row_color(ctx: &egui::Context, row: usize) -> Option<Color32> {
+pub(crate) fn row_color(ctx: &egui::Context, row: usize) -> Option<Color32> {
     let enabled = ctx
         .data(|data| data.get_temp::<bool>(egui::Id::new(PREFERENCE_KEY)))
         .unwrap_or(false);

@@ -241,8 +241,16 @@ pub(super) fn render_list_item(
             crate::ui::theme::secondary_text_color(ui.ctx())
         }
         .gamma_multiply(opacity);
+        // Subpixel text needs the exact opaque backing. Stripes and drop
+        // effects overlay the panel, so those rows use native grayscale.
+        let uniform_backing = !selected
+            && !hovered
+            && !focused
+            && !candidate
+            && !target
+            && crate::ui::list_stripes::row_color(ui.ctx(), stripe_row).is_none();
         let icon = super::name_cell::render(
-            ui, i, item, rect, col_widths, ctx, ops, &response, text_color, opacity,
+            ui, i, item, rect, col_widths, ctx, ops, &response, text_color, opacity, uniform_backing,
         );
         // The card is drawn on the tooltip layer; it runs after the row so it
         // can reuse the icon the row just drew.

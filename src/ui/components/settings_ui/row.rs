@@ -207,21 +207,25 @@ impl<'a> SettingRow<'a> {
         ui.add_enabled_ui(self.enabled, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = SPACE_SM;
-                ui.label(
+                crate::ui::fonts::native::static_label(
+                    ui,
                     RichText::new(self.title)
                         .size(ROW_TITLE_SIZE)
                         .strong()
                         .color(colors.text),
+                    self.badges.is_empty(),
                 );
                 for &kind in &self.badges {
                     badge(ui, kind);
                 }
             });
             if let Some(description) = self.description {
-                ui.label(
+                crate::ui::fonts::native::static_label(
+                    ui,
                     RichText::new(description)
                         .size(ROW_DESCRIPTION_SIZE)
                         .color(colors.secondary),
+                    true,
                 );
             }
         });

@@ -5,6 +5,17 @@ fn main() {
     // default. Reserve address space, not committed RAM, for debug builds only.
     // Keep the event loop on the main thread and leave release builds unchanged.
     if std::env::var("TARGET").is_ok_and(|target| target.ends_with("-windows-msvc")) {
+        let source = "src/ui/fonts/native/directwrite.cpp";
+        println!("cargo:rerun-if-changed={source}");
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .flag("/utf-8")
+            .file(source)
+            .compile("mtt_native_text");
+        for library in ["dwrite", "d2d1", "windowscodecs", "ole32", "user32"] {
+            println!("cargo:rustc-link-lib={library}");
+        }
         if std::env::var("PROFILE").as_deref() == Ok("debug") {
             println!("cargo:rustc-link-arg-bin=mtt-file-manager=/STACK:8388608");
         }

@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 
 mod catalog;
 pub(crate) mod layout;
+pub(crate) mod native;
 #[cfg(windows)]
 mod registry;
 pub(crate) mod selection;
