@@ -1,0 +1,27 @@
+name: Isolated Argus input and lifecycle probe
+on:
+  push:
+    branches: [probe/argus-embed]
+    paths: [.github/workflows/probe-argus-input-lifecycle.yml, .github/probes/argus-input-lifecycle.ps1]
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/probe/argus-embed'
+    runs-on: windows-2025
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Run the official portable build with two synthetic profiles
+        shell: powershell
+        run: ./.github/probes/argus-input-lifecycle.ps1
+      - name: Upload cropped screenshots only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: probe-x64-input-and-lifecycle
+          path: ${{ runner.temp }}/argus-artifacts-matched/*.png
+          if-no-files-found: ignore
+          retention-days: 1
