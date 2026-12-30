@@ -1,0 +1,54 @@
+name: Verify stable actual desktop captures from the built release
+on:
+  push:
+    branches: [integrated-capture-refresh]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  search-tag-captures:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - &checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - &release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: 18256346486
+          run-id: 52777120609
+          github-token: ${{ github.token }}
+          path: tested-release
+      - name: Verify exact search queries and stable visible captures
+        run: |
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/search-smoke-windows.ps1 -Candidate tested-release
+          if ($LASTEXITCODE) { throw 'Stable search/tag UI proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: MTT-stable-local-search-tag-UI
+          path: local-search-ui-captures/
+          if-no-files-found: warn
+          retention-days: 7
+  native-theme-captures:
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *release
+      - name: Verify stable light and dark app and settings render
+        run: |
+          powershell.exe -NoProfile -Sta -File tools/native-font-check/capture-mtt.ps1 -Candidate tested-release -CandidateOnly
+          if ($LASTEXITCODE) { throw 'Stable light/dark proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: MTT-stable-theme-UI
+          path: native-ui-captures/
+          if-no-files-found: warn
+          retention-days: 7
