@@ -1,3 +1,4 @@
+// Modified in the Korean Windows fork: system typography and Korean fallback.
 //! Windows system-font loading shared by the main window and the standalone
 //! viewer subprocesses.
 //!
@@ -27,25 +28,21 @@ pub(crate) fn apply_text_contrast(ctx: &egui::Context) {
     });
 }
 
-fn hinted_font(data: Vec<u8>, index: u32) -> egui::FontData {
-    with_hinting(egui::FontData::from_owned(data), index)
-}
-
-fn with_hinting(data: egui::FontData, index: u32) -> egui::FontData {
-    let mut font = data.tweak(egui::FontTweak {
+fn with_hinting(data: egui::FontData, is_segoe: bool) -> egui::FontData {
+    // Preserve Segoe's designed advance widths instead of rounding the
+    // spacing of each Latin glyph to full pixels at small UI sizes.
+    data.tweak(egui::FontTweak {
         hinting: Some(true),
         hinting_target: egui::epaint::text::HintingTarget::Smooth(
             egui::epaint::text::SmoothHinting {
                 light: false,
                 symmetric_rendering: false,
-                preserve_linear_metrics: false,
+                preserve_linear_metrics: is_segoe,
             },
         ),
-        subpixel_binning: Some(false),
+        subpixel_binning: Some(is_segoe),
         ..Default::default()
-    });
-    font.index = index;
-    font
+    })
 }
 
 enum FontBytes {
@@ -107,16 +104,21 @@ impl Fallback {
         }
     }
 
+    fn is_ui_segoe(&self) -> bool {
+        matches!(self.key, "segoe_ui_variable" | "segoe_ui")
+    }
+
     fn shared(&'static self, dir: &std::path::Path) -> Option<egui::FontData> {
         let bytes = self
             .bytes
             .get_or_init(|| FontBytes::load(&dir.join(self.file)));
         let data = egui::FontData::from_static(bytes.as_ref()?.as_slice());
-        Some(with_hinting(data, 0))
+        Some(with_hinting(data, self.is_ui_segoe()))
     }
 }
 
-static SYSTEM_FONTS: [Fallback; 7] = [
+static SYSTEM_FONTS: [Fallback; 8] = [
+    Fallback::new("segoe_ui_variable", "SegUIVar.ttf"),
     Fallback::new("segoe_ui", "segoeui.ttf"),
     Fallback::new("segoe_ui_symbol", "seguisym.ttf"),
     Fallback::new("ms_yahei", "msyh.ttc"),
@@ -126,103 +128,114 @@ static SYSTEM_FONTS: [Fallback; 7] = [
     Fallback::new("malgun", "malgun.ttf"),
 ];
 
-/// Add one small startup fallback only for Chinese UI locales. The asynchronous
-/// loader still replaces this with the full system font catalog.
-pub(crate) fn install_startup_chinese_font(fonts: &mut egui::FontDefinitions, language: &str) {
-    if !language
+fn locale_is(locale: &str, primary: &str) -> bool {
+    locale
         .split('-')
         .next()
-        .is_some_and(|language| language.eq_ignore_ascii_case("zh"))
-    {
-        return;
-    }
-    let Some(fonts_dir) = std::env::var_os("WINDIR")
-        .map(std::path::PathBuf::from)
-        .map(|windows_dir| windows_dir.join("Fonts"))
-    else {
-        return;
-    };
-    let Some(data) = SYSTEM_FONTS
-        .iter()
-        .find(|face| face.key == "ms_yahei")
-        .and_then(|face| face.shared(&fonts_dir))
-    else {
-        return;
-    };
-
-    let key = "startup_chinese_fallback".to_owned();
-    fonts
-        .font_data
-        .insert(key.clone(), std::sync::Arc::new(data));
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        if let Some(fallbacks) = fonts.families.get_mut(&family) {
-            if !fallbacks.contains(&key) {
-                fallbacks.push(key.clone());
-            }
-        }
-    }
+        .is_some_and(|language| language.eq_ignore_ascii_case(primary))
 }
 
-/// Loads the Windows system fonts into `fonts` and registers them as fallbacks
-/// in the proportional and monospace families.
-///
-/// Adds Segoe UI / Segoe UI Symbol plus one font per major CJK locale, so
-/// Simplified Chinese, Traditional Chinese, Japanese, and Korean render.
-/// Best-effort: missing files are skipped, and `fonts` is left untouched when
-/// the Windows font directory cannot be resolved.
+fn prefer_korean_fonts(locale: &str) -> bool {
+    // Explicit Chinese/Japanese choices must retain their own Han glyphs.
+    if locale_is(locale, "zh") || locale_is(locale, "ja") {
+        return false;
+    }
+    #[cfg(windows)]
+    if crate::infrastructure::windows::installer_language::uses_korean_ui() {
+        return true;
+    }
+    locale_is(locale, "ko")
+}
+
+/// Load the primary Windows face and the appropriate CJK fallback for the
+/// first frame. The asynchronous loader adds the rest of the system catalog.
+pub(crate) fn install_startup_system_fonts(fonts: &mut egui::FontDefinitions, language: &str) {
+    install_fallbacks(fonts, true, Some(language));
+}
+
+/// Loads Windows user-interface faces into the proportional and monospace
+/// families. Best-effort: missing files are skipped, including Segoe UI
+/// Variable on older Windows versions. No fonts are distributed by the app.
 pub fn install_system_fonts(fonts: &mut egui::FontDefinitions) {
-    install_fallbacks(fonts, false);
+    install_fallbacks(fonts, false, None);
 }
 
 pub(crate) fn install_manager_fonts(fonts: &mut egui::FontDefinitions) {
-    install_fallbacks(fonts, true);
+    install_fallbacks(fonts, true, None);
 }
 
-fn install_fallbacks(fonts: &mut egui::FontDefinitions, shared: bool) {
+fn install_fallbacks(fonts: &mut egui::FontDefinitions, shared: bool, startup: Option<&str>) {
     let Some(fonts_dir) = std::env::var_os("WINDIR")
         .map(std::path::PathBuf::from)
         .map(|windows_dir| windows_dir.join("Fonts"))
     else {
         return;
     };
-
-    let mut loaded: Vec<String> = Vec::new();
+    let locale = rust_i18n::locale();
+    let prefer_korean = prefer_korean_fonts(startup.unwrap_or(&locale));
+    let mut segoe = Vec::new();
+    let mut fallback: Vec<String> = Vec::new();
     for face in &SYSTEM_FONTS {
-        if face.key == "ms_gothic" && loaded.iter().any(|name| name == "yu_gothic") {
+        if let Some(language) = startup {
+            let first_cjk = (prefer_korean && face.key == "malgun")
+                || (locale_is(language, "zh") && face.key == "ms_yahei");
+            if !face.is_ui_segoe() && !first_cjk {
+                continue;
+            }
+        }
+        if face.key == "ms_gothic" && fallback.iter().any(|name| name == "yu_gothic") {
             continue;
         }
         let font = if shared {
             face.shared(&fonts_dir)
         } else {
-            std::fs::read(fonts_dir.join(face.file))
-                .ok()
-                .map(|data| hinted_font(data, 0))
+            std::fs::read(fonts_dir.join(face.file)).ok().map(|bytes| {
+                with_hinting(egui::FontData::from_owned(bytes), face.is_ui_segoe())
+            })
         };
         if let Some(font) = font {
+            let key = face.key.to_owned();
             fonts
                 .font_data
-                .insert(face.key.to_owned(), std::sync::Arc::new(font));
-            loaded.push(face.key.to_owned());
+                .insert(key.clone(), std::sync::Arc::new(font));
+            if face.is_ui_segoe() {
+                segoe.push(key);
+            } else if prefer_korean && face.key == "malgun" {
+                fallback.insert(0, key);
+            } else {
+                fallback.push(key);
+            }
         }
-    }
-
-    if loaded.is_empty() {
-        return;
     }
 
     if let Some(proportional) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-        if loaded.iter().any(|name| name == "segoe_ui") {
-            proportional.insert(0, "segoe_ui".to_owned());
-        }
-        proportional.extend(
-            loaded
-                .iter()
-                .filter(|name| name.as_str() != "segoe_ui")
-                .cloned(),
-        );
+        proportional.splice(0..0, segoe.iter().cloned());
+        proportional.extend(fallback.iter().cloned());
     }
-
     if let Some(monospace) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-        monospace.extend(loaded.clone());
+        monospace.extend(segoe);
+        monospace.extend(fallback);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn windows_explorer_faces_use_segoe_metrics_and_korean_fallback() {
+        let mut fonts = eframe::egui::FontDefinitions::default();
+        super::install_startup_system_fonts(&mut fonts, "ko-KR");
+        let proportional = &fonts.families[&eframe::egui::FontFamily::Proportional];
+        let primary = if fonts.font_data.contains_key("segoe_ui_variable") {
+            "segoe_ui_variable"
+        } else {
+            "segoe_ui"
+        };
+        assert_eq!(proportional.first().map(String::as_str), Some(primary));
+        assert_eq!(fonts.font_data[primary].tweak.subpixel_binning, Some(true));
+        // On Windows images without the Korean font pack, fallback remains optional.
+        assert_eq!(
+            proportional.iter().any(|name| name == "malgun"),
+            fonts.font_data.contains_key("malgun")
+        );
     }
 }

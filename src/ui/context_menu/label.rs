@@ -1,3 +1,4 @@
+// Modified in the Korean Windows fork: test native shield labels in Korean.
 use super::{egui, ContextMenuItem, ITEM_ICON_SIZE, ITEM_TEXT_FONT_SIZE};
 use crate::ui::icon_loader::elevation_shield;
 
@@ -63,7 +64,7 @@ fn elevated_labels_fit_the_native_shield_after_the_text_in_every_language() {
     let ctx = egui::Context::default();
     let shield = elevation_shield(&ctx).expect("Windows elevation shield");
     let mut icons = SvgIconManager::new();
-    for locale in ["pt-BR", "en", "zh-CN", "ru", "el"] {
+    for locale in ["pt-BR", "en", "zh-CN", "ru", "el", "ko-KR"] {
         for key in ["context_menu.open_terminal", "context_menu.open_cmd"] {
             let plain = ContextMenuItem::new(1, t!(key, locale = locale));
             let full_key = format!("{key}_admin");

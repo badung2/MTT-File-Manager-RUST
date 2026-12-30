@@ -1,3 +1,4 @@
+// Modified in the Korean Windows fork: native default folder artwork.
 //! Custom folder cover composition
 //!
 //! Composes a folder preview by overlaying three layers:
@@ -27,6 +28,19 @@ mod appearance;
 
 #[cfg(test)]
 mod clipping_tests;
+
+/// Windows-supplied default folder artwork, with no stored Microsoft assets.
+pub(crate) fn original_folder_icon() -> Option<(Vec<u8>, u32, u32)> {
+    #[cfg(windows)]
+    {
+        crate::infrastructure::windows::icons::extract_stock_folder_icon(
+            crate::domain::file_entry::IconSize::Jumbo,
+        )
+        .ok()
+    }
+    #[cfg(not(windows))]
+    None
+}
 
 /// Default output width used for the static folder icon.
 pub const DEFAULT_OUTPUT_W: u32 = 256;

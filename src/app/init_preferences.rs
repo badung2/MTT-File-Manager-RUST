@@ -1,3 +1,4 @@
+// Modified in the Korean Windows fork: default to Korean on a Korean Windows installation without a saved or installed language.
 use crate::app::dual_panel::ActivePanel;
 use crate::app::navigation_state::{QuickAccessPlacement, ThemeMode};
 use crate::app::shortcuts::ShortcutBindings;
@@ -241,6 +242,8 @@ impl StartupPreferences {
                 log::warn!("[PREFERENCES] Failed to persist installer language: {error}");
             }
             installer_lang
+        } else if crate::infrastructure::windows::installer_language::uses_korean_ui() {
+            "ko-KR".to_string()
         } else {
             "pt-BR".to_string()
         };

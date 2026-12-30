@@ -1,3 +1,4 @@
+// Modified in the Korean Windows fork: native Explorer window icon.
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
@@ -40,9 +41,16 @@ fn cleanup_eframe_storage(app_id: &str) {
     }
 }
 
-/// Load application icon from embedded pre-sized 256x256 PNG bytes.
-/// PERF: Uses a pre-sized asset to avoid the expensive CatmullRom resize at startup.
+/// Use the installed Explorer icon for the main window. The application
+/// name and the compiled executable keep their own MTT identity.
+/// The embedded PNG fallback is pre-sized to avoid resizing at startup.
 fn load_app_icon() -> Option<egui::IconData> {
+    #[cfg(windows)]
+    if let Ok((rgba, width, height)) =
+        mtt_file_manager::infrastructure::windows::extract_explorer_app_icon()
+    {
+        return Some(egui::IconData { rgba, width, height });
+    }
     match image::load_from_memory(mtt_file_manager::embedded_assets::APP_ICON_256_PNG) {
         Ok(img) => {
             let rgba_image = img.to_rgba8();

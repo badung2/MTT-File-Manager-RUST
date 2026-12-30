@@ -1,3 +1,4 @@
+// Modified in the Korean Windows fork: load the default folder pictogram from Windows.
 //! Work that can run while eframe prepares the main window. Ownership stays
 //! with the launcher across renderer retries until the app creator runs.
 use crate::infrastructure::app_state_db::AppStateDb;
@@ -65,7 +66,8 @@ impl StartupResources {
                 icons: thread::spawn(move || IconDiskCache::new(&base)),
                 composer: thread::spawn(|| {
                     let composer = FolderComposer::try_new()?;
-                    let icon = composer.compose_empty();
+                    let icon = crate::infrastructure::folder_compose::original_folder_icon()
+                        .unwrap_or_else(|| composer.compose_empty());
                     Some((composer, icon))
                 }),
             },

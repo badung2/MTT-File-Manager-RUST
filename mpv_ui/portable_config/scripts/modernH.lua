@@ -1,3 +1,4 @@
+-- Modified in the Korean Windows fork: translate the video controls into Korean.
 local assdraw = require 'mp.assdraw'
 local msg = require 'mp.msg'
 local opt = require 'mp.options'
@@ -253,9 +254,44 @@ local language = {
         rtx_hdr = 'RTX HDR',
         normalizer = 'Normalizator',
         chapter_title_fmt = 'Rozdział: %s',
-	}
+	},
+    ['ko-KR'] = {
+        welcome = '{\\fs24\\1c&H0&\\1c&HFFFFFF&}파일이나 URL을 여기에 놓아 재생하세요.',
+        loading_disc = '{\\fs24\\1c&H0&\\1c&HFFFFFF&}광학 미디어 읽는 중… 몇 초 정도 걸릴 수 있습니다.',
+        on = '켜짐',
+        off = '꺼짐',
+        na = '해당 없음',
+        none = '없음',
+        video = '영상',
+        audio = '오디오',
+        subtitle = '자막',
+        chapters = '챕터',
+        available = '사용 가능한 ',
+        track = ' 트랙:',
+        playlist = '재생 목록',
+        nolist = '재생 목록이 비어 있습니다.',
+        chapter = '챕터',
+        nochapter = '챕터가 없습니다.',
+        open_subtitle = '자막 파일 열기',
+        open_subtitle_short = '자막+',
+        no_audio_tracks = '(오디오 트랙 없음)',
+        no_subtitle_tracks = '(자막 트랙 없음)',
+        no_chapters = '(챕터 없음)',
+        track_fallback = '트랙 %d',
+        chapter_fallback = '챕터 %d',
+        items_label = '%d개 항목',
+        menu_playlist = '재생 목록',
+        menu_audio_tracks = '오디오 트랙',
+        menu_subtitles = '자막',
+        menu_chapters = '챕터',
+        rtx_vsr = 'RTX VSR',
+        rtx_hdr = 'RTX HDR',
+        normalizer = '음량 정규화',
+        chapter_title_fmt = '챕터: %s',
+    },
 }
 local language_alias = {
+    ['ko'] = 'ko-KR',
     ['en'] = 'eng',
     ['eng'] = 'eng',
     ['pt'] = 'pt-BR',

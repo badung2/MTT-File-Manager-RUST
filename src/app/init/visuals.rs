@@ -1,3 +1,4 @@
+// Modified in the Korean Windows fork: load native UI fonts at startup.
 use crate::app::init_workers::{
     font_definitions_with_embedded_icons, spawn_file_icon_cache_gc_worker,
 };
@@ -38,7 +39,7 @@ impl ImageViewerApp {
         spawn_file_icon_cache_gc_worker(icon_disk_cache);
 
         let mut initial_fonts = font_definitions_with_embedded_icons();
-        crate::ui::fonts::install_startup_chinese_font(&mut initial_fonts, language);
+        crate::ui::fonts::install_startup_system_fonts(&mut initial_fonts, language);
         ctx.set_fonts(initial_fonts);
 
         let (pixels, width, height) = custom_folder_icon;

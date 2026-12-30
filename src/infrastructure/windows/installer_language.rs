@@ -1,3 +1,4 @@
+// Modified in the Korean Windows fork: detect Korean Windows display language.
 use windows::{
     core::PCWSTR,
     Win32::System::Registry::{
@@ -5,6 +6,16 @@ use windows::{
         REG_VALUE_TYPE, RRF_RT_REG_SZ,
     },
 };
+
+/// Compare the primary part of the Windows UI LANGID, not the format locale.
+pub(crate) fn uses_korean_ui() -> bool {
+    use windows::Win32::Globalization::GetUserDefaultUILanguage;
+
+    // SAFETY: the Windows function has no parameters and returns a LANGID.
+    const KOREAN: u16 = 0x12;
+    const PRIMARY_LANGID_MASK: u16 = 0x03ff;
+    (unsafe { GetUserDefaultUILanguage() } & PRIMARY_LANGID_MASK) == KOREAN
+}
 
 const INSTALLER_REGISTRY_KEY: &str = "SOFTWARE\\MTT-File-Manager";
 

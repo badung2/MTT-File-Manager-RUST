@@ -1,3 +1,4 @@
+// Modified in the Korean Windows fork: restore the Windows icon when switching to original folder appearance.
 use crate::app::ImageViewerApp;
 use crate::domain::folder_appearance::FolderAppearance;
 use crate::infrastructure::folder_compose::FolderComposer;
@@ -49,22 +50,24 @@ impl ImageViewerApp {
         ctx.request_repaint();
     }
 
-    /// Sets the generic folder textures. The composed Windows-style folder is
+    /// Sets the generic folder textures. The Windows stock or composed folder is
     /// always refreshed, because areas without an icon pack draw it; list
     /// folders then switch to the pack folder when that area uses a pack.
     pub(crate) fn push_folder_icon(&mut self, ctx: &egui::Context) {
-        let composer = match self.folder_appearance {
-            FolderAppearance::Original => FolderComposer::try_new().map(Arc::new),
-            _ => artwork(ctx).composer,
+        let icon = match self.folder_appearance {
+            FolderAppearance::Original => {
+                crate::infrastructure::folder_compose::original_folder_icon()
+                    .or_else(|| FolderComposer::try_new().map(|composer| composer.compose_empty()))
+            }
+            _ => artwork(ctx).composer.map(|composer| composer.compose_empty()),
         };
-        if let Some(composer) = composer {
-            let (pixels, width, height) = composer.compose_empty();
+        if let Some((pixels, width, height)) = icon {
             self.cache_manager
                 .set_folder_icon(ctx, &pixels, width, height);
             self.item_icon_loader
                 .set_folder_icon(ctx, &pixels, width, height);
         } else if let Some(native) = self.item_icon_loader.native_folder_icon().cloned() {
-            // Without the composer, fall back to the last composed folder so a
+            // Without new artwork, fall back to the last loaded folder so a
             // previous pack folder does not stay in the lists.
             self.item_icon_loader.set_folder_texture(native.clone());
             self.cache_manager.folder_icon_texture = Some(native);

@@ -1,3 +1,4 @@
+// Modified in the Korean Windows fork: add Korean to the interface language picker.
 //! Interface language row of the General page.
 
 use crate::ui::components::settings_ui::{self, SettingRow, SettingsIcon};
@@ -11,6 +12,7 @@ pub(super) const LANGUAGES: &[(&str, &str)] = &[
     ("zh-CN", "简体中文"),
     ("ru", "Русский"),
     ("el", "Ελληνικά"),
+    ("ko-KR", "한국어"),
 ];
 
 pub fn render_language_row(ui: &mut egui::Ui) -> bool {
@@ -49,6 +51,19 @@ pub fn render_language_row(ui: &mut egui::Ui) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn korean_locale_is_selectable_and_preserves_interpolation() {
+        assert!(super::LANGUAGES.contains(&("ko-KR", "한국어")));
+        assert_eq!(
+            rust_i18n::t!("settings.appearance", locale = "ko-KR").as_ref(),
+            "모양"
+        );
+        assert_eq!(
+            rust_i18n::t!("status_bar.item_many", locale = "ko-KR", count = 3).as_ref(),
+            "3개 항목"
+        );
+    }
+
     #[test]
     fn chinese_locale_is_embedded_and_translates() {
         assert_eq!(

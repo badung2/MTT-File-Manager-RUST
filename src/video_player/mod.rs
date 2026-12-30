@@ -1,3 +1,4 @@
+// Modified in the Korean Windows fork: keep the video-controller language in step with the Korean app.
 //! Standalone dedicated media player mode (separate process).
 //!
 //! When the user clicks "detach" on the docked player, the main app
@@ -156,6 +157,7 @@ pub(crate) fn current_mpv_osc_language() -> &'static str {
         "pt-BR" | "pt" | "ptbr" => "pt-BR",
         "en" | "eng" | "en-US" => "en",
         "zh-CN" => "zh-CN",
+        "ko" | "ko-KR" => "ko-KR",
         "ru" | "ru-RU" | "rus" => "ru",
         "el" | "ell" | "el-GR" => "el",
         _ => "en",

@@ -1,3 +1,4 @@
+; Modified in the Korean Windows fork: use the installed Explorer icon for MTT shortcuts without changing their targets.
 ; ==========================================================================
 ; MTT File Manager - Inno Setup Script
 ; ==========================================================================
@@ -103,8 +104,8 @@ Source: "{#SrcRoot}\mpv_ui\portable_config\script-opts\*";       DestDir: "{app}
 Source: "{#SrcRoot}\mpv_ui\portable_config\fonts\*";              DestDir: "{app}\mpv_ui\portable_config\fonts"; Flags: ignoreversion recursesubdirs
 
 [Icons]
-Name: "{group}\{#MyAppName}";         Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
-Name: "{autodesktop}\{#MyAppName}";   Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; WorkingDir: "{app}"
+Name: "{group}\{#MyAppName}";         Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{win}\explorer.exe"; IconIndex: 0
+Name: "{autodesktop}\{#MyAppName}";   Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; WorkingDir: "{app}"; IconFilename: "{win}\explorer.exe"; IconIndex: 0
 
 [Run]
 ; (Re)install and start the search indexer Windows service.

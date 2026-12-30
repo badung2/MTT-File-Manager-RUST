@@ -1,3 +1,4 @@
+// Modified in the Korean Windows fork: use Explorer artwork for the tray badge.
 use std::sync::OnceLock;
 use tiny_skia::{IntSize, Pixmap, PixmapPaint, Transform};
 
@@ -23,6 +24,13 @@ pub(super) fn render(count: usize, size: u32) -> Option<Pixmap> {
     static BASE: OnceLock<Option<image::RgbaImage>> = OnceLock::new();
     let base = BASE
         .get_or_init(|| {
+            if let Ok((pixels, width, height)) =
+                crate::infrastructure::windows::extract_explorer_app_icon()
+            {
+                if let Some(icon) = image::RgbaImage::from_raw(width, height, pixels) {
+                    return Some(icon);
+                }
+            }
             image::load_from_memory(crate::embedded_assets::APP_ICON_256_PNG)
                 .ok()
                 .map(|image| image.to_rgba8())
