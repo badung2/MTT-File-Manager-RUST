@@ -126,6 +126,7 @@ try {
             $command += 'try { [IO.File]::WriteAllText('+"'"+$blockedPath+"'"+',""); throw "Unexpected standard-user installation-directory write"; } catch [UnauthorizedAccessException] { }; '
         }
         $command += '(Get-FileHash -LiteralPath '+"'"+$statePath+"'"+' -Algorithm SHA256).Hash | Set-Content -LiteralPath '+"'"+$proofPath+"'"+' -Encoding ASCII'
+        $null = [scriptblock]::Create($command) # Validate syntax before launch.
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
         $check = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Credential $cred -LoadUserProfile -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',$encoded) -PassThru
         if (-not $check.WaitForExit(15000)) { $check.Kill(); throw 'Ordinary-user state verifier timed out.' }
@@ -134,33 +135,7 @@ try {
         }
         $digest=(Get-Content -LiteralPath $proof -Raw).Trim()
         Remove-Item -LiteralPath $proof -Force
-        if ($digest -notmatch '^[A-Fa-f0-9]{64}
-
-    $hmac = Join-Path $cache 'hmac_key.bin'
-    $cacheHash = (Get-FileHash -LiteralPath $hmac).Hash
-    Run-Setup $installer 'upgrade-existing-owned-service' $true
-    Assert-Installed
-    if ((Get-FileHash -LiteralPath $hmac).Hash -ne $cacheHash) { throw 'Upgrade replaced the search cache authentication key.' }
-    if ((Get-UserStateHash $false) -ne $stateHash) { throw 'Upgrade modified the ordinary-user preferences database.' }
-    Write-Host 'Same-version upgrade preserved registered service/cache and ordinary-user state.'
-
-    $uninstall = @(Get-ChildItem -LiteralPath $install -Filter 'unins*.exe' -File)
-    if ($uninstall.Count -ne 1) { throw 'Expected one uninstaller.' }
-    Run-Setup $uninstall[0].FullName 'uninstall' $true
-    if (@(Get-MttServiceRegistration).Count) { throw 'Service remained after uninstall.' }
-    if (Test-Path (Join-Path $install 'mtt-file-manager.exe')) { throw 'App binary remained after uninstall.' }
-    if ((Get-UserStateHash $false) -ne $stateHash -or
-        (Get-FileHash -LiteralPath $hmac).Hash -ne $cacheHash) {
-        throw 'Uninstall destroyed user state or search-cache data.'
-    }
-    Write-Host 'Uninstall removed owned app/service, retained ordinary-user preferences and cache.'
-} finally {
-    if ($app -and -not $app.HasExited) { $app.Kill(); $app.WaitForExit() }
-    # Only delete disposable test fixtures; the VM is discarded after tests.
-    Remove-LocalUser -Name $user
-    Remove-Item -LiteralPath $initial,$target -Recurse -Force
-}
-) { throw 'Invalid ordinary-user state digest.' }
+        if ($digest -notmatch '^[A-Fa-f0-9]{64}$') { throw 'Invalid ordinary-user state digest.' }
         return $digest
     }
     $stateHash = Get-UserStateHash $true

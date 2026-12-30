@@ -26,6 +26,11 @@ jobs:
         run: |
           $matches = @(Get-ChildItem -LiteralPath existing-release -Recurse -Filter mtt-file-manager.exe -File)
           if ($matches.Count -ne 1 -or (Get-FileHash -LiteralPath $matches[0].FullName).Hash -ne '2cf71044c49188908c2f2ae253bb213ab44ce2c515c09aa9ec25f817d72c26af') { throw 'Release artifact identity mismatch.' }
+          foreach ($script in @('installer/search_service_guard.ps1','installer/package-release.ps1','installer/tests/smoke-installed.ps1','installer/tests/search-installed-ui.ps1')) {
+            $tokens = $null; $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script),[ref]$tokens,[ref]$errors)
+            if ($errors.Count) { throw "$script syntax errors: $($errors | Out-String)" }
+          }
           ./installer/tests/test_index_cache.ps1
           ./installer/package-release.ps1 -ReleaseDirectory $matches[0].Directory.FullName -OutputDirectory installer-output
       - name: Test installation and removal on a clean VM
