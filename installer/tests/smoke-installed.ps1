@@ -111,15 +111,37 @@ try {
     $profile = Get-CimInstance Win32_UserProfile | Where-Object SID -eq $account.SID.Value | Select-Object -First 1
     if (-not $profile) { throw 'Standard-user profile was not loaded.' }
     $userState = Join-Path $profile.LocalPath 'AppData\Local\MTT-File-Manager\state\app_state.db'
-    if (-not (Test-Path -LiteralPath $userState)) { throw 'Standard-user application state was not created.' }
-    $stateHash = (Get-FileHash -LiteralPath $userState).Hash
+    # The app intentionally protects its per-user DB. Hash it as that exact
+    # ordinary user rather than reading or changing another user's ACL.
+    & icacls.exe $initial /grant ('*'+$account.SID.Value+':(OI)(CI)M') | Out-Null
+    if ($LASTEXITCODE) { throw 'Could not permit write-back to synthetic fixture only.' }
+
+    function Get-UserStateHash([bool]$CheckInstallPermissions) {
+        $proof = Join-Path $initial ('state-proof-'+[guid]::NewGuid().ToString('N')+'.txt')
+        $statePath = $userState.Replace("'","''")
+        $proofPath = $proof.Replace("'","''")
+        $blockedPath = (Join-Path $install ('unauthorized-fixture-'+[guid]::NewGuid().ToString('N')+'.txt')).Replace("'","''")
+        $command = '$ErrorActionPreference = "Stop"; '
+        if ($CheckInstallPermissions) {
+            $command += 'try { [IO.File]::WriteAllText('+"'"+$blockedPath+"'"+',""); throw "Unexpected standard-user installation-directory write"; } catch [UnauthorizedAccessException] { }; '
+        }
+        $command += '(Get-FileHash -LiteralPath '+"'"+$statePath+"'"+' -Algorithm SHA256).Hash | Set-Content -LiteralPath '+"'"+$proofPath+"'"+' -Encoding ASCII'
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+        $check = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Credential $cred -LoadUserProfile -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',$encoded) -PassThru
+        if (-not $check.WaitForExit(15000)) { $check.Kill(); throw 'Ordinary-user state verifier timed out.' }
+        if ($check.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $proof)) {
+            throw 'Ordinary-user state or protected installation ACL validation failed.'
+        }
+        $digest=(Get-Content -LiteralPath $proof -Raw).Trim()
+        Remove-Item -LiteralPath $proof -Force
+        if ($digest -notmatch '^[A-Fa-f0-9]{64}
 
     $hmac = Join-Path $cache 'hmac_key.bin'
     $cacheHash = (Get-FileHash -LiteralPath $hmac).Hash
     Run-Setup $installer 'upgrade-existing-owned-service' $true
     Assert-Installed
     if ((Get-FileHash -LiteralPath $hmac).Hash -ne $cacheHash) { throw 'Upgrade replaced the search cache authentication key.' }
-    if ((Get-FileHash -LiteralPath $userState).Hash -ne $stateHash) { throw 'Upgrade modified the ordinary-user preferences database.' }
+    if ((Get-UserStateHash $false) -ne $stateHash) { throw 'Upgrade modified the ordinary-user preferences database.' }
     Write-Host 'Same-version upgrade preserved registered service/cache and ordinary-user state.'
 
     $uninstall = @(Get-ChildItem -LiteralPath $install -Filter 'unins*.exe' -File)
@@ -127,7 +149,37 @@ try {
     Run-Setup $uninstall[0].FullName 'uninstall' $true
     if (@(Get-MttServiceRegistration).Count) { throw 'Service remained after uninstall.' }
     if (Test-Path (Join-Path $install 'mtt-file-manager.exe')) { throw 'App binary remained after uninstall.' }
-    if ((Get-FileHash -LiteralPath $userState).Hash -ne $stateHash -or
+    if ((Get-UserStateHash $false) -ne $stateHash -or
+        (Get-FileHash -LiteralPath $hmac).Hash -ne $cacheHash) {
+        throw 'Uninstall destroyed user state or search-cache data.'
+    }
+    Write-Host 'Uninstall removed owned app/service, retained ordinary-user preferences and cache.'
+} finally {
+    if ($app -and -not $app.HasExited) { $app.Kill(); $app.WaitForExit() }
+    # Only delete disposable test fixtures; the VM is discarded after tests.
+    Remove-LocalUser -Name $user
+    Remove-Item -LiteralPath $initial,$target -Recurse -Force
+}
+) { throw 'Invalid ordinary-user state digest.' }
+        return $digest
+    }
+    $stateHash = Get-UserStateHash $true
+    Write-Host 'Standard user could read its own preferences but could not write protected installation directory.'
+
+    $hmac = Join-Path $cache 'hmac_key.bin'
+    $cacheHash = (Get-FileHash -LiteralPath $hmac).Hash
+    Run-Setup $installer 'upgrade-existing-owned-service' $true
+    Assert-Installed
+    if ((Get-FileHash -LiteralPath $hmac).Hash -ne $cacheHash) { throw 'Upgrade replaced the search cache authentication key.' }
+    if ((Get-UserStateHash $false) -ne $stateHash) { throw 'Upgrade modified the ordinary-user preferences database.' }
+    Write-Host 'Same-version upgrade preserved registered service/cache and ordinary-user state.'
+
+    $uninstall = @(Get-ChildItem -LiteralPath $install -Filter 'unins*.exe' -File)
+    if ($uninstall.Count -ne 1) { throw 'Expected one uninstaller.' }
+    Run-Setup $uninstall[0].FullName 'uninstall' $true
+    if (@(Get-MttServiceRegistration).Count) { throw 'Service remained after uninstall.' }
+    if (Test-Path (Join-Path $install 'mtt-file-manager.exe')) { throw 'App binary remained after uninstall.' }
+    if ((Get-UserStateHash $false) -ne $stateHash -or
         (Get-FileHash -LiteralPath $hmac).Hash -ne $cacheHash) {
         throw 'Uninstall destroyed user state or search-cache data.'
     }
