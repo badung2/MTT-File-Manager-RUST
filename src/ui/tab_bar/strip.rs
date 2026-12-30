@@ -13,8 +13,12 @@ pub(super) struct StripLayout {
 
 impl StripLayout {
     pub fn new(rect: egui::Rect, count: usize) -> Self {
+        Self::with_extra_width(rect, count, 0.0)
+    }
+
+    pub fn with_extra_width(rect: egui::Rect, count: usize, extra_width: f32) -> Self {
         let controls_left = (rect.right() - WINDOW_BUTTON_WIDTH * 3.0).max(rect.left());
-        let tabs_and_drag = (controls_left - rect.left() - 2.0 * NEW_TAB_WIDTH).max(0.0);
+        let tabs_and_drag = (controls_left - rect.left() - 2.0 * NEW_TAB_WIDTH - extra_width).max(0.0);
         // Reserve one window button's width for dragging while keeping one full tab visible.
         let drag_reserve = (tabs_and_drag - MIN_TAB_WIDTH).clamp(0.0, WINDOW_BUTTON_WIDTH);
         let available = tabs_and_drag - drag_reserve;

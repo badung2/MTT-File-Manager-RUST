@@ -642,7 +642,11 @@ impl eframe::App for ImageViewerApp {
         use crate::ui::components::drag_move_confirmation_modal::mtt as drag_modal;
         let drag_keyboard = drag_modal::pending(self).map(|_| drag_modal::take_keyboard(ctx));
         // 5. Input: Keyboard shortcuts (resize borders handled by native subclass)
-        if !is_in_size_move {
+        #[cfg(all(windows, feature = "argus-experiment"))]
+        let explorer_input = !self.argus_tab.selected;
+        #[cfg(not(all(windows, feature = "argus-experiment")))]
+        let explorer_input = true;
+        if !is_in_size_move && explorer_input {
             app::input::handle_input(self, ctx);
         }
 
@@ -699,6 +703,13 @@ impl eframe::App for ImageViewerApp {
 
         // 7. Layout: Tab Bar (Top 1) - lightweight, always render
         app::layers::render_tab_bar_layer(self, ui, frame);
+
+        #[cfg(all(windows, feature = "argus-experiment"))]
+        if self.argus_tab.selected {
+            self.argus_tab.show(ui, self.native_hwnd, egui::Popup::is_any_open(ctx));
+            self.last_ui_exit = Some(std::time::Instant::now());
+            return;
+        }
 
         // 8. Layout: Toolbar (Top 2) - lightweight, always render
         app::layers::render_toolbar_layer(self, ui);

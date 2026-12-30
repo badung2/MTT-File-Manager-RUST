@@ -6,6 +6,8 @@
 //! - `operations`: Implements business logic and operations.
 //! - State sub-modules for better organization
 
+#[cfg(all(windows, feature = "argus-experiment"))]
+pub(crate) mod argus_tab;
 pub mod address_suggestions;
 pub mod batch_rename;
 pub mod cache_state;

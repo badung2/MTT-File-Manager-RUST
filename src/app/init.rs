@@ -750,6 +750,8 @@ impl ImageViewerApp {
             address_bar_focus_request: false,
 
             // Native HWND (captured on first update)
+            #[cfg(all(windows, feature = "argus-experiment"))]
+            argus_tab: Default::default(),
             native_hwnd: None,
 
             // Shell op proxy HWND (created alongside native_hwnd)

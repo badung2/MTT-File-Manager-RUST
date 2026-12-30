@@ -24,6 +24,10 @@ pub(crate) fn render_tab_bar_layer(
                 (false, false)
             };
 
+            #[cfg(all(windows, feature = "argus-experiment"))]
+            let argus = (app.argus_tab.open, app.argus_tab.selected);
+            #[cfg(not(all(windows, feature = "argus-experiment")))]
+            let argus = (false, false);
             let action = render_tab_bar(
                 ui,
                 &app.tab_manager,
@@ -40,6 +44,7 @@ pub(crate) fn render_tab_bar_layer(
                 playing,
                 muted,
                 app.is_item_dragging,
+                argus,
             );
 
             match action {
@@ -49,6 +54,11 @@ pub(crate) fn render_tab_bar_layer(
                     }
                 }
                 TabBarAction::SwitchTab(idx) => {
+                    #[cfg(all(windows, feature = "argus-experiment"))]
+                    {
+                        app.argus_tab.selected = false;
+                        app.argus_tab.hide();
+                    }
                     app.sync_to_tab();
                     app.tab_manager.switch_to(idx);
                     app.sync_from_tab();
@@ -62,8 +72,44 @@ pub(crate) fn render_tab_bar_layer(
                     }
                 }
                 TabBarAction::NewTab => {
+                    #[cfg(all(windows, feature = "argus-experiment"))]
+                    {
+                        app.argus_tab.selected = false;
+                        app.argus_tab.hide();
+                    }
                     app.create_default_main_tab();
+                    app.update_video_visibility();
                 }
+                #[cfg(all(windows, feature = "argus-experiment"))]
+                TabBarAction::ArgusOpen => {
+                    let start = !app.argus_tab.open || app.argus_tab.executable.is_none();
+                    if app.argus_tab.executable.is_none() {
+                        app.argus_tab.hide();
+                        app.argus_tab.executable = rfd::FileDialog::new()
+                            .set_title(rust_i18n::t!("tabs.argus_pick"))
+                            .add_filter("Argus portable EXE", &["exe"])
+                            .pick_file();
+                    }
+                    if app.argus_tab.executable.is_some() {
+                        app.argus_tab.open = true;
+                        app.argus_tab.selected = true;
+                        app.update_video_visibility();
+                        if start {
+                            app.argus_tab.launch(&ctx);
+                        }
+                    }
+                }
+                #[cfg(all(windows, feature = "argus-experiment"))]
+                TabBarAction::ArgusSwitch => {
+                    app.argus_tab.selected = true;
+                    app.update_video_visibility();
+                }
+                #[cfg(all(windows, feature = "argus-experiment"))]
+                TabBarAction::ArgusClose => {
+                    app.argus_tab.close();
+                    app.update_video_visibility();
+                }
+
                 TabBarAction::FindTab => crate::ui::tab_bar::dialogs::open_finder(app),
                 TabBarAction::CloseTab(idx) => {
                     app.close_main_tab(idx);

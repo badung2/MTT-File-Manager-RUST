@@ -1948,6 +1948,12 @@ notifications:
   folder_sizes_ready: "Os tamanhos das pastas estão disponíveis."
 
 tabs:
+  explorer: "Explorador"
+  task_manager: "Gerenciador de Tarefas"
+  argus_close: "Fechar o Gerenciador de Tarefas"
+  new_button: "Nova aba"
+  argus_pick: "Escolha o executável portátil oficial do Argus v0.10.1"
+  argus_error: "Não foi possível abrir o Argus nesta aba. Selecione o executável portátil oficial do Argus v0.10.1 em + para tentar novamente."
   customize: "Personalizar aba"
   label: "Nome da aba (deixe em branco para usar o nome automático)"
   accent: "Cor da aba"

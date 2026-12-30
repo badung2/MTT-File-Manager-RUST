@@ -23,6 +23,7 @@ pub(super) fn render_tabs(
     is_playing: bool,
     is_muted: bool,
     is_item_dragging: bool,
+    utility_selected: bool,
     ideal_tab_width: f32,
     reveal_active: bool,
     tab_height: f32,
@@ -64,7 +65,7 @@ pub(super) fn render_tabs(
 
     for (idx, tab) in tab_manager.tabs.iter().enumerate() {
         let paint_start = crate::ui::tab_drag_preview::TabDragPreview::begin(ui);
-        let is_active = idx == tab_manager.active_tab;
+        let is_active = idx == tab_manager.active_tab && !utility_selected;
 
         let (rect, response) = ui.allocate_exact_size(
             Vec2::new(ideal_tab_width, tab_height),
