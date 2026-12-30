@@ -348,12 +348,12 @@ internal static class PortableLauncher
      Guid("000214F9-0000-0000-C000-000000000046")]
     private interface IShellLinkW
     {
-        void GetPath(IntPtr path, int chars, IntPtr findData, uint flags);
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int chars, IntPtr findData, uint flags);
         void GetIDList(out IntPtr item);
         void SetIDList(IntPtr item);
         void GetDescription(IntPtr value, int chars);
         void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string value);
-        void GetWorkingDirectory(IntPtr directory, int chars);
+        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder directory, int chars);
         void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string directory);
         void GetArguments(IntPtr args, int chars);
         void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string args);
@@ -361,11 +361,38 @@ internal static class PortableLauncher
         void SetHotkey(short hotkey);
         void GetShowCmd(out int command);
         void SetShowCmd(int command);
-        void GetIconLocation(IntPtr path, int chars, out int index);
+        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int chars, out int index);
         void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
         void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint flags);
         void Resolve(IntPtr owner, uint flags);
         void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
+    }
+
+    private static void VerifyExplorerShortcut(string file, string launcher, string directory, string explorer)
+    {
+        IShellLinkW saved = (IShellLinkW)new ShellLink();
+        try
+        {
+            ((System.Runtime.InteropServices.ComTypes.IPersistFile)saved).Load(file, 0); // STGM_READ
+            var path = new StringBuilder(32768);
+            var working = new StringBuilder(32768);
+            var icon = new StringBuilder(32768);
+            int index;
+            saved.GetPath(path, path.Capacity, IntPtr.Zero, 4); // SLGP_RAWPATH
+            saved.GetWorkingDirectory(working, working.Capacity);
+            saved.GetIconLocation(icon, icon.Capacity, out index);
+            if (!SamePath(path.ToString(), launcher) || !SamePath(working.ToString(), directory) ||
+                !SamePath(icon.ToString(), explorer) || index != 0)
+                throw new IOException("Saved shortcut paths or icon did not match. Target: " + path +
+                    "; working directory: " + working + "; icon: " + icon + "," + index);
+        }
+        finally { Marshal.FinalReleaseComObject(saved); }
+    }
+
+    private static bool SamePath(string actual, string expected)
+    {
+        return String.Equals(Environment.ExpandEnvironmentVariables(actual),
+            expected, StringComparison.OrdinalIgnoreCase);
     }
 
     // Opt-in only. The link launches this verified portable entry point, not
@@ -390,8 +417,7 @@ internal static class PortableLauncher
                 ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(temporary, false);
             }
             finally { Marshal.FinalReleaseComObject(link); }
-            if (new FileInfo(temporary).Length == 0)
-                throw new IOException("Windows did not save the shortcut.");
+            VerifyExplorerShortcut(temporary, launcher, directory, explorer);
             File.Move(temporary, destination); // Same-directory publish, never overwrite.
         }
         finally

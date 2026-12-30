@@ -42,12 +42,7 @@ jobs:
           Write-Host "Shell Link bytes $($bytes.Length), flags 0x$($flags.ToString('X8'))"
           $iconFile = Join-Path $env:WINDIR 'explorer.exe'
           $text = [Text.Encoding]::Unicode.GetString($bytes) + [Text.Encoding]::Unicode.GetString($bytes,1,$bytes.Length-1)
-          if (-not $text.Contains($iconFile)) { throw 'Portable shortcut has no local Explorer icon path' }
-          $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Get-Item -LiteralPath $linkPath).FullName)
-          if ($link.TargetPath -ne $exe -or $link.WorkingDirectory -ne $env:RUNNER_TEMP -or
-              $link.IconLocation.Replace(', ', ',') -ne (Join-Path $env:WINDIR 'explorer.exe,0')) {
-            throw "Link target '$($link.TargetPath)', working directory '$($link.WorkingDirectory)', icon '$($link.IconLocation)' mismatch"
-          }
+          if ($text.IndexOf($iconFile, [StringComparison]::OrdinalIgnoreCase) -lt 0) { throw 'Portable shortcut has no local Explorer icon path' }
           if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'MTT-File-Manager-Portable')) {
             throw 'Opt-in shortcut mode unexpectedly extracted application data'
           }
