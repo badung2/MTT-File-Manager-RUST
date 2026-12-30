@@ -22,9 +22,15 @@ public static class NativeAppCapture {
         var pt = new Point { X=x, Y=y };
         if (!ScreenToClient(hwnd,ref pt) || pt.X < 0 || pt.Y < 0) return false;
         var lp = new IntPtr((pt.Y << 16) | (pt.X & 0xffff));
-        return PostMessage(hwnd, 0x0200, IntPtr.Zero, lp) &&
-            PostMessage(hwnd, 0x0201, new IntPtr(1), lp) &&
-            PostMessage(hwnd, 0x0202, IntPtr.Zero, lp);
+        if (!PostMessage(hwnd, 0x0200, IntPtr.Zero, lp)) return false;
+        Thread.Sleep(75);
+        if (!PostMessage(hwnd, 0x0201, new IntPtr(1), lp)) return false;
+        Thread.Sleep(85);
+        return PostMessage(hwnd, 0x0202, IntPtr.Zero, lp);
+    }
+    public static bool PostAppWheel(IntPtr hwnd, int x, int y, int delta) {
+        return PostMessage(hwnd, 0x020A, new IntPtr(delta << 16),
+            new IntPtr((y << 16) | (x & 0xffff)));
     }
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
@@ -118,6 +124,7 @@ with sqlite3.connect(p) as db:
     ])
 '@ | python -
 if ($LASTEXITCODE) { throw 'Failed to seed synthetic fixture preferences.' }
+$seed = [IO.File]::ReadAllBytes($state)
 $out = New-Item -ItemType Directory -Path (Join-Path $env:GITHUB_WORKSPACE 'native-ui-captures') -Force
 $ws = New-Object -ComObject WScript.Shell
 
@@ -166,11 +173,6 @@ function Find-Element {
 
 function Click-Element {
     param($Element,[IntPtr]$Handle)
-    $invoke = $null
-    if ($Element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)) {
-        $invoke.Invoke()
-        return
-    }
     $bounds = $Element.Current.BoundingRectangle
     if ($bounds.IsEmpty -or $Element.Current.IsOffscreen) { throw 'UI element is not visible.' }
     $px = [int]($bounds.Left+$bounds.Width/2)
@@ -188,6 +190,14 @@ $captureErrors = @()
 for ($case=0;$case -lt 2;$case++) {
     $label = @('baseline','hybrid')[$case]
     $exe = $nativePaths[$case]
+    if ($case -gt 0) {
+        # Both launches get the same blank, synthetic preference state.
+        # Only files created by our previous disposable fixture run are reset.
+        foreach ($f in @(("${state}-wal"), ("${state}-shm"))) {
+            if (Test-Path -LiteralPath $f -PathType Leaf) { Remove-Item -LiteralPath $f -Force }
+        }
+        [IO.File]::WriteAllBytes($state,$seed)
+    }
     $arguments = @('--open-folder', ('"{0}"' -f $fixture.FullName))
     $app = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory (Split-Path $exe) -PassThru
     try {
@@ -249,15 +259,27 @@ for ($case=0;$case -lt 2;$case++) {
         if (-not $appearance) { $appearance = Find-Element $root 'Appearance' }
         if (-not $appearance) { throw 'No Appearance settings navigation found.' }
         Click-Element $appearance $hwnd
-        Start-Sleep -Milliseconds 900
+        Start-Sleep -Milliseconds 1100
+        $root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
         $font = Find-Element $root '인터페이스 글꼴'
         if (-not $font) { $font = Find-Element $root 'Interface Font' }
-        if ((-not $font -or $font.Current.IsOffscreen) -and [NativeAppCapture]::GetForegroundWindow() -eq $hwnd) {
+        if (-not $font -or $font.Current.IsOffscreen) {
             $bounds = $root.Current.BoundingRectangle
-            $null = [NativeAppCapture]::SetCursorPos([int]($bounds.Left+0.70*$bounds.Width),[int]($bounds.Top+0.63*$bounds.Height))
-            [NativeAppCapture]::mouse_event(0x0800,0,0,-240,[UIntPtr]::Zero)
-            Start-Sleep -Milliseconds 750
+            $x = [int]($bounds.Left+0.70*$bounds.Width)
+            $y = [int]($bounds.Top+0.63*$bounds.Height)
+            for ($scroll=0;$scroll -lt 3;$scroll++) {
+                if ([NativeAppCapture]::GetForegroundWindow() -eq $hwnd) {
+                    $null = [NativeAppCapture]::SetCursorPos($x,$y)
+                    [NativeAppCapture]::mouse_event(0x0800,0,0,-240,[UIntPtr]::Zero)
+                } else {
+                    $null = [NativeAppCapture]::PostAppWheel($hwnd,$x,$y,-240)
+                }
+                Start-Sleep -Milliseconds 500
+                $font = Find-Element $root '인터페이스 글꼴'
+                if ($font -and -not $font.Current.IsOffscreen) { break }
+            }
         }
+        if (-not $font -or $font.Current.IsOffscreen) { throw 'Appearance font label is not visible.' }
         Capture-Window $hwnd "$label-appearance-settings-96dpi"
         Write-Host "Captured both $label surfaces at $dpi DPI."
     } catch {
