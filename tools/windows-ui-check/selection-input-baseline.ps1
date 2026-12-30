@@ -97,7 +97,9 @@ Write-Host "$($os.Caption) build $($os.BuildNumber)"
 
 
 
-$fixture = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'MTT-Click-Fixture') -Force
+$fixtureParent = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'MTT-Click-Parent') -Force
+$fixture = New-Item -ItemType Directory -Path (Join-Path $fixtureParent.FullName 'MTT-Click-Fixture') -Force
+[IO.File]::WriteAllText((Join-Path $fixtureParent.FullName 'Ancestor.txt'),'Synthetic ancestor')
 foreach ($n in @('Alpha','Bravo','Charlie')) { [IO.File]::WriteAllText((Join-Path $fixture.FullName "$n.txt"),"Synthetic $n") }
 $rootApp = @(Get-ChildItem -LiteralPath $Candidate -Recurse -Filter 'mtt-file-manager.exe' -File)
 if ($rootApp.Count -ne 1) { throw 'Expected exactly one built MTT app.' }
@@ -245,7 +247,7 @@ function Report-UIA([IntPtr]$Handle,[string]$Phase) {
     foreach ($el in $root.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)) {
         if ($el.Current.IsOffscreen) { continue }
         $n=$el.Current.Name
-        if ($n -match '(Alpha|Bravo|Charlie|선택|항목)') {
+        if ($n -match '(Alpha|Bravo|Charlie|Ancestor|선택|항목)') {
             $p=$null
             $supports=$el.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$p)
             if ($supports) { $rows++; $selected=$p.Current.IsSelected } else { $selected='not exposed' }
@@ -308,8 +310,9 @@ try {
     } elseif ($ViewMode -eq 'column_list') {
         $points=@([int[]]@(270,146),[int[]]@(270,170),[int[]]@(270,194))
     } elseif ($ViewMode -eq 'miller') {
-        # The rightmost compact list scrolls into view and occupies the final 280px.
-        $points=@([int[]]@(510,146),[int[]]@(510,170),[int[]]@(510,194))
+        # Actual baseline capture: the focused pane begins at x=529, with
+        # a partly clipped 280px column and 24px name-only rows.
+        $points=@([int[]]@(585,148),[int[]]@(585,172),[int[]]@(585,196))
         $emptyX=650
     } else {
         $points=@([int[]]@(270,182),[int[]]@(270,206),[int[]]@(270,230))
@@ -351,6 +354,14 @@ try {
     Move-Real $hwnd $emptyX ($emptyY+10)
     Take-Shot $hwnd '06-deselected'
     Report-UIA $hwnd '06-deselected'
+    if ($ViewMode -eq 'miller') {
+        # Parent pane contains only the synthetic folder and Ancestor.txt.
+        Click-Real $hwnd 390 172
+        Move-Real $hwnd $emptyX $emptyY
+        Take-Shot $hwnd '07-ancestor-selection'
+        Report-UIA $hwnd '07-ancestor-selection'
+        Assert-CopySelection $hwnd @('Ancestor.txt')
+    }
     @'
 import os
 from pathlib import Path
@@ -376,9 +387,13 @@ deselected=pixels("06-deselected",selection)-baseline
 print(f"{theme}/{view}: hover {hover_pixels}, selected fill single={single}, keyboard={keyboard}, ctrl={ctrl}, shift={shift}, deselected={deselected}; exact RGB={selection}")
 # Pixel interior must be filled, and remain filled after cursor moves away.
 # A 2px outline could not satisfy this across all modes in this fixture.
-# Baseline uses the unchanged old binary; no fill assertions here.
+# Existing binary: no visual fill assertions.
 
 
+
+if view=="miller":
+    ancestor=pixels("07-ancestor-selection",selection)-baseline
+    print(f"Miller ancestor selection fill={ancestor}")
 
 '@ | python -
     if ($LASTEXITCODE) { throw 'Pixel comparison failed' }
