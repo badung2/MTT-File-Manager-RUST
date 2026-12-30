@@ -41,7 +41,10 @@ pub(super) fn render_new_tab_and_drag_area(
     let tab_reorder_dragging = ctx
         .data(|data| data.get_temp::<usize>(egui::Id::new("tab_reorder_drag")))
         .is_some();
-    let popup_open = egui::Popup::is_any_open(ctx);
+    // Modal backgrounds disable the root UI before rendering this strip.
+    // Native caption hit-tests bypass egui entirely: do not publish that
+    // region while disabled (a settings header or its X may overlap it).
+    let caption_blocked = !ui.is_enabled() || egui::Popup::is_any_open(ctx);
     if remaining_width > 0.0 {
         let native_caption_drag = is_native_caption_drag_enabled();
         let sense = if native_caption_drag {
@@ -56,7 +59,7 @@ pub(super) fn render_new_tab_and_drag_area(
 
         // Native caption clicks bypass egui. Keep this strip in the client area
         // while a popup is open so clicking it can dismiss the popup normally.
-        if tab_reorder_active || tab_reorder_dragging || popup_open {
+        if tab_reorder_active || tab_reorder_dragging || caption_blocked {
             clear_caption_drag_region();
         } else {
             let ppp = ctx.pixels_per_point();
@@ -71,7 +74,7 @@ pub(super) fn render_new_tab_and_drag_area(
         // Fallback path for environments where native caption drag is disabled.
         if !tab_reorder_active
             && !tab_reorder_dragging
-            && !popup_open
+            && !caption_blocked
             && !native_caption_drag
             && (drag_response.drag_started() || drag_response.dragged())
         {

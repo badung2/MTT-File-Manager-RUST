@@ -1,0 +1,28 @@
+name: Reproduce settings caption interception on verified baseline
+on:
+  push:
+    branches: [settings-native-caption-guard-proof]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  baseline-ui:
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: 18245742729
+          run-id: 52757088835
+          github-token: ${{ github.token }}
+          path: existing-release
+      - name: Reproduce WM_NCHITTEST overlap on real installed-style app window
+        shell: pwsh
+        run: |
+          $matches = @(Get-ChildItem -LiteralPath existing-release -Recurse -Filter mtt-file-manager.exe -File)
+          if ($matches.Count -ne 1 -or (Get-FileHash -LiteralPath $matches[0].FullName).Hash -ne '2cf71044c49188908c2f2ae253bb213ab44ce2c515c09aa9ec25f817d72c26af') { throw 'Release artifact identity mismatch.' }
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/settings-caption-smoke.ps1 -ReleaseDirectory existing-release -ExpectBroken
+          if ($LASTEXITCODE) { throw "Settings baseline proof failed: $LASTEXITCODE" }
