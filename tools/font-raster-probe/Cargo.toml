@@ -1,0 +1,12 @@
+[package]
+name = "mtt-font-probe"
+version = "0.0.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+epaint = "=0.35.0"
+skrifa = "=0.42.1"
+vello_cpu = { version = "=0.0.9", default-features = false }
+harfrust = "=0.7.0"
