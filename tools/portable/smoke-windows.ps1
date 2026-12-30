@@ -13,12 +13,16 @@ if (Test-Path -LiteralPath $cache) { throw 'Smoke test requires untouched payloa
 
 $linkPath = [IO.Path]::ChangeExtension($launcher, '.lnk')
 if (Test-Path -LiteralPath $linkPath) { throw 'Smoke test requires no preexisting shortcut' }
-$shortcutProcess = Start-Process -FilePath $launcher -ArgumentList '--create-shortcut' -PassThru
+$shortcutError = Join-Path $env:TEMP ('mtt-shortcut-' + [Guid]::NewGuid().ToString('N') + '.txt')
+$shortcutProcess = Start-Process -FilePath $launcher -ArgumentList '--create-shortcut' -PassThru -RedirectStandardError $shortcutError
 if (-not $shortcutProcess.WaitForExit(15000)) {
     Stop-Process -Id $shortcutProcess.Id -Force
     throw 'Portable shortcut creator timed out'
 }
-if ($shortcutProcess.ExitCode -ne 0) { throw "Portable shortcut creator exit $($shortcutProcess.ExitCode)" }
+if ($shortcutProcess.ExitCode -ne 0) {
+    throw "Portable shortcut creator exit $($shortcutProcess.ExitCode): $(Get-Content -LiteralPath $shortcutError -Raw)"
+}
+Remove-Item -LiteralPath $shortcutError
 $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($linkPath)
 $expectedIcon = (Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe') + ',0'
 if ($shortcut.TargetPath -ne $launcher -or $shortcut.WorkingDirectory -ne (Split-Path -Parent $launcher) -or

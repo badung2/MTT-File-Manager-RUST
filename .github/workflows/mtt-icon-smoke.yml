@@ -23,16 +23,17 @@ jobs:
         run: |
           $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
           $exe = Join-Path $env:RUNNER_TEMP 'MTT 한글 Portable.exe'
-          & $csc '/nologo' '/target:winexe' '/platform:x64' '/warnaserror+' '/reference:System.Windows.Forms.dll' '/reference:Microsoft.CSharp.dll' "/out:$exe" (Join-Path $env:GITHUB_WORKSPACE 'tools\portable\PortableLauncher.cs')
+          & $csc '/nologo' '/target:winexe' '/platform:x64' '/warnaserror+' '/reference:System.Windows.Forms.dll' "/out:$exe" (Join-Path $env:GITHUB_WORKSPACE 'tools\portable\PortableLauncher.cs')
           if ($LASTEXITCODE) { throw "Portable launcher compile failed: $LASTEXITCODE" }
           $linkPath = [IO.Path]::ChangeExtension($exe,'.lnk')
           if (Test-Path -LiteralPath $linkPath) { throw 'Shortcut unexpectedly exists before opt-in' }
-          $p = Start-Process -FilePath $exe -ArgumentList '--create-shortcut' -PassThru
+          $stderr = Join-Path $env:RUNNER_TEMP 'mtt-shortcut-error.txt'
+          $p = Start-Process -FilePath $exe -ArgumentList '--create-shortcut' -PassThru -RedirectStandardError $stderr
           if (-not $p.WaitForExit(15000)) {
             Stop-Process -Id $p.Id -Force
             throw 'Shortcut creator timed out'
           }
-          if ($p.ExitCode -ne 0) { throw "Shortcut creator failed: $($p.ExitCode)" }
+          if ($p.ExitCode -ne 0) { throw "Shortcut creator failed: $($p.ExitCode): $(Get-Content -LiteralPath $stderr -Raw)" }
           $link = (New-Object -ComObject WScript.Shell).CreateShortcut($linkPath)
           if ($link.TargetPath -ne $exe -or $link.WorkingDirectory -ne $env:RUNNER_TEMP -or
               $link.IconLocation.Replace(', ', ',') -ne (Join-Path $env:WINDIR 'explorer.exe,0')) {

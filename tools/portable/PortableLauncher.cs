@@ -340,6 +340,34 @@ internal static class PortableLauncher
         Directory.Delete(stage);
     }
 
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    private class ShellLink { }
+
+    // Native IShellLinkW vtable order. Only the setters below are called.
+    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown),
+     Guid("000214F9-0000-0000-C000-000000000046")]
+    private interface IShellLinkW
+    {
+        void GetPath(IntPtr path, int chars, IntPtr findData, uint flags);
+        void GetIDList(out IntPtr item);
+        void SetIDList(IntPtr item);
+        void GetDescription(IntPtr value, int chars);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string value);
+        void GetWorkingDirectory(IntPtr directory, int chars);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string directory);
+        void GetArguments(IntPtr args, int chars);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string args);
+        void GetHotkey(out short hotkey);
+        void SetHotkey(short hotkey);
+        void GetShowCmd(out int command);
+        void SetShowCmd(int command);
+        void GetIconLocation(IntPtr path, int chars, out int index);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint flags);
+        void Resolve(IntPtr owner, uint flags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
+    }
+
     // Opt-in only. The link launches this verified portable entry point, not
     // the cached app, and asks Windows for its own Explorer icon at display time.
     private static void CreateExplorerShortcut()
@@ -352,13 +380,16 @@ internal static class PortableLauncher
         string temporary = Path.Combine(directory, ".mtt-" + Guid.NewGuid().ToString("N") + ".lnk");
         try
         {
-            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
-            dynamic link = shell.CreateShortcut(temporary);
-            link.TargetPath = launcher;
-            link.WorkingDirectory = directory;
-            link.Description = "MTT File Manager (Portable)";
-            link.IconLocation = explorer + ",0";
-            link.Save();
+            IShellLinkW link = (IShellLinkW)new ShellLink();
+            try
+            {
+                link.SetPath(launcher);
+                link.SetWorkingDirectory(directory);
+                link.SetDescription("MTT File Manager (Portable)");
+                link.SetIconLocation(explorer, 0);
+                ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(temporary, false);
+            }
+            finally { Marshal.FinalReleaseComObject(link); }
             if (new FileInfo(temporary).Length == 0)
                 throw new IOException("Windows did not save the shortcut.");
             File.Move(temporary, destination); // Same-directory publish, never overwrite.
@@ -437,7 +468,9 @@ internal static class PortableLauncher
         catch (Exception ex)
         {
             // Non-interactive verifier returns a nonzero code on any failure.
-            if (createShortcut)
+            if (createShortcut && Console.IsErrorRedirected)
+                Console.Error.WriteLine(ex.ToString());
+            else if (createShortcut)
                 MessageBox.Show("Could not create the MTT shortcut.\r\n" + ex.Message,
                     "MTT Portable", MessageBoxButtons.OK, MessageBoxIcon.Error);
             else if (verifyOnly)
