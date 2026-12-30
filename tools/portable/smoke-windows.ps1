@@ -23,7 +23,8 @@ if ($shortcutProcess.ExitCode -ne 0) {
     throw "Portable shortcut creator exit $($shortcutProcess.ExitCode): $(Get-Content -LiteralPath $shortcutError -Raw)"
 }
 Remove-Item -LiteralPath $shortcutError
-$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($linkPath)
+if (-not (Test-Path -LiteralPath $linkPath -PathType Leaf)) { throw "Portable shortcut was not created: $linkPath" }
+$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut((Get-Item -LiteralPath $linkPath).FullName)
 $expectedIcon = (Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe') + ',0'
 if ($shortcut.TargetPath -ne $launcher -or $shortcut.WorkingDirectory -ne (Split-Path -Parent $launcher) -or
     $shortcut.IconLocation.Replace(', ', ',') -ne $expectedIcon) {

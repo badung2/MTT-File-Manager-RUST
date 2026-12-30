@@ -372,7 +372,7 @@ internal static class PortableLauncher
     // the cached app, and asks Windows for its own Explorer icon at display time.
     private static void CreateExplorerShortcut()
     {
-        string launcher = Application.ExecutablePath;
+        string launcher = Assembly.GetExecutingAssembly().Location;
         string directory = Path.GetDirectoryName(launcher);
         string explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
         if (!File.Exists(explorer)) throw new IOException("Windows Explorer icon source not found.");

@@ -34,10 +34,19 @@ jobs:
             throw 'Shortcut creator timed out'
           }
           if ($p.ExitCode -ne 0) { throw "Shortcut creator failed: $($p.ExitCode): $(Get-Content -LiteralPath $stderr -Raw)" }
-          $link = (New-Object -ComObject WScript.Shell).CreateShortcut($linkPath)
+          if (-not (Test-Path -LiteralPath $linkPath -PathType Leaf)) {
+            throw "Shortcut missing: $linkPath; sibling names: $((Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Filter '*.lnk' -Name) -join '; ')"
+          }
+          $bytes = [IO.File]::ReadAllBytes($linkPath)
+          $flags = [BitConverter]::ToUInt32($bytes,20)
+          Write-Host "Shell Link bytes $($bytes.Length), flags 0x$($flags.ToString('X8'))"
+          $iconFile = Join-Path $env:WINDIR 'explorer.exe'
+          $text = [Text.Encoding]::Unicode.GetString($bytes) + [Text.Encoding]::Unicode.GetString($bytes,1,$bytes.Length-1)
+          if (-not $text.Contains($iconFile)) { throw 'Portable shortcut has no local Explorer icon path' }
+          $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Get-Item -LiteralPath $linkPath).FullName)
           if ($link.TargetPath -ne $exe -or $link.WorkingDirectory -ne $env:RUNNER_TEMP -or
               $link.IconLocation.Replace(', ', ',') -ne (Join-Path $env:WINDIR 'explorer.exe,0')) {
-            throw "Link did not retain native icon path or portable target: $($link.IconLocation)"
+            throw "Link target '$($link.TargetPath)', working directory '$($link.WorkingDirectory)', icon '$($link.IconLocation)' mismatch"
           }
           if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'MTT-File-Manager-Portable')) {
             throw 'Opt-in shortcut mode unexpectedly extracted application data'
