@@ -128,7 +128,7 @@ try {
         $command += '(Get-FileHash -LiteralPath '+"'"+$statePath+"'"+' -Algorithm SHA256).Hash | Set-Content -LiteralPath '+"'"+$proofPath+"'"+' -Encoding ASCII'
         $null = [scriptblock]::Create($command) # Validate syntax before launch.
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-        $check = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Credential $cred -LoadUserProfile -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',$encoded) -PassThru
+        $check = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Credential $cred -LoadUserProfile -WorkingDirectory $initial -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',$encoded) -PassThru
         if (-not $check.WaitForExit(15000)) { $check.Kill(); throw 'Ordinary-user state verifier timed out.' }
         if ($check.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $proof)) {
             throw 'Ordinary-user state or protected installation ACL validation failed.'
