@@ -164,10 +164,19 @@ for ($case=0;$case -lt 2;$case++) {
         if ($hwnd -eq [IntPtr]::Zero) {
             throw "Cannot identify a visible $label MTT File Manager window (PID $($app.Id))."
         }
-        $null = [NativeAppCapture]::ShowWindow($hwnd,9)
-        $null = $ws.AppActivate($app.Id)
-        $null = [NativeAppCapture]::SetForegroundWindow($hwnd)
-        Start-Sleep -Seconds 1
+        $null = [NativeAppCapture]::ShowWindow($hwnd,3)
+        for ($activate = 0; $activate -lt 4; $activate++) {
+            $foreground = [NativeAppCapture]::GetForegroundWindow()
+            if ($foreground -eq $hwnd) { break }
+            # The hosted Windows ARM image can show its unrelated account prompt.
+            # Do not read or interact with its contents; minimize only that window.
+            if ([NativeAppCapture]::Title($foreground) -eq 'Microsoft account') {
+                $null = [NativeAppCapture]::ShowWindow($foreground,6)
+            }
+            $null = $ws.AppActivate($app.Id)
+            $null = [NativeAppCapture]::SetForegroundWindow($hwnd)
+            Start-Sleep -Milliseconds 600
+        }
         if ([NativeAppCapture]::GetForegroundWindow() -ne $hwnd) {
             $target = New-Object NativeAppCapture+Rect
             if (-not [NativeAppCapture]::GetWindowRect($hwnd,[ref]$target)) { throw 'Missing app bounds.' }
