@@ -27,6 +27,18 @@ fn frame_with_selection(
     selected_file: Option<&Path>,
     time: Option<f64>,
 ) -> (egui::FullOutput, MillerColumnOutput) {
+    frame_with_selected_paths(ctx, mode, collapsed, events, selected_file, time, &FxHashSet::default())
+}
+
+fn frame_with_selected_paths(
+    ctx: &egui::Context,
+    mode: GroupMode,
+    collapsed: &FxHashSet<GroupKey>,
+    events: Vec<egui::Event>,
+    selected_file: Option<&Path>,
+    time: Option<f64>,
+    selected: &FxHashSet<PathBuf>,
+) -> (egui::FullOutput, MillerColumnOutput) {
     let items: Vec<_> = ["zeta", "alpha"]
         .iter()
         .map(|name| FileEntry {
@@ -49,7 +61,6 @@ fn frame_with_selection(
     let mut drop_target = None;
     let loading_icons = IconLoadTracker::default();
     let failed_icons = IconFailureTracker::new(NonZeroUsize::new(8).unwrap());
-    let selected = FxHashSet::default();
     let mut output = None;
     let full_output = ctx.run_ui(
         egui::RawInput {
@@ -72,7 +83,7 @@ fn frame_with_selection(
                     directory: Path::new("folder"),
                     selected_child: None,
                     selected_file,
-                    multi_selection: &selected,
+                    multi_selection: selected,
                     renaming_state: None,
                     focus_rename: false,
                     rectangle_selection_state: None,
@@ -91,6 +102,27 @@ fn frame_with_selection(
         },
     );
     (full_output, output.unwrap())
+}
+
+#[test]
+fn ancestor_committed_selection_paints_the_theme_fill() {
+    use crate::{app::navigation_state::ThemeMode, ui::theme};
+    let ctx = egui::Context::default();
+    let collapsed = FxHashSet::default();
+    let selected: FxHashSet<_> = [PathBuf::from("zeta")].into_iter().collect();
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        theme::apply_theme_visuals(&ctx, mode);
+        let (output, _) = frame_with_selected_paths(
+            &ctx, GroupMode::None, &collapsed, vec![],
+            Some(Path::new("zeta")), None, &selected,
+        );
+        let y = text_y(&output, "zeta").unwrap() + 6.0;
+        let fill = theme::selection_color(&ctx);
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Rect(rect)
+            if rect.fill == fill && rect.rect.contains(egui::pos2(200.0, y))
+        )), "{mode:?} ancestor selection lacks a filled surface");
+    }
 }
 
 #[test]
