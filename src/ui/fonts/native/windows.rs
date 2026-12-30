@@ -345,6 +345,29 @@ mod tests {
     }
 
     #[test]
+    fn file_name_keeps_original_shape_when_native_metrics_do_not_fit() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 500.0))),
+            ..Default::default()
+        };
+        let frame = ctx.run_ui(raw, |ui| {
+            super::super::with_background(Color32::WHITE, || {
+                for (y, width) in [(20.0, 250.0), (60.0, 7.0)] {
+                    super::super::file_name(
+                        ui, Pos2::new(12.0, y), "Nexon…문서.txt".into(),
+                        egui::FontId::proportional(12.0), Color32::BLACK, width, true,
+                    );
+                }
+            });
+        });
+        assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape, Shape::Mesh(mesh)
+            if matches!(mesh.texture_id, egui::TextureId::Managed(id) if id > 0))));
+        assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape, Shape::Text(text)
+            if text.galley.text() == "Nexon…문서.txt")));
+    }
+
+    #[test]
     fn ordinary_settings_label_keeps_egui_layout_and_swaps_only_paint() {
         use std::cell::RefCell;
         let output = RefCell::new(None);

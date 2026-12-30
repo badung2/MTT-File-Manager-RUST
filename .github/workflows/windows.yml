@@ -2,7 +2,7 @@ name: Windows x64 test and build
 
 on:
   push:
-    branches: [main]
+    branches: [main, font-native-integration]
   workflow_dispatch:
 
 permissions:
@@ -116,6 +116,12 @@ jobs:
 
       - name: Build x64 release
         run: |
+          # The experimental visual build does not need expensive release LTO.
+          if ($env:GITHUB_REF_NAME -eq 'font-native-integration') {
+            $env:CARGO_BUILD_JOBS = '2'
+            $env:CARGO_PROFILE_RELEASE_LTO = 'false'
+            $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '8'
+          }
           cargo +1.99.0-x86_64-pc-windows-msvc build --locked --workspace --release
           if ($LASTEXITCODE) { throw 'Release build failed' }
 
@@ -136,4 +142,44 @@ jobs:
           name: MTT-File-Manager-KR-windows-x64
           path: dist/windows-x64/
           if-no-files-found: error
+          retention-days: 7
+
+
+  native-font-screenshots:
+    name: Capture real MTT typography on Windows 11
+    if: github.ref_name == 'font-native-integration'
+    runs-on: windows-11-arm
+    needs: release-build
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: MTT-File-Manager-KR-windows-x64
+          path: native-app-hybrid
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: 18224400168
+          run-id: 52700853710
+          github-token: ${{ github.token }}
+          path: native-app-baseline
+      - name: Capture release executables against the same synthetic fixture
+        run: |
+          $fonts = Join-Path $env:WINDIR 'Fonts'
+          if (-not (Test-Path (Join-Path $fonts 'malgun.ttf'))) {
+            Add-WindowsCapability -Online -Name 'Language.Fonts.Kore~~~und-KORE~0.0.1.0'
+          }
+          powershell.exe -NoProfile -Sta -File tools/native-font-check/capture-mtt.ps1 -Baseline native-app-baseline -Candidate native-app-hybrid
+          if ($LASTEXITCODE) { throw "MTT screenshot harness exit code: $LASTEXITCODE" }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: MTT-hybrid-and-baseline-96dpi
+          path: native-ui-captures/
+          if-no-files-found: warn
           retention-days: 7
