@@ -1,5 +1,19 @@
 use super::{WgpuConfiguration, WgpuError, WgpuSetup, request_adapter};
 
+// MTT: request the feature only when the adapter supports it. Existing
+// externally-created devices are never changed, and remain grayscale-safe.
+fn with_font_features<'a>(
+    adapter: &wgpu::Adapter,
+    mut descriptor: wgpu::DeviceDescriptor<'a>,
+) -> wgpu::DeviceDescriptor<'a> {
+    if cfg!(target_os = "windows")
+        && adapter.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING)
+    {
+        descriptor.required_features |= wgpu::Features::DUAL_SOURCE_BLENDING;
+    }
+    descriptor
+}
+
 pub(super) async fn open(
     config: &WgpuConfiguration,
     instance: &wgpu::Instance,
@@ -23,7 +37,7 @@ pub(super) async fn open(
                     continue;
                 }
             };
-            let descriptor = (setup.device_descriptor)(&adapter);
+            let descriptor = with_font_features(&adapter, (setup.device_descriptor)(&adapter));
             match adapter.request_device(&descriptor).await {
                 Ok((device, queue)) => {
                     let available = vec![adapter.clone()];
@@ -66,9 +80,8 @@ pub(super) async fn open(
             };
             let (device, queue) = {
                 profiling::scope!("request_device");
-                adapter
-                    .request_device(&(setup.device_descriptor)(&adapter))
-                    .await?
+                let descriptor = with_font_features(&adapter, (setup.device_descriptor)(&adapter));
+                adapter.request_device(&descriptor).await?
             };
             Ok((adapter, device, queue, available))
         }

@@ -1,0 +1,19 @@
+[package]
+name = "mtt-native-font-wgpu-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+egui-wgpu = { path = "../../vendor/egui-wgpu", default-features = false, features = ["winit"] }
+epaint = "=0.35.0"
+wgpu = { version = "=29.0.4", default-features = false, features = ["std", "dx12", "wgsl"] }
+pollster = "0.4"
+
+[patch.crates-io]
+epaint = { path = "../../vendor/epaint" }
+winit = { path = "../../vendor/winit" }
+wgpu-hal = { path = "../../vendor/wgpu-hal" }
+gpu-allocator = { path = "../../vendor/gpu-allocator" }

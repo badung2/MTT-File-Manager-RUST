@@ -744,26 +744,26 @@ pub(super) fn render_central_panel_layout(app: &mut ImageViewerApp, root_ui: &mu
             egui::Color32::WHITE
         },
     );
-    let fill = crate::ui::theme::effects::content(root_ui.ctx(), background);
     egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.fill(fill))
+        .frame(egui::Frame::NONE.fill(crate::ui::theme::effects::content(
+            root_ui.ctx(),
+            background,
+        )))
         .show(root_ui, |ui| {
             // CLIP FIX: Ensure central panel content cannot overflow into sidebars.
             ui.set_clip_rect(ui.max_rect());
 
-            crate::ui::fonts::native::with_background(fill, || {
-                if app.dual_panel_enabled {
-                    render_dual_panel(app, ui);
-                } else {
-                    let panel = app.dual_panel_active;
-                    let content_rect = ui.available_rect_before_wrap().intersect(ui.clip_rect());
-                    if render_physical_panel_content(app, ui, panel, content_rect, ui.clip_rect(), None)
-                        .is_some()
-                    {
-                        app.go_back();
-                    }
+            if app.dual_panel_enabled {
+                render_dual_panel(app, ui);
+            } else {
+                let panel = app.dual_panel_active;
+                let content_rect = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+                if render_physical_panel_content(app, ui, panel, content_rect, ui.clip_rect(), None)
+                    .is_some()
+                {
+                    app.go_back();
                 }
-            });
+            }
         });
 }
 

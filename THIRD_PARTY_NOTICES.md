@@ -39,6 +39,17 @@ Source-location notes for public installers are kept in
 
 ## Bundled or copied files
 
+### egui / epaint / egui-wgpu
+
+- Source: https://github.com/emilk/egui (epaint 0.35.0 source revision
+  `6f15dc0e16b26edce1fc2a05212eaf7e749c1d05`).
+- License: MIT OR Apache-2.0; Copyright (c) Emil Ernerfeldt and contributors.
+- The vendored epaint and egui-wgpu changes integrate native Windows glyph
+  coverage and safe RGB or grayscale compositing. Original notices and
+  source are retained in `vendor/epaint/` and `vendor/egui-wgpu/`.
+- Full texts: `third_party_licenses/EGUI-MIT.txt` and
+  `third_party_licenses/EGUI-APACHE.txt`.
+
 ### pcre2-oxide
 
 - Source: https://github.com/BrineStorm/pcre2-oxide

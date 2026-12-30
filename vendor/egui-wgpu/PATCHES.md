@@ -118,3 +118,28 @@ bitmap, queues a normal paint to configure the final size, then uncovers the
 client for one more paint. A copy-based present can skip pixels covered by
 the child. Secondary viewports and standalone viewers keep their normal
 presentation paths.
+
+# Windows native font atlas coverage
+
+Windows font atlas texels may store independent RGB coverage while retaining
+exact grayscale coverage in alpha. The reserved Managed(0) texture uses a
+gray-coverage-only pipeline for transparent or unknown destinations,
+unsupported devices, and the unchanged generic render() entry point.
+
+Only an explicitly opaque root presentation with a gamma BGRA8/RGBA8
+surface, no MSAA, and a device with optional DUAL_SOURCE_BLENDING enables
+RGB coverage. The dual-source shader uses the premultiplied vertex color
+and the per-channel mask separately; the original alpha equation,
+dithering, filtering and regular image blend are unchanged. All pipelines
+share the same vertex layout and bindings. The root's nontransparent Auto
+request is made explicit Opaque where supported. Transparent and child
+surface requests are unchanged. Live-resize bitmap output remains gray.
+
+The shared shader source is moved to src/egui_common.wgsl and concatenated
+with the ordinary, grayscale-atlas, or RGB-atlas fragment source. The
+dual-source module has a single fragment entry point and is never compiled
+without the feature. The application must check
+Renderer::supports_rgb_font_atlas() for its actual device before generating
+RGB atlas texels; other backends such as Glow must keep the old grayscale
+rasterizer output. This avoids stale RGB masks on a renderer that cannot
+blend them.

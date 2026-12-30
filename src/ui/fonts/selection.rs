@@ -85,18 +85,6 @@ fn state(ctx: &egui::Context) -> Option<Arc<Mutex<State>>> {
     ctx.data(|data| data.get_temp(egui::Id::new(PREFERENCE_KEY)))
 }
 
-#[cfg(all(windows, target_env = "msvc"))]
-pub(super) fn default_native_scale(ctx: &egui::Context) -> Option<f32> {
-    let Some(state) = state(ctx) else {
-        return Some(sizing::DEFAULT);
-    };
-    let state = state.lock().ok()?;
-    state
-        .displayed_family
-        .is_empty()
-        .then(|| state.sizes.get(&state.displayed_family))
-}
-
 pub(crate) fn install(ctx: &egui::Context, loaded: LoadedFonts, sizes: FontSizes) {
     ctx.data_mut(|data| {
         data.insert_temp(

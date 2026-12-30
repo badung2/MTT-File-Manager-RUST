@@ -5,7 +5,7 @@ fn main() {
     // default. Reserve address space, not committed RAM, for debug builds only.
     // Keep the event loop on the main thread and leave release builds unchanged.
     if std::env::var("TARGET").is_ok_and(|target| target.ends_with("-windows-msvc")) {
-        let source = "src/ui/fonts/native/directwrite.cpp";
+        let source = "src/ui/fonts/native/glyphs.cpp";
         println!("cargo:rerun-if-changed={source}");
         cc::Build::new()
             .cpp(true)

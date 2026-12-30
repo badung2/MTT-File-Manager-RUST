@@ -21,7 +21,6 @@ pub(super) fn render(
     response: &egui::Response,
     text_color: Color32,
     opacity: f32,
-    uniform_backing: bool,
 ) -> Option<egui::TextureHandle> {
     let rect = Rect::from_min_size(
         row.min + egui::vec2(widths.name_offset, 0.0),
@@ -126,14 +125,12 @@ pub(super) fn render(
         let font = FontId::proportional(12.0);
         let name = crate::ui::components::item_slot::display_name_for_item(item);
         let display = truncate_text_middle(&name, name_rect.width(), &font, ui);
-        crate::ui::fonts::native::file_name(
-            ui,
+        ui.painter().text(
             rect.min + egui::vec2(24.0 + tag_offset, 5.0),
+            egui::Align2::LEFT_TOP,
             display,
             font,
             text_color,
-            name_rect.width(),
-            uniform_backing,
         );
     }
     ui.set_clip_rect(old_clip);

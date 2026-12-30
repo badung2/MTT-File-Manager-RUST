@@ -237,6 +237,9 @@ impl Default for RendererOptions {
 /// Renderer for a egui based GUI.
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
+    // Only the reserved Windows atlas takes a different blend path.
+    font_atlas_gray: Option<wgpu::RenderPipeline>,
+    font_atlas_rgb: Option<wgpu::RenderPipeline>,
 
     index_buffer: SlicedBuffer,
     vertex_buffer: SlicedBuffer,
@@ -351,6 +354,25 @@ impl Renderer {
         });
 
         let pipeline = pipeline::create(device, &pipeline_layout, output_color_format, options);
+        let font_atlas_gray = cfg!(target_os = "windows").then(|| {
+            pipeline::create_pipeline(
+                device,
+                &pipeline_layout,
+                output_color_format,
+                options,
+                pipeline::Kind::GrayAtlas,
+            )
+        });
+        let font_atlas_rgb =
+            pipeline::supports_rgb_atlas(device, output_color_format, options).then(|| {
+                pipeline::create_pipeline(
+                    device,
+                    &pipeline_layout,
+                    output_color_format,
+                    options,
+                    pipeline::Kind::RgbAtlas,
+                )
+            });
 
         const VERTEX_BUFFER_START_CAPACITY: wgpu::BufferAddress =
             (std::mem::size_of::<Vertex>() * 1024) as _;
@@ -359,6 +381,8 @@ impl Renderer {
 
         Self {
             pipeline,
+            font_atlas_gray,
+            font_atlas_rgb,
             vertex_buffer: SlicedBuffer {
                 buffer: create_vertex_buffer(device, VERTEX_BUFFER_START_CAPACITY),
                 slices: Vec::with_capacity(64),
@@ -382,6 +406,13 @@ impl Renderer {
         }
     }
 
+    /// Whether this device can render an atlas containing native Windows RGB
+    /// coverage. Rasterizers must leave RGB disabled when false (including Glow).
+    /// This does not imply that any particular viewport is opaque.
+    pub fn supports_rgb_font_atlas(&self) -> bool {
+        self.font_atlas_rgb.is_some()
+    }
+
     /// Executes the egui renderer onto an existing wgpu renderpass.
     ///
     /// Note that the lifetime of `render_pass` is `'static` which requires a call to [`wgpu::RenderPass::forget_lifetime`].
@@ -398,6 +429,19 @@ impl Renderer {
         paint_jobs: &[epaint::ClippedPrimitive],
         screen_descriptor: &ScreenDescriptor,
     ) {
+        self.render_with_opaque_font_atlas(render_pass, paint_jobs, screen_descriptor, false);
+    }
+
+    /// Render with RGB font coverage only when the caller knows that the
+    /// destination has opaque gamma-space presentation. Unknown/translucent
+    /// viewports and generic offscreen renders use the exact grayscale alpha.
+    pub fn render_with_opaque_font_atlas(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        paint_jobs: &[epaint::ClippedPrimitive],
+        screen_descriptor: &ScreenDescriptor,
+        opaque: bool,
+    ) {
         profiling::function_scope!();
 
         let pixels_per_point = screen_descriptor.pixels_per_point;
@@ -406,6 +450,14 @@ impl Renderer {
         // Whether or not we need to reset the render pass because a paint callback has just
         // run.
         let mut needs_reset = true;
+        let atlas_pipeline = if opaque {
+            self.font_atlas_rgb
+                .as_ref()
+                .or(self.font_atlas_gray.as_ref())
+        } else {
+            self.font_atlas_gray.as_ref()
+        };
+        let mut using_atlas_pipeline = false;
 
         let mut index_buffer_slices = self.index_buffer.slices.iter();
         let mut vertex_buffer_slices = self.vertex_buffer.slices.iter();
@@ -425,6 +477,7 @@ impl Renderer {
                     1.0,
                 );
                 render_pass.set_pipeline(&self.pipeline);
+                using_atlas_pipeline = false;
                 render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
                 needs_reset = false;
             }
@@ -459,6 +512,16 @@ impl Renderer {
                         .expect("You must call .update_buffers() before .render()");
 
                     if let Some(Texture { bind_group, .. }) = self.textures.get(&mesh.texture_id) {
+                        let needs_atlas_pipeline = mesh.texture_id == epaint::TextureId::Managed(0)
+                            && atlas_pipeline.is_some();
+                        if needs_atlas_pipeline != using_atlas_pipeline {
+                            render_pass.set_pipeline(if needs_atlas_pipeline {
+                                atlas_pipeline.expect("atlas pipeline was checked")
+                            } else {
+                                &self.pipeline
+                            });
+                            using_atlas_pipeline = needs_atlas_pipeline;
+                        }
                         render_pass.set_bind_group(1, bind_group, &[]);
                         render_pass.set_index_buffer(
                             self.index_buffer.buffer.slice(
