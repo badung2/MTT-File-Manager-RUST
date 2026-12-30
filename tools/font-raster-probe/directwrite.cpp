@@ -44,7 +44,10 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
     std::puts("Starting the native RGB comparator");
-    check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "COM init");
+    struct ComApartment {
+        ComApartment() { check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "COM init"); }
+        ~ComApartment() { CoUninitialize(); }
+    } apartment;
     std::puts("COM ready");
     ComPtr<IWICImagingFactory> wic;
     check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(wic.GetAddressOf())), "WIC factory");
@@ -144,6 +147,5 @@ int main() {
             bmp(name,width,height,pixels);
         }
     }
-    CoUninitialize();
     return 0;
 }
