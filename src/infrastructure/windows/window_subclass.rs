@@ -406,6 +406,13 @@ extern "system" fn borderless_subclass_proc(
         return LRESULT(0);
     }
 
+    #[cfg(all(windows, feature = "argus-experiment"))]
+    if msg == super::app_instances::TASK_MANAGER_MESSAGE {
+        super::app_instances::queue_task_manager();
+        super::system_tray::request_open(hwnd);
+        return LRESULT(1);
+    }
+
     if msg == super::app_instances::RESTORE_MESSAGE {
         super::system_tray::request_open(hwnd);
         return LRESULT(1);

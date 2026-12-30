@@ -54,6 +54,8 @@ impl ImageViewerApp {
                 idx,
                 thumbnail_size: self.thumbnail_size,
                 hover_scale: 1.0,
+                is_selected: false,
+                is_hovered: false,
                 is_renaming,
                 renaming_text,
                 focus_rename: self.focus_rename,

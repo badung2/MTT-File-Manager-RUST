@@ -143,7 +143,8 @@ pub(super) fn render_grid_item(
     let hover_scale = egui::lerp(1.0..=1.04, hover_progress);
     let allow_hover = matches!(ctx.last_input, crate::app::state::LastInput::Mouse);
     let is_hovered_visual = allow_hover && response.hovered() && !is_selected;
-    let is_focused = ctx.selected_item == Some(index);
+    let is_focused = ctx.selected_item == Some(index)
+        && matches!(ctx.last_input, crate::app::state::LastInput::Keyboard);
 
     // This PC cards sit 3 points inside the cell: keep the ring concentric.
     let rounding = if ctx.is_computer_view {
@@ -153,23 +154,9 @@ pub(super) fn render_grid_item(
     };
     let accent_color = crate::ui::theme::accent_color(ui.ctx());
 
-    if is_selected {
-        let stroke_width = if is_hovered_visual { 2.5 } else { 2.0 };
-        ui.painter().rect_stroke(
-            rect,
-            rounding,
-            egui::Stroke::new(stroke_width, accent_color),
-            egui::StrokeKind::Inside,
-        );
-    } else if is_hovered_visual || is_focused {
-        let hover_color = accent_color.gamma_multiply(0.35);
-        ui.painter().rect_stroke(
-            rect,
-            rounding,
-            egui::Stroke::new(1.0, hover_color),
-            egui::StrokeKind::Inside,
-        );
-    }
+    crate::ui::views::common::paint_item_selection(
+        ui, rect, rounding, is_selected, is_hovered_visual, is_focused,
+    );
 
     let pointer_over_drop_candidate = ctx.is_item_dragging && item.is_dir && is_pointer_over;
     let is_active_drop_target = ctx.is_item_dragging
@@ -214,6 +201,8 @@ pub(super) fn render_grid_item(
         allow_thumbnail_requests,
         show_tooltip,
         hover_scale,
+        is_selected,
+        is_hovered_visual,
     );
     // Hover zoom can reach the inset border; paint it above the item content.
     crate::ui::clipboard_feedback::paint(ui, rect, &item.path);
@@ -300,6 +289,8 @@ fn render_item_slot_for_grid(
     allow_thumbnail_requests: bool,
     icon_for_tooltip: bool,
     hover_scale: f32,
+    is_selected: bool,
+    is_hovered: bool,
 ) -> (Option<Rect>, SlotVisual) {
     use crate::ui::components::item_slot::{render_item_slot, ItemSlotContext};
 
@@ -322,6 +313,8 @@ fn render_item_slot_for_grid(
             idx,
             thumbnail_size: ctx.thumbnail_size,
             hover_scale,
+            is_selected,
+            is_hovered,
             is_renaming,
             renaming_text,
             focus_rename: ctx.focus_rename,

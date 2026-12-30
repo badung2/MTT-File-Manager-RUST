@@ -47,6 +47,12 @@ pub enum TabBarAction {
     },
     DetachTab(usize),
     NewTab,
+    #[cfg(all(windows, feature = "argus-experiment"))]
+    ArgusOpen,
+    #[cfg(all(windows, feature = "argus-experiment"))]
+    ArgusSwitch,
+    #[cfg(all(windows, feature = "argus-experiment"))]
+    ArgusClose,
     FindTab,
     CloseApp,
     ToggleMaximize,
@@ -77,6 +83,7 @@ pub fn render_tab_bar(
     is_playing: bool,
     is_muted: bool,
     is_item_dragging: bool,
+    argus: (bool, bool),
 ) -> TabBarAction {
     let ctx = ui.ctx().clone();
     let mut action = TabBarAction::None;
@@ -103,7 +110,11 @@ pub fn render_tab_bar(
         egui::vec2(ui.available_width(), tab_height),
         egui::Sense::hover(),
     );
-    let layout = strip::StripLayout::new(bar_rect, num_tabs);
+    let layout = if argus.0 {
+        strip::StripLayout::with_extra_width(bar_rect, num_tabs, new_tab_area::ARGUS_TAB_WIDTH)
+    } else {
+        strip::StripLayout::new(bar_rect, num_tabs)
+    };
     let tab_reorder_active = ctx
         .data(|data| data.get_temp::<usize>(egui::Id::new("tab_reorder_drag")))
         .is_some();
@@ -130,6 +141,7 @@ pub fn render_tab_bar(
                 is_playing,
                 is_muted,
                 is_item_dragging,
+                argus.1,
                 layout.tab_width,
                 reveal_active,
                 tab_height,
@@ -183,6 +195,8 @@ pub fn render_tab_bar(
                     backgrounds.hover,
                     text_color,
                     tab_reorder_active,
+                    argus,
+                    &backgrounds,
                 );
                 if !tab_reorder_active && !is_item_dragging && !matches!(button, TabBarAction::None)
                 {

@@ -67,6 +67,9 @@ pub struct ItemSlotContext<'a> {
     pub thumbnail_size: f32,
     /// Visual scale applied to the thumbnail or icon without changing layout.
     pub hover_scale: f32,
+    /// Selection and hover used for the cell's label and any inner card surface.
+    pub is_selected: bool,
+    pub is_hovered: bool,
     /// Whether renaming is active
     pub is_renaming: bool,
     /// Rename text (if applicable)

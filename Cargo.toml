@@ -181,6 +181,7 @@ wgpu = { version = "29.0", default-features = false, features = ["std", "dx12"] 
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
 
 [features]
+argus-experiment = []
 default = ["notify-watcher", "online-updates"]
 notify-watcher = ["notify"]
 online-updates = ["dep:reqwest", "dep:semver"]

@@ -566,10 +566,22 @@ fn main() -> eframe::Result<()> {
 
     // Standalone dedicated image viewer mode (separate process).
     let mut startup_folder = None;
+    #[cfg(all(windows, feature = "argus-experiment"))]
+    let mut task_manager = false;
+    #[cfg(not(all(windows, feature = "argus-experiment")))]
+    let task_manager = false;
     let mut args = std::env::args_os();
     let _exe = args.next();
     if let Some(flag) = args.next() {
         let flag_str = flag.to_string_lossy();
+        #[cfg(all(windows, feature = "argus-experiment"))]
+        if flag_str.eq_ignore_ascii_case("--task-manager") {
+            if args.next().is_some() {
+                log::warn!("Task Manager shortcut takes no arguments");
+                return Ok(());
+            }
+            task_manager = true;
+        }
         if flag_str.eq_ignore_ascii_case("--detach-tab")
             || flag_str.eq_ignore_ascii_case("--restore-instance")
         {
@@ -772,6 +784,16 @@ fn main() -> eframe::Result<()> {
         mtt_file_manager::app::startup_font_prefetch::PREFERENCE_KEY,
     ]);
     use mtt_file_manager::infrastructure::windows::app_instances;
+    #[cfg(all(windows, feature = "argus-experiment"))]
+    if task_manager {
+        if let Some(hwnd) = app_instances::find_main_window() {
+            if !app_instances::request_task_manager(hwnd) {
+                log::warn!("Existing MTT window did not accept the Task Manager tab request");
+            }
+            return Ok(());
+        }
+        app_instances::queue_task_manager();
+    }
     if !app_instances::allows_multiple_instances(
         instance_prefs
             .get(app_instances::ALLOW_MULTIPLE_INSTANCES_KEY)
@@ -786,7 +808,7 @@ fn main() -> eframe::Result<()> {
             return Ok(());
         }
     }
-    if startup_folder.is_none() {
+    if !task_manager && startup_folder.is_none() {
         mtt_file_manager::app::instance_sessions::prepare_startup(
             instance_prefs
                 .get(mtt_file_manager::app::instance_sessions::KEY)

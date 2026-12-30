@@ -254,6 +254,8 @@ pub struct NotifyWatcherSetupResult {
 }
 
 pub struct ImageViewerApp {
+    #[cfg(all(windows, feature = "argus-experiment"))]
+    pub(crate) argus_tab: crate::app::argus_tab::ArgusTab,
     pub navigation_state: NavigationState,
     /// Last known modified timestamp for the currently browsed folder.
     /// Filled at navigation time from the already selected/listed folder entry

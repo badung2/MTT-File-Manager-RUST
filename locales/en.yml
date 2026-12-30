@@ -1948,6 +1948,12 @@ notifications:
   folder_sizes_ready: "Folder sizes are available."
 
 tabs:
+  explorer: "Explorer"
+  task_manager: "Task Manager"
+  argus_close: "Close Task Manager"
+  new_button: "New tab"
+  argus_pick: "Choose the official Argus v0.10.1 portable executable"
+  argus_error: "Argus could not open in this tab. Select the official Argus v0.10.1 portable executable from + to retry."
   customize: "Customize tab"
   label: "Tab name (leave blank for the automatic name)"
   accent: "Tab color"

@@ -16,6 +16,39 @@ pub(crate) use instance_number::get as instance_number;
 pub const ALLOW_MULTIPLE_INSTANCES_KEY: &str = "allow_multiple_instances";
 pub(crate) const RESTORE_MESSAGE: u32 = 0x8000 + 0x37;
 
+#[cfg(all(windows, feature = "argus-experiment"))]
+pub(crate) const TASK_MANAGER_MESSAGE: u32 = 0x8000 + 0x3A4;
+#[cfg(all(windows, feature = "argus-experiment"))]
+static TASK_MANAGER_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(windows, feature = "argus-experiment"))]
+pub fn queue_task_manager() {
+    TASK_MANAGER_PENDING.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(all(windows, feature = "argus-experiment"))]
+pub(crate) fn take_pending_task_manager() -> bool {
+    TASK_MANAGER_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+#[cfg(all(windows, feature = "argus-experiment"))]
+pub fn request_task_manager(hwnd: HWND) -> bool {
+    let mut acknowledged = 0;
+    let result = unsafe {
+        SendMessageTimeoutW(
+            hwnd, TASK_MANAGER_MESSAGE, WPARAM(0), LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, 2_000,
+            Some(&mut acknowledged),
+        )
+    };
+    if result.0 != 0 && acknowledged == 1 {
+        super::drives::restore_window_foreground(hwnd);
+        true
+    } else {
+        false
+    }
+}
+
 thread_local! {
     static STARTUP_LOCK: RefCell<Option<StartupLock>> = const { RefCell::new(None) };
 }

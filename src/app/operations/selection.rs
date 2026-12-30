@@ -842,6 +842,8 @@ impl ImageViewerApp {
     /// This NEVER pauses, stops, or clears the media - just visual hide/show.
     pub fn update_video_visibility(&mut self) {
         let panel_visible = self.preview_panel_visible();
+        #[cfg(all(windows, feature = "argus-experiment"))]
+        let panel_visible = panel_visible && !self.argus_tab.selected;
         if let Some(crate::ui::components::media_preview::MediaPreview::Video(player)) =
             &mut self.media_preview
         {

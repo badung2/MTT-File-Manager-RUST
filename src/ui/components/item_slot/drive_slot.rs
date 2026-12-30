@@ -106,7 +106,11 @@ pub(super) fn render_drive_slot<O: ItemSlotOperations>(
 
     if drive_info.total_space > 0 {
         // Only the usage bar signals low space; the text keeps the theme colour.
-        let color = theme::secondary_text_color(ui.ctx());
+        let color = if ctx.is_selected {
+            theme::selection_text_color(ui.ctx())
+        } else {
+            theme::secondary_text_color(ui.ctx())
+        };
         let free_rect = egui::Rect::from_min_size(
             egui::pos2(content.left(), y),
             egui::vec2(content.width(), text_height(ui, DETAIL_SIZE)),
@@ -171,8 +175,19 @@ fn paint_card_and_title<O: ItemSlotOperations>(
     symbol: SettingsIcon,
 ) -> egui::Rect {
     let colors = theme::settings_colors(ui.ctx());
-    ui.painter()
-        .rect_filled(rect, CARD_RADIUS, colors.icon_tile);
+    let fill = if ctx.is_selected {
+        theme::selection_color(ui.ctx())
+    } else if ctx.is_hovered {
+        theme::selection_hover_color(ui.ctx())
+    } else {
+        colors.icon_tile
+    };
+    let text_color = if ctx.is_selected {
+        theme::selection_text_color(ui.ctx())
+    } else {
+        colors.text
+    };
+    ui.painter().rect_filled(rect, CARD_RADIUS, fill);
     let content = rect.shrink2(egui::vec2(PADDING_X, PADDING_Y));
     let name_row = ICON_SIZE.max(text_height(ui, NAME_SIZE));
 
@@ -190,7 +205,7 @@ fn paint_card_and_title<O: ItemSlotOperations>(
             symbol,
             visual_icon_rect.center(),
             ICON_SIZE,
-            colors.text.gamma_multiply(opacity),
+            text_color.gamma_multiply(opacity),
         ),
     }
     ctx.drawn.icon = icon;
@@ -211,7 +226,7 @@ fn paint_card_and_title<O: ItemSlotOperations>(
                 egui::RichText::new(super::display_name_for_item(ctx.item).as_ref())
                     .size(NAME_SIZE)
                     .strong()
-                    .color(colors.text),
+                    .color(text_color),
             )
             .selectable(false)
             .truncate(),
