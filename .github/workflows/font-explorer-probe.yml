@@ -1,0 +1,31 @@
+name: Capture Windows 11 Explorer native file names
+on:
+  push:
+    branches: [font-explorer-probe]
+permissions:
+  contents: read
+jobs:
+  screenshot:
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: tools/font-explorer-probe
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Capture synthetic directory labels in actual Windows 11 Explorer
+        run: |
+          $fonts = Join-Path $env:WINDIR 'Fonts'
+          if (-not (Test-Path (Join-Path $fonts 'malgun.ttf'))) {
+            Add-WindowsCapability -Online -Name 'Language.Fonts.Kore~~~und-KORE~0.0.1.0'
+          }
+          powershell.exe -NoProfile -Sta -File explorer.ps1
+          if ($LASTEXITCODE) { throw "Explorer fixture capture exit code: $LASTEXITCODE" }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: actual-windows11-explorer-file-names
+          path: tools/font-explorer-probe/out-explorer
+          retention-days: 2
