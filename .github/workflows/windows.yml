@@ -2,7 +2,7 @@ name: Windows x64 test and build
 
 on:
   push:
-    branches: [main, font-native-delivery]
+    branches: [main, font-native-delivery, font-native-central-delivery]
   workflow_dispatch:
 
 permissions:
@@ -117,7 +117,7 @@ jobs:
       - name: Build x64 release
         run: |
           # The experimental visual build does not need expensive release LTO.
-          if ($env:GITHUB_REF_NAME -eq 'font-native-delivery') {
+          if ($env:GITHUB_REF_NAME -in @('font-native-delivery','font-native-central-delivery')) {
             $env:CARGO_BUILD_JOBS = '2'
             $env:CARGO_PROFILE_RELEASE_LTO = 'false'
             $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '8'
@@ -147,7 +147,7 @@ jobs:
 
   native-font-screenshots:
     name: Capture real MTT typography on Windows 11
-    if: github.ref_name == 'font-native-delivery'
+    if: github.ref_name == 'font-native-central-delivery'
     runs-on: windows-11-arm
     needs: release-build
     timeout-minutes: 15
@@ -179,7 +179,7 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
-          name: MTT-hybrid-and-baseline-96dpi
+          name: MTT-central-light-dark-and-baseline-96dpi
           path: native-ui-captures/
           if-no-files-found: warn
           retention-days: 7
@@ -187,7 +187,7 @@ jobs:
 
   native-portable:
     name: Package and smoke-test the single-file XZ executable
-    if: github.ref_name == 'font-native-delivery'
+    if: github.ref_name == 'font-native-central-delivery'
     runs-on: windows-2025
     needs: release-build
     timeout-minutes: 15

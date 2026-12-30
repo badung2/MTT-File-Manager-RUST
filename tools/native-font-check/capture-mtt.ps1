@@ -86,7 +86,7 @@ if ($os.Caption -notlike '*Windows 11*') { throw 'Capture must use Windows 11.' 
 Write-Host "$($os.Caption) build $($os.BuildNumber)"
 
 $fixture = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'MTT-Typography-Test') -Force
-foreach ($name in @('Nexon', 'Program Files', '인터페이스 글꼴', '한글 Nexon Program Files 폴더', '파일명 Nexon_세로획 ㅣ 테스트-2026.txt')) {
+foreach ($name in @('Nexon', 'Program Files', '인터페이스 글꼴', '한글 Nexon Program Files 폴더', '파일명 Nexon_세로획 ㅣ 테스트-2026.txt', '로컬 디스크_컬 웨_하드웨어.txt')) {
     $path = Join-Path $fixture.FullName $name
     if ($name.EndsWith('.txt')) {
         $null = New-Item -ItemType File -Path $path -Force
@@ -115,6 +115,7 @@ with sqlite3.connect(p) as db:
         ("interface_scale", "1"), ("list_stripes_enabled", "false"),
         ("dual_panel_enabled", "false"), ("minimize_to_tray", "false"),
         ("window_is_maximized", "false"), ("window_width", "1100"), ("window_height", "700"),
+        ("show_preview_panel", "true"), ("autohide_preview_panel", "false"), ("diagnostic_mode", "true"),
     ])
 '@ | python -
 if ($LASTEXITCODE) { throw 'Failed to seed synthetic fixture preferences.' }
@@ -186,18 +187,34 @@ function Click-Element {
 }
 
 $captureErrors = @()
-for ($case=0;$case -lt 2;$case++) {
-    $label = @('baseline','hybrid')[$case]
-    $exe = $nativePaths[$case]
+$log = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MTT-File-Manager\logs\diagnostic.log'
+for ($case=0;$case -lt 5;$case++) {
+    $label = @('baseline','central-light','central-dark','central-light-computer','central-dark-computer')[$case]
+    $computerCase = $case -ge 3
+    $exe = $nativePaths[[Math]::Min($case,1)]
     if ($case -gt 0) {
         # Reset only the application profile that this disposable fixture created.
         foreach ($f in @("${state}-wal", "${state}-shm")) {
             if (Test-Path -LiteralPath $f -PathType Leaf) { Remove-Item -LiteralPath $f -Force }
         }
         [IO.File]::WriteAllBytes($state,$seed)
+        # Delete only diagnostics created by this synthetic-runner fixture.
+        if (Test-Path -LiteralPath $log -PathType Leaf) { Remove-Item -LiteralPath $log -Force }
     }
-    $arguments = @('--open-folder', ('"{0}"' -f $fixture.FullName))
-    $app = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory (Split-Path $exe) -PassThru
+    $env:MTT_FIXTURE_DARK = if ($case -in @(2,4)) { '1' } else { '0' }
+    $env:MTT_FIXTURE_COMPUTER = if ($computerCase) { '1' } else { '0' }
+    @'
+import os,sqlite3
+with sqlite3.connect(os.environ["MTT_FIXTURE_STATE"]) as db:
+    if os.environ["MTT_FIXTURE_DARK"] == "1":
+        db.execute("UPDATE user_preferences SET value='dark' WHERE key='theme_mode'")
+    if os.environ["MTT_FIXTURE_COMPUTER"] == "1":
+        db.execute("INSERT OR REPLACE INTO user_preferences VALUES ('startup_location','computer')")
+'@ | python -
+    if ($LASTEXITCODE) { throw 'Failed to seed the native rendering test variant.' }
+    $startArgs=@{FilePath=$exe;WorkingDirectory=(Split-Path $exe);PassThru=$true}
+    if (-not $computerCase) { $startArgs.ArgumentList=@('--open-folder', ('"{0}"' -f $fixture.FullName)) }
+    $app = Start-Process @startArgs
     try {
         $hwnd = [IntPtr]::Zero
         for ($attempt=0;$attempt -lt 45;$attempt++) {
@@ -239,36 +256,64 @@ for ($case=0;$case -lt 2;$case++) {
         Start-Sleep -Seconds 2
         $dpi = [NativeAppCapture]::GetDpiForWindow($hwnd)
         if ($dpi -ne 96) { throw "Expected physical 96 DPI, got $dpi." }
-        Capture-Window $hwnd "$label-file-list-96dpi"
         $root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
-        if ([NativeAppCapture]::GetForegroundWindow() -eq $hwnd) {
-            [Windows.Forms.SendKeys]::SendWait('^,')
-        } else {
-            # The bottom toolbar's first control is Settings. Send the click
-            # only to this verified MTT window, never to the occluding prompt.
-            $target = New-Object NativeAppCapture+Rect
-            $null = [NativeAppCapture]::GetWindowRect($hwnd,[ref]$target)
-            if (-not [NativeAppCapture]::PostAppClick($hwnd,($target.Left+25),($target.Bottom-23))) {
-                throw 'Could not request Settings in the verified app.'
+        if ($computerCase) {
+            # Startup preferences deterministically open This PC. The custom
+            # painted sidebar has no accessible click label, so do not guess
+            # coordinates for navigation.
+            $hardware = $null
+            for ($i=0;$i -lt 8;$i++) {
+                $root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
+                $hardware = Find-Element $root '프로세서:'
+                if (-not $hardware) { $hardware = Find-Element $root 'Processor:' }
+                if (-not $hardware) { $hardware = Find-Element $root '하드웨어' }
+                if (-not $hardware) { $hardware = Find-Element $root 'Hardware' }
+                if ($hardware -and -not $hardware.Current.IsOffscreen) { break }
+                Start-Sleep -Milliseconds 750
             }
-        }
-        Start-Sleep -Milliseconds 900
-        $appearance = Find-Element $root '모양'
-        if (-not $appearance) { $appearance = Find-Element $root 'Appearance' }
-        if (-not $appearance) { throw 'No Appearance navigation option in the captured Settings window.' }
-        # Confirmed settings are visible before trying to navigate.
-        Capture-Window $hwnd "$label-general-settings-96dpi"
-        Click-Element $appearance $hwnd
-        Start-Sleep -Milliseconds 1000
-        $root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
-        $font = Find-Element $root '인터페이스 글꼴'
-        if (-not $font) { $font = Find-Element $root 'Interface Font' }
-        if ($font -and -not $font.Current.IsOffscreen) {
-            Capture-Window $hwnd "$label-appearance-font-96dpi"
+            Capture-Window $hwnd "$label-this-pc-96dpi"
+            if (-not $hardware -or $hardware.Current.IsOffscreen) {
+                Write-Warning 'Hardware inspector was not confirmed through accessibility; inspect the image before accepting.'
+            } else { Write-Host 'This PC hardware inspector confirmed.' }
         } else {
-            Write-Host 'Appearance font row was not visibly confirmed; keep the General settings capture.'
+            Capture-Window $hwnd "$label-file-list-96dpi"
+            if ([NativeAppCapture]::GetForegroundWindow() -eq $hwnd) {
+                [Windows.Forms.SendKeys]::SendWait('^,')
+            } else {
+                # The bottom toolbar's first control is Settings. Send the click
+                # only to this verified MTT window, never to the occluding prompt.
+                $target = New-Object NativeAppCapture+Rect
+                $null = [NativeAppCapture]::GetWindowRect($hwnd,[ref]$target)
+                if (-not [NativeAppCapture]::PostAppClick($hwnd,($target.Left+25),($target.Bottom-23))) {
+                    throw 'Could not request Settings in the verified app.'
+                }
+            }
+            Start-Sleep -Milliseconds 900
+            $appearance = Find-Element $root '모양'
+            if (-not $appearance) { $appearance = Find-Element $root 'Appearance' }
+            if (-not $appearance) { throw 'No Appearance navigation option in the captured Settings window.' }
+            # Confirmed settings are visible before trying to navigate.
+            Capture-Window $hwnd "$label-general-settings-96dpi"
+            Click-Element $appearance $hwnd
+            Start-Sleep -Milliseconds 1000
+            $root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
+            $font = Find-Element $root '인터페이스 글꼴'
+            if (-not $font) { $font = Find-Element $root 'Interface Font' }
+            if ($font -and -not $font.Current.IsOffscreen) {
+                Capture-Window $hwnd "$label-appearance-font-96dpi"
+            } else {
+                Write-Host 'Appearance font row was not visibly confirmed; keep the General settings capture.'
+            }
+            Write-Host "Captured the $label file list and settings at $dpi DPI."
         }
-        Write-Host "Captured both $label surfaces at $dpi DPI."
+        if ($case -gt 0) {
+            if (-not (Test-Path -LiteralPath $log -PathType Leaf)) { throw 'Native app diagnostic log missing.' }
+            $nativeLines = @(Get-Content -LiteralPath $log | Select-String -SimpleMatch '[NATIVE-TEXT]')
+            if (-not ($nativeLines -match 'configured glyph renderer') -or -not ($nativeLines -match 'gray cache-miss glyphs=')) {
+                throw 'Native renderer was not confirmed in the running application.'
+            }
+            $nativeLines | Out-File -LiteralPath (Join-Path $out.FullName "$label-native-text-counters.txt") -Encoding utf8
+        }
     } catch {
         $captureErrors += "$label : $($_.Exception.Message)"
         Write-Warning $captureErrors[-1]
