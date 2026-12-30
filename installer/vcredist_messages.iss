@@ -1,4 +1,4 @@
-english.VCRedistTitle=Required Microsoft component
+﻿english.VCRedistTitle=Required Microsoft component
 english.VCRedistSubtitle=Set up the Visual C++ Redistributable (x64) before installing MTT.
 english.VCRedistInstructions=1. Click Download from Microsoft.%n2. Open the downloaded file and complete the Microsoft installation. Restart Windows first if requested.%n3. Return here, click Check again, then Next.%nFor offline installation, obtain this component on another computer and install it first.
 english.VCRedistDownloadButton=Download from Microsoft
@@ -42,3 +42,13 @@ greek.VCRedistRecheckButton=Έλεγχος ξανά
 greek.VCRedistReady=Εντοπίστηκε το Microsoft Visual C++ Redistributable (x64). Πατήστε «Επόμενο».
 greek.VCRedistMissing=Το Microsoft Visual C++ Redistributable (x64) δεν είναι εγκατεστημένο. Εγκαταστήστε το για να συνεχίσετε.
 greek.VCRedistOpenFailed=Δεν ήταν δυνατό το άνοιγμα της λήψης. Ανοίξτε αυτήν τη διεύθυνση στο πρόγραμμα περιήγησης:
+
+
+korean.VCRedistTitle=필수 Microsoft 구성 요소
+korean.VCRedistSubtitle=MTT를 설치하기 전에 Visual C++ 재배포 가능 패키지(x64)를 설치해 주세요.
+korean.VCRedistInstructions=1. Microsoft에서 다운로드 버튼을 클릭합니다.%n2. 내려받은 파일을 실행하여 설치합니다. 재시작이 필요하면 먼저 Windows를 재시작합니다.%n3. 이 화면에서 다시 확인을 누른 후 다음을 클릭합니다.%n오프라인 설치는 다른 PC에서 해당 파일을 받아 먼저 설치해 주세요.
+korean.VCRedistDownloadButton=Microsoft에서 다운로드
+korean.VCRedistRecheckButton=다시 확인
+korean.VCRedistReady=Microsoft Visual C++ 재배포 가능 패키지(x64)가 설치되어 있습니다. 다음을 클릭해 주세요.
+korean.VCRedistMissing=Microsoft Visual C++ 재배포 가능 패키지(x64)가 설치되어 있지 않습니다. 먼저 설치해 주세요.
+korean.VCRedistOpenFailed=다운로드를 열 수 없습니다. 브라우저에서 다음 주소를 열어 주세요:

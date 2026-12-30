@@ -45,8 +45,7 @@ The script uses separate Cargo target directories:
 - Standard: `target/installer-browser-updates/release`
 - No-update: `target/installer-no-update/release`
 
-Each directory receives verified runtime DLLs staged from `target/release` if
-they are not already present. The existing DLL hash checks remain mandatory.
+Each directory receives the verified PDFium runtime staged from `target/release`. The Korean fork installer intentionally omits the separately available libmpv runtime. See [VIDEO-RUNTIME.md](VIDEO-RUNTIME.md); existing user-supplied DLLs are left in place. PDFium hash checks remain mandatory.
 The installer no longer builds or registers a signed MSIX package or Explorer
 command DLL. Obsolete integration files are removed during installation; no MSIX
 registration or unregistration scripts are packaged or executed.
@@ -111,3 +110,9 @@ Rebuilding changes the artifact hashes. Recompute SHA-256 values and scan the
 exact final installers before referring to their results in release notes.
 `SHA256SUMS-0.2.9.txt` identifies the already-prepared v0.2.9 files only, not future
 rebuilds. Renaming an existing installer does not change its hash.
+
+### Search service lifecycle and data
+
+Setup uses the system Program Files product directory and requires elevation only for installation and removal. Before replacing any files, it rejects reparse points, unsafe owners/writable ACLs, and differently configured services using the same name. It starts the verified LocalSystem service and requires its running status. Setup reports a failure if registration or start fails. The Start Menu application runs normally under the user's account. An uninstall removes the verified service but retains user preferences and search-cache files; a subsequent fresh registration regenerates recognized cache files. Unexpected files in the cache cause a safe refusal, not recursive deletion.
+
+The public fork builds against Inno Setup 6.5+ with Korean and existing upstream installer languages. It does not package Microsoft icon artwork. Shortcuts use the machine's local Explorer icon.

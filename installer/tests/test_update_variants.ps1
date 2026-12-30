@@ -65,9 +65,10 @@ Uninstallable=no
 
 try {
     # Inno Setup validates these file inputs but output/installation is disabled.
-    foreach ($name in @('mtt-file-manager.exe', 'mtt-search-service.exe', 'pdfium.dll', 'libmpv-2.dll')) {
+    foreach ($name in @('mtt-file-manager.exe', 'mtt-search-service.exe', 'pdfium.dll')) {
         Set-Content -LiteralPath (Join-Path $WorkDirectory $name) -Value 'fixture'
     }
+    Copy-Item -LiteralPath (Join-Path $installerRoot 'search_service_guard.ps1') -Destination $WorkDirectory
     Invoke-CompileCase 'No-update installer excludes a missing helper' @('/DNoOnlineUpdates=1') '-no-update'
     Invoke-CompileCase 'Standard installer excludes a missing helper and keeps its asset name' @() ''
     $installerSource = Get-Content -LiteralPath (Join-Path $installerRoot 'setup.iss') -Raw
