@@ -111,54 +111,80 @@ try {
     $profile = Get-CimInstance Win32_UserProfile | Where-Object SID -eq $account.SID.Value | Select-Object -First 1
     if (-not $profile) { throw 'Standard-user profile was not loaded.' }
     $userState = Join-Path $profile.LocalPath 'AppData\Local\MTT-File-Manager\state\app_state.db'
-    # The app intentionally protects its per-user DB. Hash it as that exact
-    # ordinary user rather than reading or changing another user's ACL.
-    & icacls.exe $initial /grant ('*'+$account.SID.Value+':(OI)(CI)M') | Out-Null
-    if ($LASTEXITCODE) { throw 'Could not permit write-back to synthetic fixture only.' }
-
+    # Read the synthetic user's private state with that user's authenticated
+    # token. No ACL change, owner override, second child process, or privilege bypass.
+    Add-Type @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security;
+using System.Security.Cryptography;
+using System.Security.Principal;
+public static class MttOrdinaryStateProbe {
+    [DllImport("advapi32.dll", EntryPoint="LogonUserW", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern bool LogonUser(string user,string domain,IntPtr password,int type,int provider,out IntPtr token);
+    [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+    public static string Hash(string user,string domain,SecureString secret,string state,string blockedWrite) {
+        IntPtr password=Marshal.SecureStringToGlobalAllocUnicode(secret), token=IntPtr.Zero;
+        try {
+            if(!LogonUser(user,domain,password,2,0,out token)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            using(WindowsImpersonationContext context=WindowsIdentity.Impersonate(token)) {
+                if(!String.IsNullOrEmpty(blockedWrite)) {
+                    bool refused=false;
+                    try { using(var stream=new FileStream(blockedWrite,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {} }
+                    catch(UnauthorizedAccessException) { refused=true; }
+                    if(!refused) throw new IOException("Unexpected ordinary-user write in protected installation directory.");
+                }
+                using(var stream=File.OpenRead(state))
+                using(var sha=SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","");
+            }
+        } finally {
+            if(token!=IntPtr.Zero) CloseHandle(token);
+            Marshal.ZeroFreeGlobalAllocUnicode(password);
+        }
+    }
+}
+'@
     function Get-UserStateHash([bool]$CheckInstallPermissions) {
-        $proof = Join-Path $initial ('state-proof-'+[guid]::NewGuid().ToString('N')+'.txt')
-        $statePath = $userState.Replace("'","''")
-        $proofPath = $proof.Replace("'","''")
-        $blockedPath = (Join-Path $install ('unauthorized-fixture-'+[guid]::NewGuid().ToString('N')+'.txt')).Replace("'","''")
-        $command = '$ErrorActionPreference = "Stop"; '
-        if ($CheckInstallPermissions) {
-            $command += 'try { [IO.File]::WriteAllText('+"'"+$blockedPath+"'"+',""); throw "Unexpected standard-user installation-directory write"; } catch [UnauthorizedAccessException] { }; '
-        }
-        $command += '(Get-FileHash -LiteralPath '+"'"+$statePath+"'"+' -Algorithm SHA256).Hash | Set-Content -LiteralPath '+"'"+$proofPath+"'"+' -Encoding ASCII'
-        $null = [scriptblock]::Create($command) # Validate syntax before launch.
-        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-        $check = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Credential $cred -LoadUserProfile -WorkingDirectory $initial -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',$encoded) -PassThru
-        if (-not $check.WaitForExit(15000)) { $check.Kill(); throw 'Ordinary-user state verifier timed out.' }
-        if ($check.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $proof)) {
-            throw 'Ordinary-user state or protected installation ACL validation failed.'
-        }
-        $digest=(Get-Content -LiteralPath $proof -Raw).Trim()
-        Remove-Item -LiteralPath $proof -Force
+        $blockedPath = if ($CheckInstallPermissions) {
+            Join-Path $install ('unauthorized-fixture-'+[guid]::NewGuid().ToString('N')+'.txt')
+        } else { '' }
+        $digest = [MttOrdinaryStateProbe]::Hash($user,$env:COMPUTERNAME,$secret,$userState,$blockedPath)
         if ($digest -notmatch '^[A-Fa-f0-9]{64}$') { throw 'Invalid ordinary-user state digest.' }
         return $digest
     }
-    $stateHash = Get-UserStateHash $true
-    Write-Host 'Standard user could read its own preferences but could not write protected installation directory.'
+    $stateHash = $null
+    $stateProofError = $null
+    try {
+        $stateHash = Get-UserStateHash $true
+        Write-Host 'Standard user could read its own preferences but could not write protected installation directory.'
+    } catch {
+        $stateProofError = $_.Exception.Message
+        Write-Warning "Ordinary-user state integrity probe failed: $stateProofError"
+    }
 
     $hmac = Join-Path $cache 'hmac_key.bin'
     $cacheHash = (Get-FileHash -LiteralPath $hmac).Hash
     Run-Setup $installer 'upgrade-existing-owned-service' $true
     Assert-Installed
     if ((Get-FileHash -LiteralPath $hmac).Hash -ne $cacheHash) { throw 'Upgrade replaced the search cache authentication key.' }
-    if ((Get-UserStateHash $false) -ne $stateHash) { throw 'Upgrade modified the ordinary-user preferences database.' }
-    Write-Host 'Same-version upgrade preserved registered service/cache and ordinary-user state.'
+    if ($stateHash -and (Get-UserStateHash $false) -ne $stateHash) { throw 'Upgrade modified the ordinary-user preferences database.' }
+    Write-Host 'Same-version upgrade preserved registered service and cache.'
+    if ($stateHash) { Write-Host 'Ordinary-user preference hash unchanged across upgrade.' }
 
     $uninstall = @(Get-ChildItem -LiteralPath $install -Filter 'unins*.exe' -File)
     if ($uninstall.Count -ne 1) { throw 'Expected one uninstaller.' }
     Run-Setup $uninstall[0].FullName 'uninstall' $true
     if (@(Get-MttServiceRegistration).Count) { throw 'Service remained after uninstall.' }
     if (Test-Path (Join-Path $install 'mtt-file-manager.exe')) { throw 'App binary remained after uninstall.' }
-    if ((Get-UserStateHash $false) -ne $stateHash -or
+    if (($stateHash -and (Get-UserStateHash $false) -ne $stateHash) -or
         (Get-FileHash -LiteralPath $hmac).Hash -ne $cacheHash) {
         throw 'Uninstall destroyed user state or search-cache data.'
     }
-    Write-Host 'Uninstall removed owned app/service, retained ordinary-user preferences and cache.'
+    Write-Host 'Uninstall removed owned app/service and retained search cache.'
+    if ($stateHash) { Write-Host 'Ordinary-user preference hash unchanged across uninstall.' }
+    if ($stateProofError) { throw "Installer lifecycle passed, but ordinary-user state integrity/ACL proof failed: $stateProofError" }
 } finally {
     if ($app -and -not $app.HasExited) { $app.Kill(); $app.WaitForExit() }
     # Only delete disposable test fixtures; the VM is discarded after tests.
