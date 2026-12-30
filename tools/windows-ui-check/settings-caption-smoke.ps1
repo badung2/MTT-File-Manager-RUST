@@ -24,6 +24,8 @@ public static class MttSettingsCaptionProbe {
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd,int command);
+    public static string Title(IntPtr hwnd) { var title=new StringBuilder(512); GetWindowText(hwnd,title,title.Capacity); return title.ToString(); }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd,out Rect rect);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int w,int h,uint flags);
     [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
@@ -63,8 +65,9 @@ public static class MttSettingsCaptionProbe {
         Thread.Sleep(700);
         Rect rect;
         if(!GetWindowRect(hwnd,out rect)) return false;
-        return Click(hwnd,rect.Left+(rect.Right-rect.Left)*3/4,rect.Top+(rect.Bottom-rect.Top)*3/4)
-            && GetForegroundWindow()==hwnd;
+        if(!Click(hwnd,rect.Left+(rect.Right-rect.Left)*3/4,rect.Top+(rect.Bottom-rect.Top)*3/4)) return false;
+        Thread.Sleep(350);
+        return GetForegroundWindow()==hwnd;
     }
     public static void Drag(IntPtr hwnd,int x,int y,int dx,int dy) {
         if(GetAncestor(WindowFromPoint(new Point {X=x,Y=y}),2)!=hwnd || GetForegroundWindow()!=hwnd)
@@ -107,12 +110,21 @@ try {
         Start-Sleep -Seconds 1
     }
     if ($hwnd -eq [IntPtr]::Zero) { throw 'No actual MTT root window.' }
+    $null=[MttSettingsCaptionProbe]::ShowWindowAsync($hwnd,3)
     $ws=New-Object -ComObject WScript.Shell
-    $null=$ws.AppActivate($app.Id)
-    $null=[MttSettingsCaptionProbe]::SetForegroundWindow($hwnd)
-    Start-Sleep -Milliseconds 600
+    for ($retry=0;$retry -lt 4;$retry++) {
+        $foreground=[MttSettingsCaptionProbe]::GetForegroundWindow()
+        if ($foreground -eq $hwnd) { break }
+        if ([MttSettingsCaptionProbe]::Title($foreground) -eq 'Microsoft account') {
+            $null=[MttSettingsCaptionProbe]::ShowWindowAsync($foreground,6)
+        }
+        $null=$ws.AppActivate($app.Id)
+        $null=[MttSettingsCaptionProbe]::SetForegroundWindow($hwnd)
+        Start-Sleep -Milliseconds 700
+    }
     if ([MttSettingsCaptionProbe]::GetForegroundWindow() -ne $hwnd -and
         -not [MttSettingsCaptionProbe]::Focus($hwnd)) { throw 'Cannot focus verified MTT root window.' }
+    Start-Sleep -Milliseconds 800
 
     function Get-Bounds {
         $rect=New-Object MttSettingsCaptionProbe+Rect
