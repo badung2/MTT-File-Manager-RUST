@@ -1,0 +1,49 @@
+name: Verify delivered MTT selection input without rebuilding
+on:
+  push:
+    branches: [selection-input-proof]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  input-proof:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - theme: light
+            view: list
+          - theme: dark
+            view: list
+          - theme: light
+            view: grid
+          - theme: light
+            view: column_list
+          - theme: light
+            view: miller
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: 18256346486
+          run-id: 52777120609
+          github-token: ${{ github.token }}
+          path: tested-release
+          merge-multiple: true
+      - shell: powershell
+        run: |
+          python -m pip install --disable-pip-version-check Pillow==11.3.0
+          if ($LASTEXITCODE) { throw 'Pillow install failed' }
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/selection-input-baseline.ps1 -Candidate tested-release -Theme ${{ matrix.theme }} -ViewMode ${{ matrix.view }}
+          if ($LASTEXITCODE) { throw 'Selection input proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: MTT-baseline-selector-${{ matrix.theme }}-${{ matrix.view }}
+          path: selection-proof-${{ matrix.theme }}-${{ matrix.view }}/
+          if-no-files-found: warn
+          retention-days: 7
