@@ -287,7 +287,7 @@ function Assert-CopySelection([IntPtr]$Handle,[string[]]$Names,[string]$Phase='s
             return
         }
     } while ([DateTime]::UtcNow -lt $end)
-    Write-Host "First copy failed in $Phase: expected $($Names -join ','); actual $($actual -join ','); clipboard seq=$seq->$([LocalSearchCapture]::GetClipboardSequenceNumber())"
+    Write-Host "First copy failed in ${Phase}: expected $($Names -join ','); actual $($actual -join ','); clipboard seq=$seq->$([LocalSearchCapture]::GetClipboardSequenceNumber())"
     Take-Shot $Handle "diagnostic-$Phase-copy-failed"
     Report-UIA $Handle "diagnostic-$Phase-copy-failed"
     if ($Phase -eq 'reset-Alpha') {
