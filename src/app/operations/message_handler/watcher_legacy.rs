@@ -434,8 +434,6 @@ impl ImageViewerApp {
                             // and the new stat on next tag load refreshes it.
                             self.app_state_db
                                 .rename_cached_file_entry(&cleaned_old, &cleaned_new);
-                            self.move_watcher_rename_tags(&cleaned_old, &cleaned_new);
-                            self.reload_visible_tag_views();
 
                             let in_current = |parent: &Path| {
                                 watcher_path_matches_current_folder(parent, current_path_norm)
@@ -723,9 +721,6 @@ impl ImageViewerApp {
                 paths_to_remove_from_ui.len()
             );
             self.skip_next_auto_reload = true;
-        }
-        if !paths_to_remove_from_ui.is_empty() {
-            self.clear_tag_assignments_for_paths(&paths_to_remove_from_ui);
         }
 
         let unbatched_events = processed_events.saturating_sub(batched_remove_events);

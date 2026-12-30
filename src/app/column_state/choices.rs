@@ -24,10 +24,7 @@ fn additional(layout: &ColumnLayout, catalog: &[PropertyColumn]) -> Vec<(ColumnI
         .filter(|column| {
             matches!(
                 column.id,
-                ColumnId::Property(_)
-                    | ColumnId::Tags
-                    | ColumnId::OriginalLocation
-                    | ColumnId::Location
+                ColumnId::Property(_) | ColumnId::OriginalLocation | ColumnId::Location
             )
         })
         .map(|column| (column.id, label(column.id, catalog)))
@@ -62,11 +59,11 @@ mod tests {
         let choices = additional(&layout, &catalog);
         assert_eq!(
             choices.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            [ColumnId::Tags, property]
+            [property]
         );
-        assert_eq!(choices[1].1, "Length");
+        assert_eq!(choices[0].1, "Length");
         layout.set_visible(property, false);
-        assert_eq!(additional(&layout, &catalog).len(), 1);
+        assert!(additional(&layout, &catalog).is_empty());
     }
 
     #[test]

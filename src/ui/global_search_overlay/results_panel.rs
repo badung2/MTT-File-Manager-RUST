@@ -9,7 +9,7 @@ use super::actions::{self, ResultAction};
 use super::layout::TOOLBAR_HEIGHT;
 use super::query_dispatch::deadline_reached;
 use super::scrollbar;
-use super::{result_row, results_toolbar, search_status, tagged_results};
+use super::{result_row, results_toolbar, search_status};
 
 const SCROLL_SENSITIVITY: f32 = 5.0;
 const ACTIVE_SCROLL_WINDOW_MS: u64 = 80;
@@ -24,11 +24,6 @@ pub(super) fn render_results_panel(
     rect: egui::Rect,
     hover_color: egui::Color32,
 ) {
-    if app.global_search.regex_error.is_none()
-        && (!app.global_search.loading || !app.global_search.results.is_empty())
-    {
-        tagged_results::ensure_for_active_filter(app);
-    }
     let rename_active_at_frame_start = app.global_search.rename_state.is_some();
 
     let filtered_indices = if app.global_search.everything_view.is_active() {

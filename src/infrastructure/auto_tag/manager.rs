@@ -18,6 +18,19 @@ pub struct AutoTagManager {
 }
 
 impl AutoTagManager {
+    pub fn disabled(ui_ctx: eframe::egui::Context) -> Self {
+        let (command_sender, _) = channel();
+        let (_, event_receiver) = channel();
+        Self {
+            command_sender,
+            event_receiver,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            worker_handle: None,
+            pending_applied: Vec::new().into_iter(),
+            ui_ctx,
+        }
+    }
+
     pub fn start(
         app_state_db: Arc<crate::infrastructure::app_state_db::AppStateDb>,
         rules: Vec<AutoTagRule>,

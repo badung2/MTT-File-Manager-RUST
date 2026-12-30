@@ -23,6 +23,7 @@ fn menu_ids(layout: &ColumnLayout, scope: ColumnScope, is_onedrive_folder: bool)
     let mut columns: Vec<_> = layout
         .columns
         .iter()
+        .filter(|column| column.id != ColumnId::Tags)
         .filter(|column| column.visible || defaults.is_visible(column.id))
         .filter(|column| column.id != ColumnId::Status || is_onedrive_folder)
         .collect();

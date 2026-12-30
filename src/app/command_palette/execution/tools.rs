@@ -29,7 +29,6 @@ pub(super) fn execute(app: &mut ImageViewerApp, command: Command, ctx: &egui::Co
                 app.open_cleanup_modal(root);
             }
         }
-        Command::ManageTags => app.show_tag_manager = true,
         Command::BulkThumbnails => app.start_bulk_thumbnail_scan(),
         Command::MapNetworkDrive => app.start_network_drive_dialog(None),
         Command::DisconnectNetworkDrive => {

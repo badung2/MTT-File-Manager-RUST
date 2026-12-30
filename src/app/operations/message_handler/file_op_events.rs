@@ -758,13 +758,6 @@ impl ImageViewerApp {
         self.remap_visual_caches_for_paths(&renamed);
         self.invalidate_listing_subtrees(&[path.clone(), new_path.clone()]);
         self.sidebar_tree.remap_renamed_folder(&path, &new_path);
-        // Deferred listings also own their rows: a case-folded tag pass
-        // would otherwise remap the sibling before its scan returns.
-        self.move_tag_assignments_with_renamed_panels(
-            &renamed,
-            active_rows.is_some(),
-            inactive_rows.is_some(),
-        );
 
         if self.global_search.active {
             let search = search.get_or_init(|| rename.for_search());
@@ -1003,8 +996,6 @@ impl ImageViewerApp {
         if !copied_dests.is_empty() {
             timing.lap("copy_write_activity");
             completed_at.clear_write_activity(&copied_dests);
-            timing.lap("copy_tag_cleanup");
-            self.clear_tag_assignments_for_copied_paths(&copied_dests);
         }
 
         if active {
@@ -1097,9 +1088,7 @@ impl ImageViewerApp {
             completed_at.clear_write_activity(std::slice::from_ref(dest_path));
             let moves = [(source_path.clone(), dest_path.clone())];
             self.remap_visual_caches_for_paths(&moves);
-            self.move_tag_assignments_for_path(&source_path, dest_path);
             self.enqueue_thumbnail_cache_renames(&moves);
-            self.reload_visible_tag_views();
         }
 
         let affected = [&source_folder, &dest_folder];
@@ -1128,8 +1117,6 @@ impl ImageViewerApp {
         self.cache_manager.clear_failed();
         crate::workers::thumbnail::clear_all_failures();
 
-        let had_moves = !targets.known_moved_pairs.is_empty();
-        self.move_tag_assignments_for_paths(&targets.known_moved_pairs);
         targets.separate_merged_directories();
         let known_moved_pairs = targets.known_moved_pairs;
         let moved_dests: Vec<_> = known_moved_pairs
@@ -1141,9 +1128,6 @@ impl ImageViewerApp {
         }
         self.remap_visual_caches_for_paths(&known_moved_pairs);
         self.enqueue_thumbnail_cache_renames(&known_moved_pairs);
-        if had_moves {
-            self.reload_visible_tag_views();
-        }
         if let Some((source, destination)) = fast_moved_directory {
             // Descendant paths were intentionally not enumerated. Invalidate
             // both subtree caches and rediscover folder covers at the new root.

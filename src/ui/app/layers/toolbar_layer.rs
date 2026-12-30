@@ -93,6 +93,7 @@ pub(crate) fn render_toolbar_layer(app: &mut ImageViewerApp, root_ui: &mut egui:
                 sidebar_mode: prefs.sidebar_mode,
                 dual_panel: app.dual_panel_enabled,
             });
+            let search_contents = app.active_local_search_contents();
             let action = render_toolbar(
                 ui,
                 &app.navigation_state.current_path,
@@ -116,7 +117,7 @@ pub(crate) fn render_toolbar_layer(app: &mut ImageViewerApp, root_ui: &mut egui:
                     },
                 },
                 &mut app.search_query,
-                app.local_search_include_subfolders,
+                search_contents,
                 app.is_item_dragging,
                 can_go_back,
                 can_go_forward,
@@ -200,11 +201,15 @@ pub(crate) fn render_toolbar_layer(app: &mut ImageViewerApp, root_ui: &mut egui:
                     }
                     ToolbarAction::SubmitSearch => app.submit_local_search(),
                     ToolbarAction::DropItemsTo(folder) => app.drop_dragged_items_into(&folder),
-                    ToolbarAction::ToggleSearchSubfolders => {
-                        app.toggle_local_search_subfolders();
+                    ToolbarAction::ToggleSearchMode => {
+                        app.toggle_local_search_mode();
                     }
                     ToolbarAction::Search(query) => {
-                        app.filter_items();
+                        if !crate::domain::special_paths::is_search_view_path(
+                            &app.navigation_state.current_path,
+                        ) {
+                            app.filter_items();
+                        }
                         app.on_local_search_changed();
                         // Resolve the selection in the restored listing before asking
                         // the view to reveal it at its new position.

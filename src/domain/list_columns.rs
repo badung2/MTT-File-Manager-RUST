@@ -81,7 +81,8 @@ impl ColumnLayout {
 
     pub fn normalize(&mut self) {
         let mut seen = HashSet::new();
-        self.columns.retain(|column| seen.insert(column.id));
+        self.columns
+            .retain(|column| column.id != ColumnId::Tags && seen.insert(column.id));
         if !seen.contains(&ColumnId::Name) {
             self.columns.insert(
                 0,
@@ -195,6 +196,18 @@ impl ColumnPreferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_tag_column_is_removed_without_resetting_other_columns() {
+        let mut preferences = ColumnPreferences::default();
+        preferences.files.set_visible(ColumnId::Tags, true);
+        preferences.files.set_visible(ColumnId::Date, false);
+        let json = serde_json::to_string(&preferences).unwrap();
+        let restored = ColumnPreferences::load(Some(&json));
+        assert!(!restored.files.columns.iter().any(|column| column.id == ColumnId::Tags));
+        assert!(!restored.files.is_visible(ColumnId::Date));
+        assert!(restored.files.is_visible(ColumnId::Name));
+    }
+
     #[test]
     fn name_is_movable_but_cannot_be_hidden() {
         let mut layout = ColumnLayout::defaults(ColumnScope::Files);

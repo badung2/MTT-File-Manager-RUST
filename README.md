@@ -7,9 +7,11 @@
 - **한국어:** 설정의 일반 탭에서 `한국어`를 선택할 수 있습니다. 저장된 언어 및 설치 시 지정한 언어가 없는 경우, Windows 표시 언어가 한국어이면 자동 선택됩니다.
 - **아이콘:** 기본 폴더 아이콘은 실행 중 Windows Shell에서 가져옵니다. 메인 창, 작업표시줄의 실행 중 아이콘, 알림 영역과 바로가기는 해당 PC의 `explorer.exe` 아이콘을 사용합니다. 포터블 EXE 파일 자체의 아이콘은 MTT 것으로 유지합니다. 탐색기 아이콘이 표시되는 포터블 바로가기가 필요하면 EXE가 있는 폴더의 PowerShell에서 `./MTT-File-Manager-KR-Portable-x64.exe --create-shortcut`을 한 번 실행하세요. 같은 폴더에 `.lnk`가 생깁니다. 자동으로 만들거나 기존 바로가기를 덮어쓰지 않습니다.
 - **글꼴:** 기본 UI 글꼴은 시스템에 Segoe UI Variable이 있으면 우선 사용하고, 한국어는 맑은 고딕을 우선 사용합니다. Windows DirectWrite의 기본 모니터 설정으로 글리프를 렌더링합니다. Windows ClearType이 활성화된 지원 불투명 WGPU 창에서는 영어 글자에 RGB ClearType을 사용하고, 한글 및 투명·미지원 화면에는 네이티브 회색조를 사용합니다. 줄바꿈, 선택, 커서와 IME 입력은 기존 egui 경로를 유지하며 사용자 지정 및 미지원 글꼴(기본값이 아닌 가변 글꼴 축 포함)도 기존 방식으로 표시합니다. Windows 글꼴을 배포하지 않으며 Windows 파일 탐색기와 픽셀 단위의 동일성까지 보장하지는 않습니다.
-- **테스트 빌드:** [Windows 빌드](https://github.com/badung2/MTT-File-Manager-RUST/actions)에서 성공한 실행의 결과물을 받을 수 있습니다. 이 빌드는 테스트용으로, 원본 설치 프로그램과 구분됩니다. ZIP을 별도 폴더에 풀고 `mtt-file-manager.exe`를 실행하세요. 테스트 빌드는 기본 탐색기나 Windows 서비스를 설치하지 않으며, 기존 MTT와 사용자 설정 저장소는 공유합니다. 동영상 기능을 쓰려면 [검증한 libmpv DLL](third_party_licenses/PROVENANCE.md)을 별도로 받아 실행 파일 옆에 두세요. 기존 Everything 연결과 파일 관리 기능은 변경하지 않았습니다.
+- **설치판:** [Windows 빌드](https://github.com/badung2/MTT-File-Manager-RUST/actions)의 성공한 실행에서 `MTT-File-Manager-KR-Setup-x64` 결과물을 내려받아 압축을 풀고 `MTT-File-Manager-KR-Setup-x64.exe`를 실행하세요. 설치 시 관리자 권한으로 `C:\Program Files\MTT File Manager`에 프로그램과 검색 색인 서비스를 등록합니다. 이후 시작 메뉴에서 일반 사용자 권한으로 실행할 수 있습니다. 설치판은 기본 탐색기 설정을 변경하지 않으며 업그레이드 시 사용자 설정과 검색 색인 캐시를 보존합니다.
+- **태그:** 이 포크에서는 MTT 자체 태그 메뉴, 자동 태그, 태그 검색·보기 기능을 사용하지 않습니다. 기존 태그 레코드는 삭제하지 않고 보존합니다.
+- **포터블:** `MTT-File-Manager-KR-Portable-XZ-x64` 결과물은 단일 실행 파일입니다. 서비스를 설치하지 않으므로 내장 전체 드라이브 색인에는 설치판을 권장합니다. 현재 폴더와 하위 폴더의 파일 이름 및 텍스트 내용 검색은 포터블에서도 사용할 수 있습니다. 동영상 기능을 사용하려면 [별도 libmpv DLL 설치 방법](installer/VIDEO-RUNTIME.md)을 참고하세요. 설치판 및 포터블은 libmpv DLL을 포함하지 않습니다.
 
-원본 저작권은 MTTamurex와 기여자들에 있습니다. 이 저장소에서 작성한 코드는 [Apache License 2.0](LICENSE)을 따르며, MIT로 변경하지 않았습니다. 원본 [NOTICE](NOTICE), [별도 구성요소 라이선스](THIRD_PARTY_NOTICES.md), [전문과 출처](third_party_licenses/)를 보존했습니다. 이 포크는 한국어 번역, 시스템 아이콘·글꼴 적용, Windows CI를 추가했습니다.
+원본 저작권은 MTTamurex와 기여자들에 있습니다. 이 저장소에서 작성한 코드는 [Apache License 2.0](LICENSE)을 따르며, MIT로 변경하지 않았습니다. 원본 [NOTICE](NOTICE), [별도 구성요소 라이선스](THIRD_PARTY_NOTICES.md), [전문과 출처](third_party_licenses/)를 보존했습니다. 이 포크는 한국어 번역, 시스템 아이콘·글꼴 적용, 검색 및 설치 개선, Windows CI를 추가했습니다.
 
 The Korean Windows fork preserves the original Apache-2.0 license and copyright of MTTamurex and contributors. Third-party components keep their own terms. The upstream installer links below refer to the original project, not this fork's [Windows CI builds](https://github.com/badung2/MTT-File-Manager-RUST/actions).
 
@@ -17,7 +19,7 @@ MTT File Manager is a native Windows file manager built in Rust, designed to com
 
 Inspired by Windows File Explorer, its intuitive interface and familiar interaction patterns make the transition seamless, allowing users to perform everyday file management tasks naturally without having to relearn their usual workflows.
 
-Beyond conventional file management, MTT offers tabbed navigation, side-by-side browsing, instant indexed search, integrated previews for images, documents, and multimedia, as well as built-in tools for file organization, tagging, archive management, disk usage analysis, and cleanup.
+Beyond conventional file management, MTT offers tabbed navigation, side-by-side browsing, instant indexed search, integrated previews for images, documents, and multimedia, as well as built-in tools for file organization, archive management, disk usage analysis, and cleanup.
 
 **[Download for Windows (x64)](https://github.com/MTTamurex/MTT-File-Manager-RUST/releases/latest)** · [Installation](#download--install-windows) · [Key features](#key-features) · [Known issues](#known-issues) · [Security](#security) · [Privacy](#privacy)
 
@@ -41,7 +43,7 @@ Beyond conventional file management, MTT offers tabbed navigation, side-by-side 
 
 ## Key Features
 
-[Navigation](#interface--navigation) · [Appearance](#appearance) · [Tags](#tags) · [Previews](#file--media-preview) · [Viewers](#image-pdf-docx-xlsx--text-viewers) · [Video player](#video-player) · [Drives](#drive-information) · [Disk usage](#disk-usage-analyzer) · [Search](#global-search) · [File operations](#file-operations) · [Organizer](#automatic-file-organizer) · [Cache](#performance--cache)
+[Navigation](#interface--navigation) · [Appearance](#appearance) · [Previews](#file--media-preview) · [Viewers](#image-pdf-docx-xlsx--text-viewers) · [Video player](#video-player) · [Drives](#drive-information) · [Disk usage](#disk-usage-analyzer) · [Search](#global-search) · [File operations](#file-operations) · [Organizer](#automatic-file-organizer) · [Cache](#performance--cache)
 
 ### Interface & Navigation
 
@@ -64,13 +66,13 @@ Beyond conventional file management, MTT offers tabbed navigation, side-by-side 
 #### Views and controls
 
 - **View modes** — Choose **Grid** for thumbnails, **Details** to compare file properties, or **Column List** for a compact list that scrolls horizontally. **Miller's Columns** keeps parent folders visible as you go deeper. Navigate with the keyboard, drag a rectangle to select several items, or click a selected item's name to rename it. Context menus and drag-and-drop work across columns
-- **File grouping** — Group by name, date, type, size, or an enabled property or tag column. Reverse the group order, collapse a section, or right-click a group header for **Collapse all groups** and **Expand all groups**. MTT remembers grouping between sessions, including in Miller's Columns
+- **File grouping** — Group by name, date, type, size, or an enabled property column. Reverse the group order, collapse a section, or right-click a group header for **Collapse all groups** and **Expand all groups**. MTT remembers grouping between sessions, including in Miller's Columns
 - **Folder placement** — Choose **First**, **Last**, or **Mixed** from the toolbar. **Mixed** sorts files and folders together by the selected criterion
 - **Command palette** — Press `Ctrl+Shift+P` or click the status-bar button. Search by name, browse categories with the keyboard, or turn on **Available only** to see what you can do in the current view. For example, select a drive in **This PC** to find **Open disk analyzer** or **Clean up drive…** when available
 - **Command bar** — Press `Ctrl+Shift+B` or use **Hide command bar** in **Settings > General**. The choice applies to all tabs in the window and persists between sessions. When the bar is hidden, the sidebar and dual-panel buttons appear on the navigation bar if space permits
 - **Search settings** — Press `Ctrl+,` to open **Settings**, then `Ctrl+F` to search by name, description, option, or keyboard shortcut. Click a result or use the arrow keys and `Enter` to jump to the matching control. Press `Esc` to clear the search
 - **Keyboard and mouse shortcuts** — In **Settings > Keyboard Shortcuts**, customize navigation, tab, panel, and other shortcuts, including assigning `Backspace` to go up a folder. Custom bindings take priority. By default, `Ctrl+I` inverts the selection, `Ctrl` + mouse wheel cycles views, and `Ctrl+Shift` + mouse wheel adjusts Grid thumbnails
-- **Customizable columns** — In **Details**, drag headers to reorder columns, right-click a header to show or hide columns, or search for Windows file properties and tags to add. Active columns appear first in the picker. MTT saves separate layouts for regular folders, This PC, and the Recycle Bin
+- **Customizable columns** — In **Details**, drag headers to reorder columns, right-click a header to show or hide columns, or search for Windows file properties to add. Active columns appear first in the picker. MTT saves separate layouts for regular folders, This PC, and the Recycle Bin
 - **File-list preferences** — In **Settings > File browsing**, choose automatic sizing, manual widths remembered per folder, or **Fit columns to panel**. Wide lists scroll horizontally. Details, Column List, and Miller's Columns shorten long names in the middle to keep both ends visible. You can disable hover previews separately
 - **Date formats** — Choose DD/MM/YYYY, MM/DD/YYYY, or YYYY-MM-DD for displayed dates and Global Search date filters
 - **Per-folder view locks** — Preserve the view mode, sorting, grouping, and folder placement for one folder or its entire tree. Inherited locks identify the folder where you can remove them
@@ -80,7 +82,7 @@ Beyond conventional file management, MTT offers tabbed navigation, side-by-side 
 - **Address bar** — Press `Ctrl+L` to select the full path for copying or editing. As you type a path, use the up and down arrow keys to choose a matching file or folder. `Tab` completes the path, `Enter` opens the selection, and `Esc` dismisses suggestions
 - **Breadcrumbs** — Click a parent folder to open it. Local paths start with **This PC** and the drive label. MTT shortens common Windows folder names and shows the provider and account for supported cloud locations. Edit the address to see the filesystem path
 - **Typing in a folder** — In **Settings > File browsing > Typing in a folder**, choose **Select by name** (the default) to jump to the first name starting with what you type, or **Type in local search** to filter the list as you type
-- **Folder navigation and search** — **Up** selects the folder you just left. The toolbar search filters the current folder by default. Click the folder icon in the search box to toggle **Include subfolders**. In **Details**, the **Folder** column shows where each match lives. Choose **Open item location** to select it in its folder
+- **Folder navigation and search** — **Up** selects the folder you just left. The toolbar's folder-icon mode searches file and folder names within the current folder and all its subfolders. Click the icon to switch to document mode: search file names or literal, case-insensitive text contents within the same subtree. Text scanning supports common source/config/text formats (including PHP, ASP, VB and Rust), UTF-8, UTF-16 and detected legacy encodings such as CP949. Individual text files larger than 8 MiB, binary formats, unreadable files, reparse-linked and offline/recall files are not scanned for contents, although file names can still match. Document search runs in the current user process without the privileged search service; both modes display up to 10,000 matches and report that limit. In **Details**, the **Folder** column shows where each match lives. Choose **Open item location** to select it in its folder.
 - **Sidebar modes** — Click the sidebar button or press `Ctrl+B` to cycle through **Normal** (names and folder trees), **Compact** (icons only), and **Auto-hide** across all tabs. Move the pointer to the left edge to reveal the hidden sidebar. You can also choose **Sidebar mode** in **Settings > File browsing**
 - **Sidebar sections** — Browse drives, libraries, Cloud Drives, Network Locations, and the Recycle Bin. Resize the drives area or right-click empty space or a section header to collapse or expand all sections. In **Settings > File browsing**, choose separate scrollbars or one for the whole sidebar
 - **Folder tree** — Rename folders directly in the tree. Turn on **Synchronize folder tree with current location** in a tab's context menu to follow the active folder as you navigate or switch tabs and panes, or expand and collapse folders manually
@@ -104,17 +106,8 @@ Beyond conventional file management, MTT offers tabbed navigation, side-by-side 
 - **Folder colors** — In **Settings > Appearance > Folder Colors**, choose a preset or **Custom color** for folder icons and previews throughout MTT. Choose **Original** to restore the default
 - **Colors** — In **Settings > Appearance**, enable alternating rows, color modified dates by age (last hour, day, week), or color filenames by type using editable extension lists. Choose separate disk space bar colors for normal usage and drives over 90% full
 
-### Tags
-- **Color tags** — Right-click files or folders to assign, change, or remove tags. Items with the same tag can stay in different folders
-- **Hierarchical tags** — Organize tags under parents, expand or collapse sub-tags in the sidebar, and assign them through nested context menus. Assigning a sub-tag also assigns its parents; removing a parent assignment asks for confirmation when sub-tag assignments would also be removed
-- **Browse by tag** — Click a tag in the sidebar to see files and folders assigned to it or its sub-tags, wherever they're stored. To show or hide this section, go to **Settings > Tags > Show Tags in sidebar**
-- **Tag management** — Search tags, select one to edit its name, color, or parent, and create tags in a dedicated dialog from Settings or Manage Tags. Choose custom RGB colors saved between sessions; deleting a parent tag also deletes its sub-tags and assignments after confirmation, without deleting files or folders
-- **Automatic tagging** — Configure watched-folder rules in **Settings > Tags > Auto-tag**, optionally include subfolders, enable or disable each rule, and use **Apply now** for existing items. Enabled rules also scan at startup, so manually removed matching tags can return on the next launch; deleting a rule keeps existing assignments
-- **Global Search filters** — Show any tagged item or narrow search results to specific tags, including their sub-tags
-- **Tags and file operations** — Tags follow supported renames and moves. Deleting an item clears its tags. When you [undo an eligible deletion](#undo-last-operation) in the same window, MTT restores the item and its tags
-
 ### File & Media Preview
-- **Details panel** — Press `Alt+P` to show or hide the panel in the active tab. The item name, location, and preview stay visible as you scroll through tags and grouped properties. Click any folder in the location trail to open it
+- **Details panel** — Press `Alt+P` to show or hide the panel in the active tab. The item name, location, and preview stay visible as you scroll through grouped properties. Click any folder in the location trail to open it
 - **Folder contents** — Select a folder to see its total size and counts of files and subfolders when folder sizes are enabled for the drive. To see cover images on folder icons while browsing, turn on **Show folder previews** in **Settings > Appearance**
 - **Auto-hide** — Right-click the details panel button and choose **Auto-hide**, or enable **Auto-hide the details panel** in **Settings > File browsing**. With the panel hidden, move the pointer to the right edge to peek at the selection. Click the panel button to keep it open
 - **Documents and code** — Browse PDF pages, preview SVG images, or read formatted Markdown, text, and syntax-highlighted source and configuration files. Content loads in the background. Large text files show an excerpt. Markdown skips remote images, and [SVG rendering](#pdf-and-svg-rendering) skips externally linked images. These previews are unavailable inside archives
@@ -167,7 +160,7 @@ MTT protects the surviving copy from changes and deletion during this operation.
 - **Search across drives** — Press `Ctrl+Shift+F` and enter part of a file or folder name. For example, search for `*.pdf` and use **Filters** to narrow the results by creation date. Select a file and press `Enter` to go to its folder or `Space` to open it in a supported viewer. For a search limited to the current folder or its subfolders, use the toolbar search
 - **Filename patterns and regex** — Combine `*` and `?` wildcards with semicolon-separated alternatives, such as `*.jpg;*.png`. Enable **`.*`** to match file and folder names with regular expressions. MTT uses PCRE2 with case-insensitive matching by default. Everything's regex syntax depends on its version
 - **Drive selection** — In **Filters**, check one or more drives under **Drive** before or after typing a query. Remove individual drives from the active filters or choose **All drives** to clear the drive restriction
-- **Filters** — Narrow results by size, creation date, or [tags](#tags) and their sub-tags. Filter by files, folders, images, videos, audio, documents, or applications. **Applications** includes executables, installers, shortcuts, and scripts
+- **Filters** — Narrow results by size or creation date. Filter by files, folders, images, videos, audio, documents, or applications. **Applications** includes executables, installers, shortcuts, and scripts
 - **Saved searches** — Enter a query, choose **Save search** (the bookmark with a `+`), and give it a name. MTT saves the query, engine, regular expression setting, filters, and sort order locally. Open **Saved searches** to run a search against the current index or remove it from the list
 - **Search window** — Choose compact or comfortable rows and see matches highlighted in filenames. Remove individual filters or reset all filters without clearing the query
 - **Work with results** — Select individual items or ranges, copy or cut files, rename inline, or drag results to folders or other applications. Use **Move to** to gather eligible items from several folders in one destination. Context menus combine MTT actions with native Windows entries. If an operation fails, use the warning icon in the search window to review the error
@@ -175,8 +168,8 @@ MTT protects the surviving copy from changes and deletion during this operation.
 
 #### Search engines and indexing
 
-- **Built-in search** — MTT searches its local index as you type. Matches can appear before the total count is available. Scroll toward the end of the list to load more results, including beyond 10,000 matches. Tag filters run in the background and update when you change the query
-- **Optional Everything engine** — Choose [Everything](https://www.voidtools.com/) to query its local index. Searches handled directly by Everything use its syntax and load results as you scroll, including beyond 10,000 matches. Everything searches that require MTT to filter the results, such as tag filters or regex combined with filters, are limited to 10,000 results. Everything can list items Windows does not let you open. MTT is the default and takes over if Everything is unavailable or still loading
+- **Built-in search** — MTT searches its local index as you type. Matches can appear before the total count is available. Scroll toward the end of the list to load more results, including beyond 10,000 matches.
+- **Optional Everything engine** — Choose [Everything](https://www.voidtools.com/) to query its local index. Searches handled directly by Everything use its syntax and load results as you scroll, including beyond 10,000 matches. Everything searches that require MTT to filter the results, such as regex combined with filters, are limited to 10,000 results. Everything can list items Windows does not let you open. MTT is the default and takes over if Everything is unavailable or still loading
 - **Drive indexing** — Use **Settings > Indexing** to choose drives for all users of the computer. Turning indexing off for a drive deletes its saved MTT index and excludes it from built-in search and Disk Analysis. You can still enable slower local scans for folder sizes. Turning indexing back on rebuilds the index. These settings do not change Everything's index
 - **Background indexing** — A Windows service tracks changes with the USN Journal on NTFS and ReFS and scans the folder tree on volumes without a journal. During the first full scan, a notification shows progress and item counts. On NTFS, MTT also updates file sizes and disk allocation as files change
 - **Cached startup** — The service reuses saved indexes after restarts and upgrades. On NTFS it checks for pending journal changes before marking the index ready. On volumes without a journal, cached results remain available until a change notification or scheduled refresh triggers a rescan
@@ -196,7 +189,7 @@ Press `Ctrl+Z` in the file view or choose **Undo last operation** from the comma
 | Copy | Sends unchanged copies to the Recycle Bin. Skips merged folders and files that replaced existing items |
 | Create folder | Removes the folder only if it's still empty |
 | New folder with selection | Moves eligible items back and removes the new folder if it's empty |
-| Send to Recycle Bin | Restores items and their tags when Windows reports the corresponding Recycle Bin entries |
+| Send to Recycle Bin | Restores items when Windows reports the corresponding Recycle Bin entries |
 
 For items recycled by the optional **MTT file operation engine**, use **Restore** in the [Recycle Bin](#cleanup-and-the-recycle-bin). The [Automatic File Organizer](#automatic-file-organizer) has its own history for undoing rule-based moves.
 
@@ -282,7 +275,6 @@ For items recycled by the optional **MTT file operation engine**, use **Restore*
 - **Preview controls** — In **Settings > Appearance**, turn file thumbnails and folder previews on or off independently. Turn either one off to see how much disk space its cache uses and choose whether to clear it
 - **Thumbnail storage** — MTT caches previews in memory, on disk (SQLite), and as GPU textures. Files and folders visible in either pane take priority when MTT loads thumbnails or makes room in graphics memory
 - **Cached folder previews** — MTT displays cached artwork while it checks the source files in the background. When rebuilding a folder preview, it reuses valid video thumbnails
-- **Tag views** — MTT loads large tag collections in pages, reuses cached file details, and only requests thumbnails for visible items
 - **Large folders** — MTT renders the visible part of the file list and limits how many folder loads, thumbnail requests, and search rescans run at once
 - **Folder summaries** — The file list and details panel share folder size calculations. MTT requests indexed sizes in batches and can scan local subfolders in parallel. Previously calculated sizes and item counts stay visible during background updates
 - **Idle memory trimming** — Trims the Windows process working set after idle periods when it exceeds a configured threshold

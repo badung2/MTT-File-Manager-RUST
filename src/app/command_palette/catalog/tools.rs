@@ -9,7 +9,6 @@ pub(super) const CATEGORY: Category = Category {
         spec!(OpenTerminalAdmin, "open_terminal_admin", Terminal),
         spec!(ExportListing, "export_listing", Export),
         spec!(CleanupDrive, "cleanup_drive", Zap),
-        spec!(ManageTags, "manage_tags", Tag),
         spec!(BulkThumbnails, "bulk_thumbnails", Image),
         spec!(MapNetworkDrive, "map_network_drive", Drive),
         spec!(DisconnectNetworkDrive, "disconnect_network_drive", Drive),

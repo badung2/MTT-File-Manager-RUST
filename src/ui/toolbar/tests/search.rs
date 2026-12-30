@@ -42,11 +42,11 @@ fn folder_typing_reaches_the_search_editor_once_and_continues_at_the_end() {
 }
 
 #[test]
-fn subfolder_toggle_stays_inside_search_and_clear_has_its_own_target() {
+fn search_mode_toggle_stays_inside_search_and_clear_has_its_own_target() {
     for width in [420.0, 1000.0] {
         let mut state = ToolbarTestState {
             width,
-            include_subfolders: true,
+            search_contents: true,
             ..Default::default()
         };
         state.render(Vec::new());
@@ -65,19 +65,19 @@ fn subfolder_toggle_stays_inside_search_and_clear_has_its_own_target() {
             }
             _ => None,
         });
-        let toggle = toggle.expect("active folder button inside the field");
+        let toggle = toggle.expect("active document button inside the field");
         assert!(matches!(
             click(&mut state, toggle.center()),
-            Some(ToolbarAction::ToggleSearchSubfolders)
+            Some(ToolbarAction::ToggleSearchMode)
         ));
-        state.include_subfolders = false;
+        state.search_contents = false;
         assert!(state.ctx.text_edit_focused());
         let query = "text".repeat(30);
         state.render(vec![Event::Text(query.clone())]);
         state.render(Vec::new());
         assert!(matches!(
             click(&mut state, toggle.center()),
-            Some(ToolbarAction::ToggleSearchSubfolders)
+            Some(ToolbarAction::ToggleSearchMode)
         ));
         assert_eq!(state.search_query, query);
         let clear = state.shapes.iter().find_map(|shape| match &shape.shape {

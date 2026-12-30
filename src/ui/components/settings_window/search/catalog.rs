@@ -206,37 +206,6 @@ pub(super) fn groups(section: SettingsSection) -> &'static [Group] {
         ],
         // The action rows come from ShortcutAction::CONFIGURABLE.
         SettingsSection::Shortcuts => &[("", &[("settings.shortcuts_reset_all", &[])])],
-        SettingsSection::Tags => &[
-            (
-                "settings.group_tag_display",
-                &[("settings.show_tags_sidebar", &[])],
-            ),
-            (
-                "",
-                &[
-                    (
-                        "tags.section",
-                        &[
-                            "settings.tags_description",
-                            "tags.add",
-                            "tags.manager_title",
-                            "tags.browser_search",
-                        ],
-                    ),
-                    (
-                        "tags.auto_section",
-                        &[
-                            "tags.auto_section_description",
-                            "tags.auto_add",
-                            "tags.auto_include_subfolders",
-                            "tags.auto_pick_folder",
-                            "tags.auto_apply_now",
-                            "tags.auto_enabled_tooltip",
-                        ],
-                    ),
-                ],
-            ),
-        ],
         SettingsSection::Organizer => &[
             (
                 "organizer.group_automation",

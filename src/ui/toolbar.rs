@@ -40,7 +40,7 @@ pub enum ToolbarAction {
     Search(String),
     /// Enter in the search box.
     SubmitSearch,
-    ToggleSearchSubfolders,
+    ToggleSearchMode,
     /// Dragged items released on a path segment: drop them into its folder.
     DropItemsTo(String),
     OpenSettings,
@@ -64,7 +64,7 @@ pub fn render_toolbar(
     current_path_display_override: Option<&str>,
     mut address: AddressBar<'_>,
     search_query: &mut String,
-    search_includes_subfolders: bool,
+    search_contents: bool,
     is_item_dragging: bool,
     can_go_back: bool,
     can_go_forward: bool,
@@ -180,7 +180,9 @@ pub fn render_toolbar(
                 ui,
                 svg_manager,
                 search_query,
-                search_includes_subfolders,
+                search_contents,
+                !crate::domain::special_paths::is_virtual_path(current_path)
+                    || crate::domain::special_paths::is_search_view_path(current_path),
                 &address,
                 address_id,
             ) {

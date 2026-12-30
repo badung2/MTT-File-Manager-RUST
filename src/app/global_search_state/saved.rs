@@ -156,7 +156,9 @@ impl SavedSearch {
         if json.len() > MAX_DEFINITION_BYTES {
             return None;
         }
-        serde_json::from_str::<Self>(json).ok().filter(Self::valid)
+        let mut saved: Self = serde_json::from_str(json).ok()?;
+        saved.filters.tag_filter = GlobalSearchTagFilter::All;
+        saved.valid().then_some(saved)
     }
 
     pub fn restore(&self, search: &mut GlobalSearchState) {
@@ -170,7 +172,7 @@ impl SavedSearch {
         search.drive_filter = filters.drive_filter;
         search.min_size_mb = filters.min_size_mb;
         search.max_size_mb = filters.max_size_mb;
-        search.tag_filter.clone_from(&filters.tag_filter);
+        search.tag_filter = GlobalSearchTagFilter::All;
         search.created_after = filters.created_after;
         search.created_before = filters.created_before;
         let format = date_format();
@@ -199,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_restores_the_selected_tags_and_all_options_without_results() {
+    fn round_trip_drops_legacy_tags_and_restores_other_options_without_results() {
         let mut search = state();
         search.query = r"^file\d+\.txt$".into();
         search.engine = SearchEngine::Everything;
@@ -223,10 +225,10 @@ mod tests {
         let json = SavedSearch::capture(&search).encode().unwrap();
         assert!(!json.contains("result.txt"));
         let restored = SavedSearch::decode(&json).unwrap();
-        assert!(!restored.filters.tag_filter.tags_available(|id| *id == 4));
+        assert_eq!(restored.filters.tag_filter, GlobalSearchTagFilter::All);
         let mut next = state();
         restored.restore(&mut next);
-        assert_eq!(SavedSearch::capture(&next), SavedSearch::capture(&search));
+        assert_eq!(SavedSearch::capture(&next), restored);
         assert_eq!(next.created_after_text.len(), 10);
         assert_eq!(next.created_before_text.len(), 10);
         search.reset_advanced_filters();

@@ -84,12 +84,10 @@ fn is_listed(command: Command) -> bool {
         | ExportListing
         | GoComputer
         | GoRecycleBin
-        | ClearTagFilter
         | RepairRecycleBin
         | FileHash
         | FolderSize
         | CleanupDrive
-        | ManageTags
         | BulkThumbnails
         | MapNetworkDrive
         | DisconnectNetworkDrive
@@ -104,7 +102,7 @@ fn every_variant_is_declared_in_exactly_one_category() {
     // Every variant of the exhaustive list above; update checks exist only with their feature.
     assert_eq!(
         COMMANDS.len(),
-        90 + usize::from(cfg!(feature = "online-updates"))
+        88 + usize::from(cfg!(feature = "online-updates"))
     );
     for &command in COMMANDS.iter() {
         assert!(is_listed(command));

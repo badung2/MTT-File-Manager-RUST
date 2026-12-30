@@ -2,42 +2,18 @@
 
 use crate::app::ImageViewerApp;
 use crate::domain::undo::{reverse_renames, UndoEntry};
-use crate::infrastructure::windows::shell_operations::comparable_path;
 use crate::workers::file_operation_worker::FileOperationRequest;
 use std::path::PathBuf;
 
 impl ImageViewerApp {
-    /// Keeps a finished operation for undo. A delete also keeps the tags of
-    /// its items, read now: its completion, which follows, clears them.
-    pub(crate) fn record_undo(&mut self, mut entry: UndoEntry) {
-        if let UndoEntry::Delete { items, tags, .. } = &mut entry {
-            let roots: Vec<PathBuf> = items.iter().map(|item| item.original.clone()).collect();
-            *tags = self.tag_assignments_under(&roots);
-        }
+    /// Keeps a finished operation for undo.
+    pub(crate) fn record_undo(&mut self, entry: UndoEntry) {
         self.undo_history.record(entry);
     }
 
-    /// Puts back the tags of the items undo brought back from the Recycle Bin.
     pub(crate) fn finish_undo_delete(&mut self, restored: Vec<PathBuf>) {
         self.notifications
             .success(rust_i18n::t!("undo.delete_completed", count = restored.len()).to_string());
-        let roots: Vec<String> = restored.iter().map(|path| comparable_path(path)).collect();
-        let under_restored = |path: &PathBuf| {
-            let path = comparable_path(path);
-            roots.iter().any(|root| {
-                path == *root
-                    || path
-                        .strip_prefix(root.as_str())
-                        .is_some_and(|rest| rest.starts_with('\\'))
-            })
-        };
-        let tags: Vec<_> = self
-            .undo_history
-            .take_held_tags()
-            .into_iter()
-            .filter(|(path, _)| under_restored(path))
-            .collect();
-        self.restore_tag_assignments(tags);
     }
 
     pub(crate) fn can_undo_last_operation(&self) -> bool {

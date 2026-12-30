@@ -335,17 +335,7 @@ impl ImageViewerApp {
             }
             .to_string(),
         ));
-        prefs.push((
-            "show_tags",
-            (if self.show_tags { "true" } else { "false" }).to_string(),
-        ));
         prefs.push(("upload_budget_ms", self.upload_budget_ms.to_string()));
-        prefs.push((
-            "active_tag_filter",
-            self.active_tag_filter
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
-        ));
 
         // Window state persistence
         prefs.push(("window_width", self.layout.saved_window_width.to_string()));
@@ -466,16 +456,6 @@ impl ImageViewerApp {
                 .map(|height| height.to_string())
                 .unwrap_or_default(),
         ));
-        prefs.push((
-            "sidebar_tag_order",
-            crate::app::operations::tag_ops::serialize_sidebar_tag_order(&self.sidebar_tag_ids),
-        ));
-        let mut collapsed_ids: Vec<i64> = self.sidebar_tags_collapsed.iter().copied().collect();
-        collapsed_ids.sort_unstable();
-        prefs.push((
-            "sidebar_tags_collapsed",
-            crate::app::operations::tag_ops::serialize_sidebar_tag_order(&collapsed_ids),
-        ));
 
         // Save last active folder from current tab
         let last_folder = self.navigation_state.current_path.clone();
@@ -542,7 +522,7 @@ impl ImageViewerApp {
         ));
         prefs.push((
             crate::app::subtree_search_state::PREFERENCE_KEY,
-            self.local_search_include_subfolders.to_string(),
+            self.local_search_contents.to_string(),
         ));
         prefs.push((
             crate::domain::folder_appearance::FolderAppearance::PREFERENCE_KEY,

@@ -106,6 +106,34 @@ fn clicking_empty_title_strip_dismisses_tab_menu_without_opening_a_tab_or_draggi
     assert!(is_caption_drag_region_active());
     assert!(strip_action.is_none());
     assert_eq!(action, None);
+
+    // Settings and other root-modal overlays disable the title strip. A
+    // native WM_NCHITTEST caption region would otherwise steal their clicks
+    // even though egui correctly disabled the underlying controls.
+    for disabled in [true, false] {
+        let output = ctx.run_ui(RawInput::default(), |ui| {
+            if disabled {
+                ui.disable();
+            }
+            ui.horizontal(|ui| {
+                super::new_tab_area::render_new_tab_and_drag_area(
+                    ui,
+                    &ctx,
+                    36.0,
+                    138.0,
+                    egui::Color32::GRAY,
+                    egui::Color32::LIGHT_GRAY,
+                    egui::Color32::WHITE,
+                    false,
+                );
+            });
+        });
+        assert_eq!(is_caption_drag_region_active(), !disabled);
+        assert!(output.viewport_output.values().all(|viewport| !viewport
+            .commands
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::StartDrag))));
+    }
 }
 
 #[test]

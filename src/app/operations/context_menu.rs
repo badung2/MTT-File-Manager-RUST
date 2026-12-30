@@ -29,56 +29,6 @@ fn is_optical_disc_context_target(
         && drive_type == Some(crate::infrastructure::windows::DriveType::Cdrom)
 }
 
-/// Builds the tag toggle entries of the "Tag" submenu as a nested tree that
-/// mirrors the sidebar: a parent tag row toggles the tag itself when clicked
-/// and opens its sub-tags as a submenu on hover — no duplicated parent entry
-/// inside its own submenu, and the root level stays compact no matter how
-/// many sub-tags exist.
-fn build_tag_menu_entries(
-    app: &ImageViewerApp,
-    paths: &[PathBuf],
-    next_id: &mut i32,
-) -> Vec<crate::application::context_menu::ContextMenuItem> {
-    use crate::application::context_menu::ContextMenuItem;
-
-    let children_map = crate::domain::tag_tree::build_children_map(&app.tag_definitions);
-    let common_tags =
-        crate::domain::file_tag::common_tag_ids(&app.tag_assignments_normalized, paths);
-    fn build_level(
-        app: &ImageViewerApp,
-        parent: Option<i64>,
-        children_map: &crate::domain::tag_tree::TagChildrenMap,
-        common_tags: &rustc_hash::FxHashSet<i64>,
-        next_id: &mut i32,
-    ) -> Vec<ContextMenuItem> {
-        let mut items = Vec::new();
-        let Some(ids) = children_map.get(&parent) else {
-            return items;
-        };
-        for tag_id in ids {
-            let Some(tag) = app.tag_definitions.get(tag_id) else {
-                continue;
-            };
-            let entry = ContextMenuItem::new(*next_id, tag.name.clone())
-                .with_command(format!("tag_toggle:{}", tag.id))
-                .with_leading_color(tag.color.to_color32())
-                .checked(common_tags.contains(tag_id));
-            *next_id -= 1;
-
-            let children = build_level(app, Some(*tag_id), children_map, common_tags, next_id);
-            if children.is_empty() {
-                items.push(entry);
-            } else {
-                // Clicking the row toggles the parent tag; hovering opens
-                // the submenu with its sub-tags.
-                items.push(entry.with_command_on_click().with_subitems(children));
-            }
-        }
-        items
-    }
-    build_level(app, None, &children_map, &common_tags, next_id)
-}
-
 fn is_open_with_menu_item(item: &crate::application::context_menu::ContextMenuItem) -> bool {
     item.command_string.as_deref().is_some_and(|command| {
         matches!(
@@ -704,20 +654,6 @@ impl ImageViewerApp {
         let paste_destination_is_archive = paste_target
             .is_some_and(|path| Self::path_is_archive_namespace(path))
             || (paste_target.is_none() && self.current_location_is_archive_namespace());
-        let can_tag_targets = !is_empty_area
-            && !is_drive
-            && (is_global_search
-                || is_sidebar_tree
-                || (!self.navigation_state.is_computer_view
-                    && !self.navigation_state.is_recycle_bin_view))
-            && !paths.is_empty()
-            && paths.iter().all(|path| {
-                let path_text = path.to_string_lossy();
-                let path_lower = path_text.to_lowercase();
-                !path_text.starts_with("shell:")
-                    && !crate::infrastructure::windows::is_drive_root_path(path)
-                    && !crate::domain::file_entry::path_contains_archive_segment(&path_lower)
-            });
 
         // ========== PRIMARY ITEMS (Header bar) - matching Files ==========
         // These appear as icon buttons in the header
@@ -1033,21 +969,6 @@ impl ImageViewerApp {
                         }
                     }
                 }
-            }
-
-            if can_tag_targets && !self.tag_definitions.is_empty() {
-                let mut next_id: i32 = -9000;
-                let mut sub_items = build_tag_menu_entries(self, paths, &mut next_id);
-                sub_items.push(ContextMenuItem::separator());
-                sub_items
-                    .push(ContextMenuItem::new(-91, t!("tags.manage")).with_command("tag_manage"));
-
-                items.push(ContextMenuItem::separator());
-                items.push(
-                    ContextMenuItem::new(-90, t!("tags.assign"))
-                        .with_svg_icon("tag")
-                        .with_subitems(sub_items),
-                );
             }
 
             items.push(ContextMenuItem::separator());

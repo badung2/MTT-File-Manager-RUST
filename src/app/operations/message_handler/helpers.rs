@@ -692,18 +692,6 @@ impl ImageViewerApp {
         true
     }
 
-    #[cfg(feature = "notify-watcher")]
-    pub(super) fn move_watcher_rename_tags(&mut self, old: &Path, new: &Path) {
-        // The inactive panel handles the pair before this call, the active one
-        // afterwards. A case-folded tag remap could rename a sibling in either.
-        let preserve = |panel: &str| watcher_entry::preserve_rows_on_tag_move(panel, old, new);
-        self.move_tag_assignments_with_renamed_panels(
-            &[(old.to_owned(), new.to_owned())],
-            preserve(&self.navigation_state.current_path),
-            self.dual_panel_inactive_path().is_some_and(preserve),
-        );
-    }
-
     pub(super) fn try_apply_rename_to_ui(&mut self, old_path: &Path, new_path: &Path) -> bool {
         let cleaned_old = Self::clean_path(old_path);
         let cleaned_new = Self::clean_path(new_path);

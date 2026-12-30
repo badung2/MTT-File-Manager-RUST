@@ -198,8 +198,6 @@ impl ImageViewerApp {
                 app.remove_deleted_paths_from_listing(&deleted_paths, completed);
             });
         }
-        timing.lap("delete_tag_cleanup");
-        self.clear_tag_assignments_for_paths(&deleted_paths);
         timing.lap("delete_disk_cache_queue");
         self.enqueue_disk_cache_invalidations_forced(deleted_paths);
         timing.lap("delete_redirect_navigation");

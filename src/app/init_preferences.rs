@@ -31,7 +31,6 @@ pub(super) struct StartupPreferences {
     pub(super) show_quick_access: bool,
     pub(super) quick_access_placement: QuickAccessPlacement,
     pub(super) auto_expand_folder_tree: bool,
-    pub(super) show_tags: bool,
     pub(super) language: String,
     pub(super) theme_mode: ThemeMode,
     pub(super) window_effects: crate::domain::window_effects::WindowAppearance,
@@ -46,7 +45,7 @@ pub(super) struct StartupPreferences {
     pub(super) drive_usage_colors: crate::ui::drive_usage_colors::DriveUsageColors,
     pub(super) file_type_colors: crate::ui::file_type_colors::FileTypeColors,
     pub(super) always_on_top: bool,
-    pub(super) local_search_include_subfolders: bool,
+    pub(super) local_search_contents: bool,
     pub(super) clipboard_highlights: crate::ui::clipboard_feedback::HighlightPreferences,
     pub(super) interface_scale: f32,
     pub(super) gpu_backend_preference: String,
@@ -62,10 +61,8 @@ pub(super) struct StartupPreferences {
     pub(super) dual_panel_inactive_path: Option<String>,
     pub(super) dual_panel_active_view_mode: ViewMode,
     pub(super) dual_panel_inactive_view_mode: ViewMode,
-    pub(super) active_tag_filter: Option<i64>,
     pub(super) sidebar_quick_access_height: Option<f32>,
     pub(super) sidebar_drives_height: Option<f32>,
-    pub(super) sidebar_tag_order: Vec<i64>,
     pub(super) sidebar_tags_collapsed: rustc_hash::FxHashSet<i64>,
     pub(super) initial_indexing_notice_generation: Option<String>,
     pub(super) saved_tab_session: Option<crate::tabs::TabManagerSession>,
@@ -228,7 +225,6 @@ impl StartupPreferences {
             })
             .unwrap_or_default();
 
-        let show_tags = prefs.get("show_tags").map(|s| s != "false").unwrap_or(true);
         let auto_expand_folder_tree = prefs
             .get("auto_expand_folder_tree")
             .is_some_and(|value| value == "true");
@@ -370,10 +366,6 @@ impl StartupPreferences {
                 .or_else(|| prefs.get("view_mode")),
         );
 
-        let active_tag_filter = prefs
-            .get("active_tag_filter")
-            .and_then(|s| s.parse::<i64>().ok())
-            .filter(|id| *id > 0);
 
         let sidebar_quick_access_height = prefs
             .get("sidebar_quick_access_height")
@@ -383,10 +375,6 @@ impl StartupPreferences {
             .get("sidebar_drives_height")
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|height| height.is_finite() && *height > 0.0);
-        let sidebar_tag_order = prefs
-            .get("sidebar_tag_order")
-            .map(|value| crate::app::operations::tag_ops::parse_sidebar_tag_order(value))
-            .unwrap_or_default();
         let sidebar_tags_collapsed: rustc_hash::FxHashSet<i64> = prefs
             .get("sidebar_tags_collapsed")
             .map(|value| {
@@ -469,7 +457,6 @@ impl StartupPreferences {
             show_quick_access,
             quick_access_placement,
             auto_expand_folder_tree,
-            show_tags,
             language,
             theme_mode,
             window_effects: crate::domain::window_effects::WindowAppearance::from_preference(
@@ -527,7 +514,7 @@ impl StartupPreferences {
                     .get(crate::ui::file_type_colors::COLORS_PREFERENCE_KEY)
                     .map(String::as_str),
             ),
-            local_search_include_subfolders: crate::app::subtree_search_state::from_preference(
+            local_search_contents: crate::app::subtree_search_state::from_preference(
                 prefs
                     .get(crate::app::subtree_search_state::PREFERENCE_KEY)
                     .map(String::as_str),
@@ -546,10 +533,8 @@ impl StartupPreferences {
             dual_panel_inactive_path,
             dual_panel_active_view_mode,
             dual_panel_inactive_view_mode,
-            active_tag_filter,
             sidebar_quick_access_height,
             sidebar_drives_height,
-            sidebar_tag_order,
             sidebar_tags_collapsed,
             initial_indexing_notice_generation,
             saved_tab_session,

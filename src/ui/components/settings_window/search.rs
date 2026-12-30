@@ -219,11 +219,7 @@ impl Search {
                 destination,
                 until: ui.input(|i| i.time) + 2.0,
                 // Pages with a scrollbar can wrap differently after the first layout.
-                jump_passes: if destination.section == SettingsSection::Tags {
-                    1
-                } else {
-                    2
-                },
+                jump_passes: 2,
             });
             ui.memory_mut(|m| {
                 if let Some(id) = m.focused() {
@@ -269,15 +265,7 @@ impl Search {
             )
         });
         reveal::scope(ui, target, |ui| {
-            // Tags keeps its toolbar outside the list/detail scroll areas.
-            if section == SettingsSection::Tags {
-                render(ui);
-                if let Some(rect) = reveal::highlight(ui) {
-                    ui.scroll_to_rect(rect, None);
-                }
-            } else {
-                content_scroll::show(ui, render);
-            }
+            content_scroll::show(ui, render);
         });
     }
 }

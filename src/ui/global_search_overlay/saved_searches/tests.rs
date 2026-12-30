@@ -221,7 +221,7 @@ fn reapplying_a_search_cancels_stale_work_and_dispatches_from_the_start() {
     assert!(search.selected_indices.is_empty());
     assert!(search.regex_error.is_none());
     assert_eq!(search.scroll_offset_y, 0.0);
-    assert_eq!(search.tag_filter, GlobalSearchTagFilter::Any);
+    assert_eq!(search.tag_filter, GlobalSearchTagFilter::All);
     let ctx = egui::Context::default();
     for _ in 0..3 {
         query_dispatch::refilter_if_changed(&mut search, &ctx);

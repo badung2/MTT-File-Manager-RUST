@@ -2,7 +2,7 @@ name: Windows x64 test and build
 
 on:
   push:
-    branches: [main]
+    branches: [main, integrated-kr-installer-candidate]
   workflow_dispatch:
 
 permissions:
@@ -163,4 +163,98 @@ jobs:
           name: MTT-File-Manager-KR-Portable-XZ-x64
           path: portable-build/MTT-File-Manager-KR-Portable-x64.exe
           if-no-files-found: error
+          retention-days: 7
+
+
+  installer-proof:
+    name: Package and verify installed indexing service
+    runs-on: windows-2025
+    needs: release-build
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: MTT-File-Manager-KR-windows-x64
+          path: tested-release
+      - name: Build setup from the same release and verify lifecycle
+        run: |
+          $matches = @(Get-ChildItem -LiteralPath tested-release -Recurse -Filter mtt-file-manager.exe -File)
+          if ($matches.Count -ne 1) { throw 'Expected exactly one release executable' }
+          foreach ($script in @('installer/search_service_guard.ps1','installer/package-release.ps1','installer/tests/smoke-installed.ps1','installer/tests/search-installed-ui.ps1')) {
+            $tokens = $null; $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script),[ref]$tokens,[ref]$errors)
+            if ($errors.Count) { throw "$script syntax errors: $($errors | Out-String)" }
+          }
+          ./installer/tests/test_index_cache.ps1
+          ./installer/package-release.ps1 -ReleaseDirectory $matches[0].Directory.FullName -OutputDirectory installer-output
+          powershell.exe -NoProfile -Sta -File installer/tests/smoke-installed.ps1 -Installer installer-output/MTT-File-Manager-KR-Setup-x64.exe -ReleaseDirectory $matches[0].Directory.FullName -DisposableCi
+          if ($LASTEXITCODE) { throw 'Installer lifecycle test failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: MTT-File-Manager-KR-Setup-x64
+          path: installer-output/MTT-File-Manager-KR-Setup-x64.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  local-search-proof:
+    name: Verify recursive search and removal of legacy tag UI in Windows
+    runs-on: windows-2025
+    needs: release-build
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: MTT-File-Manager-KR-windows-x64
+          path: tested-release
+      - name: Search recursive PHP/CP949/UTF16 content and verify inert legacy tags
+        run: |
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/search-smoke-windows.ps1 -Candidate tested-release
+          if ($LASTEXITCODE) { throw 'Actual local search UI test failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: MTT-local-search-UI-proof
+          path: local-search-ui-captures/
+          if-no-files-found: warn
+          retention-days: 7
+
+  settings-caption-proof:
+    name: Verify settings close and drag pointer hitboxes
+    runs-on: windows-2025
+    needs: release-build
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: MTT-File-Manager-KR-windows-x64
+          path: tested-release
+      - name: Verify formerly intercepted points, actual close and independent settings drag
+        run: |
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/settings-caption-smoke.ps1 -ReleaseDirectory tested-release
+          if ($LASTEXITCODE) { throw 'Settings caption regression failed' }
+
+  actual-theme-proof:
+    name: Verify Windows 11 native text rendering in light and dark themes
+    runs-on: windows-11-arm
+    needs: release-build
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: MTT-File-Manager-KR-windows-x64
+          path: tested-release
+      - name: Capture actual x64 app under Windows 11 and verify theme brightness and native text
+        run: |
+          powershell.exe -NoProfile -Sta -File tools/native-font-check/capture-mtt.ps1 -Candidate tested-release -CandidateOnly
+          if ($LASTEXITCODE) { throw 'Native renderer/theme proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: MTT-native-theme-UI-proof
+          path: native-ui-captures/
+          if-no-files-found: warn
           retention-days: 7

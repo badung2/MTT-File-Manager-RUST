@@ -92,7 +92,10 @@ impl FolderExportState {
             .filter(|column| {
                 !matches!(
                     column.id,
-                    ColumnId::TotalSpace | ColumnId::FreeSpace | ColumnId::OriginalLocation
+                    ColumnId::TotalSpace
+                        | ColumnId::FreeSpace
+                        | ColumnId::OriginalLocation
+                        | ColumnId::Tags
                 )
             })
             .map(|setting| column(app, Field::Column(setting.id), setting.visible))
@@ -102,7 +105,6 @@ impl FolderExportState {
             Field::Column(ColumnId::Date),
             Field::Column(ColumnId::Type),
             Field::Column(ColumnId::Size),
-            Field::Column(ColumnId::Tags),
             Field::RelativePath,
         ] {
             if !columns.iter().any(|column| column.field == field) {

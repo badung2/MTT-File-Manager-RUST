@@ -149,14 +149,12 @@ impl ImageViewerApp {
             | Command::EmptyRecycleBin => file_actions::execute(self, command),
             Command::GoComputer => self.navigate_to_computer(),
             Command::GoRecycleBin => self.navigate_to_recycle_bin(),
-            Command::ClearTagFilter => self.set_tag_filter(None),
             Command::FileHash | Command::FolderSize => details::execute(self, command),
             Command::OpenTerminal
             | Command::OpenTerminalAdmin
             | Command::ExportListing
             | Command::RepairRecycleBin
             | Command::CleanupDrive
-            | Command::ManageTags
             | Command::BulkThumbnails
             | Command::MapNetworkDrive
             | Command::DisconnectNetworkDrive

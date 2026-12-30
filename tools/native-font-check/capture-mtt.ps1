@@ -1,6 +1,7 @@
 ﻿param(
-    [Parameter(Mandatory=$true)][string]$Baseline,
-    [Parameter(Mandatory=$true)][string]$Candidate
+    [string]$Baseline,
+    [Parameter(Mandatory=$true)][string]$Candidate,
+    [switch]$CandidateOnly
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
@@ -94,6 +95,8 @@ foreach ($name in @('Nexon', 'Program Files', '인터페이스 글꼴', '한글 
         $null = New-Item -ItemType Directory -Path $path -Force
     }
 }
+if ($CandidateOnly) { $Baseline = $Candidate }
+if (-not $Baseline) { throw 'Baseline is required unless CandidateOnly is selected.' }
 $nativePaths = @($Baseline,$Candidate) | ForEach-Object {
     $matches = @(Get-ChildItem -LiteralPath $_ -Recurse -Filter 'mtt-file-manager.exe' -File)
     if ($matches.Count -ne 1) { throw "Expected one MTT executable under $_." }
@@ -188,7 +191,7 @@ function Click-Element {
 
 $captureErrors = @()
 $log = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MTT-File-Manager\logs\diagnostic.log'
-for ($case=0;$case -lt 5;$case++) {
+foreach ($case in $(if ($CandidateOnly) { @(1,2) } else { @(0,1,2,3,4) })) {
     $label = @('baseline','central-light','central-dark','central-light-computer','central-dark-computer')[$case]
     $computerCase = $case -ge 3
     $exe = $nativePaths[[Math]::Min($case,1)]
@@ -327,3 +330,25 @@ with sqlite3.connect(os.environ["MTT_FIXTURE_STATE"]) as db:
 }
 
 if ($captureErrors.Count) { throw ($captureErrors -join '; ') }
+
+# The actual rendered list must differ in brightness, not just the preference DB.
+if ($CandidateOnly) {
+    $luminance = @{}
+    foreach ($mode in @('light','dark')) {
+        $img = [Drawing.Bitmap]::new((Join-Path $out.FullName "central-$mode-file-list-96dpi.png"))
+        try {
+            $samples = [Collections.Generic.List[double]]::new()
+            for ($x=[int]($img.Width/3);$x -lt $img.Width-15;$x+=13) {
+                for ($y=[int]($img.Height/4);$y -lt $img.Height-45;$y+=13) {
+                    $pixel = $img.GetPixel($x,$y)
+                    $samples.Add(0.2126*$pixel.R + 0.7152*$pixel.G + 0.0722*$pixel.B)
+                }
+            }
+            $luminance[$mode] = ($samples | Measure-Object -Average).Average
+        } finally { $img.Dispose() }
+    }
+    if (($luminance.light - $luminance.dark) -lt 60) {
+        throw 'Light and dark rendered desktop surfaces did not exhibit expected contrast.'
+    }
+    Write-Host "PASS: actual rendered light/dark list luminance $([math]::Round($luminance.light,1))/$([math]::Round($luminance.dark,1)); native text renderer confirmed in both themes."
+}
