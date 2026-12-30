@@ -1,0 +1,43 @@
+name: Repackage verified native Windows executable
+on:
+  push:
+    branches: [font-native-portable-verify]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  portable:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Verify pinned release artifact provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $artifact = gh api repos/${{ github.repository }}/actions/artifacts/18245742729 | ConvertFrom-Json
+          if ($LASTEXITCODE -or $artifact.id -ne 18245742729 -or $artifact.workflow_run.id -ne 52757088835 -or $artifact.workflow_run.head_sha -ne '778f18ab95a517ebf3f3f33521802eb1637340db' -or $artifact.digest -ne 'sha256:f03db3fc95eb57dd6fb30b96c68f4bd0eb0e275f031f7618c80e0bd0b9078115') { throw 'Release artifact identity/digest mismatch' }
+          Write-Host 'Pinned release artifact source and archive digest verified'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: 18245742729
+          run-id: 52757088835
+          github-token: ${{ github.token }}
+          path: native-app-hybrid
+      - name: Build and verify single-file XZ package
+        run: |
+          $matches = @(Get-ChildItem -LiteralPath native-app-hybrid -Recurse -Filter 'mtt-file-manager.exe' -File)
+          if ($matches.Count -ne 1 -or (Get-FileHash -LiteralPath $matches[0].FullName -Algorithm SHA256).Hash -ne '2cf71044c49188908c2f2ae253bb213ab44ce2c515c09aa9ec25f817d72c26af') { throw 'Native executable SHA256 mismatch' }
+          ./tools/portable/build-windows.ps1 -ReleaseDirectory $matches[0].Directory.FullName -OutputDirectory portable-build -Icon appicon.ico
+          ./tools/portable/smoke-windows.ps1 -Launcher portable-build/MTT-File-Manager-KR-Portable-x64.exe -Manifest portable-build/build-input/payload.manifest -LaunchApp
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: MTT-File-Manager-KR-Portable-XZ-x64
+          path: portable-build/MTT-File-Manager-KR-Portable-x64.exe
+          if-no-files-found: error
+          retention-days: 7

@@ -85,6 +85,7 @@ if ($LaunchApp) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 
 public static class MttWindowIcons
 {
@@ -93,6 +94,37 @@ public static class MttWindowIcons
     [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr icon);
     [DllImport("user32.dll", EntryPoint="SendMessageW")]
     public static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr kind, IntPtr dpi);
+    private delegate bool EnumWindowCallback(IntPtr hwnd, IntPtr data);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowCallback callback, IntPtr data);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out uint value, int size);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int size);
+    [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW", SetLastError=true)]
+    private static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+
+    public static IntPtr FindVisibleMainWindow(uint target) {
+        var result = IntPtr.Zero;
+        EnumWindows((hwnd, _) => {
+            uint pid, cloaked;
+            GetWindowThreadProcessId(hwnd, out pid);
+            if (pid != target || !IsWindowVisible(hwnd) ||
+                (DwmGetWindowAttribute(hwnd, 14, out cloaked, 4) == 0 && cloaked != 0))
+                return true;
+            var title = new StringBuilder(512);
+            GetWindowText(hwnd, title, title.Capacity);
+            if (!title.ToString().Contains("MTT File Manager")) return true;
+            result = hwnd;
+            return false;
+        }, IntPtr.Zero);
+        return result;
+    }
+
+    public static IntPtr GetIcon(IntPtr hwnd, int kind, uint dpi) {
+        IntPtr icon;
+        return SendMessageTimeout(hwnd, 0x7f, new IntPtr(kind), new IntPtr(dpi),
+            0x0002, 1000, out icon) != IntPtr.Zero ? icon : IntPtr.Zero;
+    }
     [DllImport("shell32.dll", EntryPoint="SHDefExtractIconW", CharSet=CharSet.Unicode)]
     public static extern int Extract(string path, int index, uint flags, out IntPtr big, out IntPtr small, uint sizes);
 }
@@ -112,7 +144,7 @@ public static class MttWindowIcons
             }
             for ($kind = 0; $kind -le 1; $kind++) {
                 $native = if ($kind -eq 0) { $localSmall } else { $localBig }
-                $live = [MttWindowIcons]::SendMessage($window, 0x7F, [IntPtr]$kind, [IntPtr]$dpi)
+                $live = [MttWindowIcons]::GetIcon($window, $kind, $dpi)
                 if ($live -eq [IntPtr]::Zero) { throw "Missing MTT window icon kind $kind" }
                 $a = $b = $wrappedA = $wrappedB = $null
                 try {
@@ -147,18 +179,36 @@ public static class MttWindowIcons
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $proc = Start-Process -FilePath $linkPath -PassThru
     $app = $null
+    $window = [IntPtr]::Zero
     try {
         while ($watch.Elapsed.TotalSeconds -lt 30) {
             if ($proc.HasExited) { throw "Launcher exited prematurely: $($proc.ExitCode)" }
             $app = Get-Process mtt-file-manager -ErrorAction SilentlyContinue | Where-Object {
-                $_.Id -notin $originalIds -and $_.Path -eq (Join-Path $cache 'mtt-file-manager.exe') -and $_.MainWindowHandle -ne 0
+                $_.Id -notin $originalIds -and $_.Path -eq (Join-Path $cache 'mtt-file-manager.exe')
             } | Select-Object -First 1
-            if ($app) { break }
+            if ($app) {
+                $window = [MttWindowIcons]::FindVisibleMainWindow([uint32]$app.Id)
+                if ($window -ne [IntPtr]::Zero) { break }
+            }
             Start-Sleep -Milliseconds 250
         }
-        if (-not $app) { throw 'MTT main window did not appear in 30s' }
+        if (-not $app -or $window -eq [IntPtr]::Zero) { throw 'Visible, uncloaked MTT File Manager window did not appear in 30s' }
         Write-Host ('MTT actual process/window: {0:N3}s, PID {1}' -f $watch.Elapsed.TotalSeconds,$app.Id)
-        Assert-ExplorerWindowIcons $app.MainWindowHandle
+        # The process exists before its eframe creation callback completes.
+        # Wait for both icons on the actual visible main window, not the startup window.
+        $iconWatch = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $window = [MttWindowIcons]::FindVisibleMainWindow([uint32]$app.Id)
+            if ($window -ne [IntPtr]::Zero) {
+                $dpi = [uint32][Math]::Max(96, [int][MttWindowIcons]::GetDpiForWindow($window))
+                if ([MttWindowIcons]::GetIcon($window, 0, $dpi) -ne [IntPtr]::Zero -and
+                    [MttWindowIcons]::GetIcon($window, 1, $dpi) -ne [IntPtr]::Zero) { break }
+            }
+            Start-Sleep -Milliseconds 250
+        } while ($iconWatch.Elapsed.TotalSeconds -lt 10)
+        if ($window -eq [IntPtr]::Zero) { throw 'MTT root window disappeared during icon initialization' }
+        Write-Host ('MTT actual root HWND {0}, icon initialization polling: {1:N3}s' -f $window,$iconWatch.Elapsed.TotalSeconds)
+        Assert-ExplorerWindowIcons $window
         # A benign write-open of a verified notice must fail while the app runs.
         # Never alter the notice if this check fails.
         $writeBlocked = $false
