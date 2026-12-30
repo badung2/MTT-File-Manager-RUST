@@ -186,6 +186,7 @@ notify-watcher = ["notify"]
 online-updates = ["dep:reqwest", "dep:semver"]
 
 [build-dependencies]
+cc = "1.2"
 winresource = "0.1"
 sha2 = "0.10"
 
@@ -202,6 +203,7 @@ betteroffice-xlsx-raster = { path = "vendor/betteroffice-xlsx-raster" }
 betteroffice-docx-edit = { path = "vendor/betteroffice-docx-edit" }
 winit = { path = "vendor/winit" }
 egui-wgpu = { path = "vendor/egui-wgpu" }
+epaint = { path = "vendor/epaint" }
 wgpu-hal = { path = "vendor/wgpu-hal" }
 egui_commonmark = { path = "vendor/egui_commonmark" }
 gpu-allocator = { path = "vendor/gpu-allocator" }

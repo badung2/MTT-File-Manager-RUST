@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 
 mod catalog;
 pub(crate) mod layout;
+pub(crate) mod native;
 #[cfg(windows)]
 mod registry;
 pub(crate) mod selection;
@@ -204,6 +205,19 @@ pub(crate) fn install_manager_fonts(fonts: &mut egui::FontDefinitions) {
 }
 
 fn install_fallbacks(fonts: &mut egui::FontDefinitions, shared: bool, startup: Option<&str>) {
+    // Read the same protected OS font directory used by DirectWrite. A
+    // caller-controlled WINDIR must not silently change glyph identity.
+    #[cfg(windows)]
+    let fonts_dir = {
+        use std::os::windows::ffi::OsStringExt;
+        use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
+        let mut buffer = [0u16; 261];
+        // SAFETY: writable buffer; the returned length is validated.
+        let len = unsafe { GetWindowsDirectoryW(Some(&mut buffer)) } as usize;
+        if len == 0 || len >= buffer.len() { return; }
+        std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])).join("Fonts")
+    };
+    #[cfg(not(windows))]
     let Some(fonts_dir) = std::env::var_os("WINDIR")
         .map(std::path::PathBuf::from)
         .map(|windows_dir| windows_dir.join("Fonts"))

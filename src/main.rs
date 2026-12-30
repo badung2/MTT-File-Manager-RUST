@@ -18,6 +18,8 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
 mod shell_maintenance;
+#[cfg(windows)]
+mod windows_app_icon;
 
 const APP_ID: &str = "mtt-file-manager";
 
@@ -41,16 +43,9 @@ fn cleanup_eframe_storage(app_id: &str) {
     }
 }
 
-/// Use the installed Explorer icon for the main window. The application
-/// name and the compiled executable keep their own MTT identity.
-/// The embedded PNG fallback is pre-sized to avoid resizing at startup.
+/// The embedded PNG supplies the window icon outside Windows.
+#[cfg(not(windows))]
 fn load_app_icon() -> Option<egui::IconData> {
-    #[cfg(windows)]
-    if let Ok((rgba, width, height)) =
-        mtt_file_manager::infrastructure::windows::extract_explorer_app_icon()
-    {
-        return Some(egui::IconData { rgba, width, height });
-    }
     match image::load_from_memory(mtt_file_manager::embedded_assets::APP_ICON_256_PNG) {
         Ok(img) => {
             let rgba_image = img.to_rgba8();
@@ -320,12 +315,27 @@ fn run_main_app_attempt(
     let app_started = std::rc::Rc::new(std::cell::Cell::new(false));
     let app_started_in_creator = std::rc::Rc::clone(&app_started);
     let options = native_options_for_renderer(viewport, renderer, tuning);
+    #[cfg(windows)]
+    let explorer_icons = std::cell::RefCell::new(None);
+    #[cfg(windows)]
+    let icon_owner = &explorer_icons;
     let run = move || {
         eframe::run_native(
             "MTT File Manager",
             options,
             Box::new(move |cc| {
                 app_started_in_creator.set(true);
+                #[cfg(windows)]
+                {
+                    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                    if let Ok(handle) = cc.window_handle() {
+                        if let RawWindowHandle::Win32(handle) = handle.as_raw() {
+                            let hwnd = windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _);
+                            *icon_owner.borrow_mut() =
+                                windows_app_icon::ExplorerWindowIcons::install(hwnd);
+                        }
+                    }
+                }
                 ImageViewerApp::trace_startup_memory("graphics-ready");
                 log::info!(
                     "[STARTUP-TIMELINE] graphics ready, app init begins t_ms={}",
@@ -805,15 +815,6 @@ fn main() -> eframe::Result<()> {
     // Initialize codec name cache (queries Windows Registry on-demand)
     mtt_file_manager::infrastructure::windows::codec_registry::init_codec_cache();
 
-    // Load application icon
-    let icon_start = Instant::now();
-    let icon_data = load_app_icon();
-    log::info!(
-        "[STARTUP] app icon loaded present={} elapsed_ms={}",
-        icon_data.is_some(),
-        icon_start.elapsed().as_millis()
-    );
-
     // We manage preferences ourselves and force-kill on exit to avoid the
     // OneDrive/cldflt zombie-process hang. That makes eframe's RON storage
     // both unnecessary and prone to truncation, so clear it before startup.
@@ -836,8 +837,14 @@ fn main() -> eframe::Result<()> {
         .with_decorations(false) // Borderless window - resize handled by native subclass
         .with_resizable(true); // Enable resize (handled by WM_NCHITTEST subclass)
 
-    // Set window icon if loaded successfully
-    if let Some(icon) = icon_data {
+    // Empty explicitly opts out of eframe's later bitmap resizing on Windows.
+    // The native window receives the exact system size in its creation callback.
+    #[cfg(windows)]
+    {
+        viewport = viewport.with_icon(egui::IconData::default());
+    }
+    #[cfg(not(windows))]
+    if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(icon);
     }
 

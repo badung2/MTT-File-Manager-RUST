@@ -255,9 +255,20 @@ impl Painter {
                 .render_state
                 .as_ref()
                 .expect("install_surface called before render_state initialization");
+            let supported_alpha_modes =
+                surface.get_capabilities(&render_state.adapter).alpha_modes;
+            // Auto resolves to Opaque on ordinary supported root surfaces. Ask
+            // for that explicit mode instead on Windows, so RGB blending never
+            // guesses about composition. Child/transparency paths are unchanged.
+            let opaque_default = if cfg!(target_os = "windows")
+                && viewport_id == ViewportId::ROOT
+                && supported_alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque)
+            {
+                wgpu::CompositeAlphaMode::Opaque
+            } else {
+                wgpu::CompositeAlphaMode::Auto
+            };
             if self.support_transparent_backbuffer {
-                let supported_alpha_modes =
-                    surface.get_capabilities(&render_state.adapter).alpha_modes;
                 let premultiplied =
                     supported_alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied);
                 if viewport_id == ViewportId::ROOT {
@@ -267,7 +278,7 @@ impl Painter {
                     || root_alpha_requested()
                     || render_state.root_alpha.enabled();
                 if !wants_alpha {
-                    wgpu::CompositeAlphaMode::Auto
+                    opaque_default
                 } else if premultiplied {
                     wgpu::CompositeAlphaMode::PreMultiplied
                 } else if supported_alpha_modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied)
@@ -280,7 +291,7 @@ impl Painter {
                     wgpu::CompositeAlphaMode::Auto
                 }
             } else {
-                wgpu::CompositeAlphaMode::Auto
+                opaque_default
             }
         };
         self.surfaces.insert(
@@ -729,10 +740,13 @@ impl Painter {
             // Forgetting the pass' lifetime means that we are no longer compile-time protected from
             // runtime errors caused by accessing the parent encoder before the render pass is dropped.
             // Since we don't pass it on to the renderer, we should be perfectly safe against this mistake here!
-            renderer.render(
+            let opaque_font_destination = viewport_id == ViewportId::ROOT
+                && surface_state.alpha_mode == wgpu::CompositeAlphaMode::Opaque;
+            renderer.render_with_opaque_font_atlas(
                 &mut render_pass.forget_lifetime(),
                 clipped_primitives,
                 &screen_descriptor,
+                opaque_font_destination,
             );
 
             if capture && let Some(capture_state) = &mut self.screen_capture_state {

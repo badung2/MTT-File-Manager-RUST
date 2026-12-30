@@ -48,6 +48,7 @@ impl GraphicsBackend {
 
 /// Record the initialized backend, not the preference for the next restart.
 pub(crate) fn register_context(cc: &eframe::CreationContext<'_>) {
+    crate::ui::fonts::native::configure(cc);
     match GraphicsBackend::from_context(cc) {
         Ok(backend) => {
             let _ = ACTIVE_BACKEND.set(backend);

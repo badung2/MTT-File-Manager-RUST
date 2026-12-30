@@ -1,0 +1,63 @@
+name: Validate central Windows native glyph renderer
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - 'src/ui/fonts.rs'
+      - 'src/ui/fonts/**'
+      - 'src/viewer_runtime/backend.rs'
+      - 'vendor/epaint/**'
+      - 'vendor/egui-wgpu/**'
+      - 'tools/native-font-check/**'
+      - 'tools/native-font-wgpu-check/**'
+      - '.github/workflows/font-native-validation.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  glyphs:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Test central native coverage and layout
+        run: |
+          rustup toolchain install 1.99.0-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          $fonts = Join-Path $env:WINDIR 'Fonts'
+          if (-not (Test-Path (Join-Path $fonts 'malgun.ttf'))) {
+            Add-WindowsCapability -Online -Name 'Language.Fonts.Kore~~~und-KORE~0.0.1.0'
+          }
+          cargo +1.99.0-x86_64-pc-windows-msvc test --manifest-path tools/native-font-check/Cargo.toml -- --nocapture --test-threads=1
+          if ($LASTEXITCODE) { throw 'Windows native glyph tests failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: central-native-glyphs
+          path: tools/native-font-check/out/
+          if-no-files-found: warn
+          retention-days: 7
+  blending:
+    runs-on: windows-2025
+    timeout-minutes: 16
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Test actual WGPU/DX12 color blending
+        run: |
+          rustup toolchain install 1.99.0-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          cargo +1.99.0-x86_64-pc-windows-msvc test --manifest-path tools/native-font-wgpu-check/Cargo.toml -- --nocapture
+          if ($LASTEXITCODE) { throw 'Central WGPU blend tests failed' }
