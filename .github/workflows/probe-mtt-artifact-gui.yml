@@ -1,0 +1,61 @@
+name: MTT Argus GUI only on verified release artifact
+on:
+  push:
+    branches: [probe/mtt-argus-artifact]
+    paths: [.github/workflows/probe-mtt-artifact-gui.yml, .github/probes/mtt-argus-artifact-smoke.ps1]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [picker, preselected]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: MTT-File-Manager-KR-windows-x64
+          path: tested-release
+          github-token: ${{ github.token }}
+          run-id: 52797541605
+      - name: Prepare synthetic runtime
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 'mtt-runtime') | Out-Null
+      - name: Fetch and verify libmpv for testing
+        run: |
+          $runtime = Join-Path $env:RUNNER_TEMP 'mtt-runtime'
+          $mpvFile = 'mpv-dev-x86_64-20260419-git-06f4ce7.7z'
+          $mpvArchive = Join-Path $runtime $mpvFile
+          $mpvUrl = "https://downloads.sourceforge.net/project/mpv-player-windows/libmpv/$mpvFile"
+          curl.exe --fail --location --retry 3 --connect-timeout 15 --max-time 180 --output $mpvArchive $mpvUrl
+          if ($LASTEXITCODE) { throw 'libmpv download failed' }
+          $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          & $sevenZip e $mpvArchive "-o$runtime" -y libmpv-2.dll
+          if ($LASTEXITCODE) { throw 'libmpv extraction failed' }
+          $mpvDll = Join-Path $runtime 'libmpv-2.dll'
+          if ((Get-FileHash -LiteralPath $mpvDll).Hash -ne 'AE7B7B6B3ECCC7AEEFF3CBEF30FD175F97B27F1B815F89D0BD0CCA926C8C2D99') {
+            throw 'libmpv DLL SHA-256 mismatch'
+          }
+          "MTT_TEST_MPV_DLL=$mpvDll" >> $env:GITHUB_ENV
+
+      - name: Exercise MTT tab with standalone official Argus
+        shell: pwsh
+        run: |
+          $app = @(Get-ChildItem -LiteralPath tested-release -Filter mtt-file-manager.exe -Recurse -File)
+          if ($app.Count -ne 1) { throw 'Missing exact tested candidate' }
+          Copy-Item -LiteralPath $env:MTT_TEST_MPV_DLL -Destination $app[0].Directory.FullName
+          powershell.exe -NoProfile -Sta -File .github/probes/mtt-argus-artifact-smoke.ps1 -Candidate $app[0].FullName -Mode ${{ matrix.mode }}
+          if ($LASTEXITCODE) { throw 'Actual MTT Argus UI smoke failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: actual-MTT-Argus-${{ matrix.mode }}
+          path: ${{ runner.temp }}/mtt-argus-actual-shots/*.png
+          if-no-files-found: ignore
+          retention-days: 7
