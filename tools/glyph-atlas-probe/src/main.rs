@@ -2,6 +2,27 @@ use epaint::{Color32, FontColorTransferFunction, FontId, TextOptions};
 use epaint::text::{FontData, FontDefinitions, FontFamily, Fonts, FontTweak, HintingTarget, SmoothHinting};
 use std::{fs, io::{self, Write}, path::Path, sync::Arc, time::Instant};
 
+
+#[repr(C)]
+struct ProbeMask { x:i32,y:i32,w:i32,h:i32 }
+unsafe extern "C" { fn probe_native_glyph(font:i32,glyph:u32,size:f32,frac:f32,mode:i32,out:*mut ProbeMask,alpha:*mut u8,capacity:i32)->i32; }
+fn native_mask(face:&str,glyph:u32,size:f32,frac:f32)->Option<epaint::text::NativeGlyphMask> {
+    let id=match face {"win-latin"=>0, "win-ko"=>1, _=>return None};
+    let mode=std::env::var("MTT_ATLAS_MODE").ok()?;
+    let rendering_mode=match mode.as_str(){ "native-natural"=>1,"native-gdi-natural"=>2,"native-gdi-classic"=>3,_=>0 };
+    let mut mask=ProbeMask{x:0,y:0,w:0,h:0};
+    let mut buf=vec![0u8;65536];
+    // Caller owns the buffer and native code validates its dimensions; no borrowed pointers retained.
+    if unsafe {probe_native_glyph(id,glyph,size,frac,rendering_mode,&mut mask,buf.as_mut_ptr(),buf.len() as i32)}!=1 {
+        eprintln!("native-miss face={face} glyph={glyph}");
+        return None
+    }
+    if mask.w<0||mask.h<0||mask.w as usize*mask.h as usize>buf.len(){return None;}
+    let (width,height)=(mask.w as usize,mask.h as usize);
+    buf.truncate(width*height);
+    Some(epaint::text::NativeGlyphMask{x:mask.x,y:mask.y,w:width,h:height,alpha:buf,apply_gamma:mode=="native-gamma"})
+}
+
 fn main() {
     let font_dir = std::env::args_os().nth(1).expect("system font directory");
     let font_dir = Path::new(&font_dir);
@@ -14,6 +35,9 @@ fn main() {
     fs::create_dir_all(out).unwrap();
 
     let name = std::env::var("MTT_ATLAS_MODE").unwrap_or_else(|_|"baseline".to_string());
+    if name!="baseline" {
+        assert!(epaint::text::install_native_glyph_rasterizer(native_mask));
+    }
     let (hinted,light,sym,linear,gamma,segoe_snap)=(true,false,true,true,0.85,false);
     {
         let mut defs = FontDefinitions::default();
