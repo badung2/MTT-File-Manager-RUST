@@ -55,7 +55,9 @@ impl Catalog {
         };
         let Some(data) = self
             .database
-            .with_face_data(id, |bytes, index| super::hinted_font(bytes.to_vec(), index))
+            .with_face_data(id, |bytes, index| {
+                super::hinted_font(bytes.to_vec(), index, family)
+            })
         else {
             return false;
         };

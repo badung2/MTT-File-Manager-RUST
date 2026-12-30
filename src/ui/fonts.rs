@@ -29,22 +29,23 @@ pub(crate) fn apply_text_contrast(ctx: &egui::Context) {
 }
 
 // User-selected font collections still need the face index provided by fontdb.
-fn hinted_font(data: Vec<u8>, index: u32) -> egui::FontData {
-    let mut font = with_hinting(egui::FontData::from_owned(data), false);
+fn hinted_font(data: Vec<u8>, index: u32, family: &str) -> egui::FontData {
+    let is_malgun = family.eq_ignore_ascii_case("Malgun Gothic") || family == "맑은 고딕";
+    let mut font = with_hinting(egui::FontData::from_owned(data), false, is_malgun);
     font.index = index;
     font
 }
 
-fn with_hinting(data: egui::FontData, is_segoe: bool) -> egui::FontData {
-    // Preserve Segoe's designed advance widths instead of rounding the
-    // spacing of each Latin glyph to full pixels at small UI sizes.
+fn with_hinting(data: egui::FontData, is_segoe: bool, is_malgun: bool) -> egui::FontData {
+    // Keep Segoe's fractional spacing. On Malgun, avoid full horizontal
+    // grid-fitting, which hardens or distorts thin stems at small UI sizes.
     data.tweak(egui::FontTweak {
         hinting: Some(true),
         hinting_target: egui::epaint::text::HintingTarget::Smooth(
             egui::epaint::text::SmoothHinting {
                 light: false,
-                symmetric_rendering: false,
-                preserve_linear_metrics: is_segoe,
+                symmetric_rendering: is_malgun,
+                preserve_linear_metrics: is_segoe || is_malgun,
             },
         ),
         subpixel_binning: Some(is_segoe),
@@ -120,7 +121,11 @@ impl Fallback {
             .bytes
             .get_or_init(|| FontBytes::load(&dir.join(self.file)));
         let data = egui::FontData::from_static(bytes.as_ref()?.as_slice());
-        Some(with_hinting(data, self.is_ui_segoe()))
+        Some(self.hinted(data))
+    }
+
+    fn hinted(&self, data: egui::FontData) -> egui::FontData {
+        with_hinting(data, self.is_ui_segoe(), self.key == "malgun")
     }
 }
 
@@ -223,9 +228,9 @@ fn install_fallbacks(fonts: &mut egui::FontDefinitions, shared: bool, startup: O
         let font = if shared {
             face.shared(&fonts_dir)
         } else {
-            std::fs::read(fonts_dir.join(face.file)).ok().map(|bytes| {
-                with_hinting(egui::FontData::from_owned(bytes), face.is_ui_segoe())
-            })
+            std::fs::read(fonts_dir.join(face.file))
+                .ok()
+                .map(|bytes| face.hinted(egui::FontData::from_owned(bytes)))
         };
         if let Some(font) = font {
             let key = face.key.to_owned();
@@ -275,6 +280,33 @@ mod tests {
             fonts.families[&family],
             ["custom", "segoe_ui", "ms_yahei", "yu_gothic", "malgun"]
         );
+    }
+
+    #[test]
+    fn malgun_uses_symmetric_hinting_without_horizontal_grid_fitting() {
+        use eframe::egui::epaint::text::{HintingTarget, SmoothHinting};
+        use eframe::egui::FontData;
+
+        let malgun = super::SYSTEM_FONTS
+            .iter()
+            .find(|face| face.key == "malgun")
+            .unwrap();
+        let fallback = malgun.hinted(FontData::from_owned(Vec::new()));
+        let target = HintingTarget::Smooth(SmoothHinting {
+            light: false,
+            symmetric_rendering: true,
+            preserve_linear_metrics: true,
+        });
+        assert_eq!(fallback.tweak.hinting, Some(true));
+        assert_eq!(fallback.tweak.hinting_target, target);
+        assert_eq!(fallback.tweak.subpixel_binning, Some(false));
+        for name in ["Malgun Gothic", "맑은 고딕"] {
+            let custom = super::hinted_font(Vec::new(), 3, name);
+            assert_eq!(custom.tweak.hinting_target, target);
+            assert_eq!(custom.index, 3);
+        }
+        let unrelated = super::hinted_font(Vec::new(), 0, "Other");
+        assert_ne!(unrelated.tweak.hinting_target, target);
     }
 
     #[test]
