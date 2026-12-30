@@ -164,6 +164,34 @@ public static class MttOrdinaryStateProbe {
         Write-Warning "Ordinary-user state integrity probe failed: $stateProofError"
     }
 
+    # Same path/account is not sufficient: deliberately grant only this
+    # disposable test user SERVICE_CHANGE_CONFIG, prove setup refuses without
+    # stopping the trusted service, then restore its original DACL.
+    $beforeWeak = @(Get-MttServiceRegistration)[0]
+    $lines = & sc.exe sdshow $serviceName
+    if ($LASTEXITCODE) { throw 'Could not read installed service DACL.' }
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new(
+        (@($lines | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[OGDS]:' })[0]))
+    $originalDacl = $descriptor.GetSddlForm([Security.AccessControl.AccessControlSections]::Access)
+    $ace = [Security.AccessControl.CommonAce]::new(
+        [Security.AccessControl.AceFlags]::None, [Security.AccessControl.AceQualifier]::AccessAllowed,
+        2, $account.SID, $false, $null)
+    $descriptor.DiscretionaryAcl.InsertAce($descriptor.DiscretionaryAcl.Count, $ace)
+    $weakDacl = $descriptor.GetSddlForm([Security.AccessControl.AccessControlSections]::Access)
+    & sc.exe sdset $serviceName $weakDacl
+    if ($LASTEXITCODE) { throw 'Could not set disposable weak-DACL fixture.' }
+    try {
+        Run-Setup $installer 'weak-service-acl-rejected' $false
+        $afterWeak = @(Get-MttServiceRegistration)[0]
+        if ($afterWeak.State -ne 'Running' -or $afterWeak.ProcessId -ne $beforeWeak.ProcessId) {
+            throw 'Installer stopped a service with unprivileged configuration rights.'
+        }
+        Write-Host 'Same-path service with unsafe DACL rejected without stopping or modifying it.'
+    } finally {
+        & sc.exe sdset $serviceName $originalDacl
+        if ($LASTEXITCODE) { throw 'Could not restore synthetic service DACL.' }
+    }
+
     $hmac = Join-Path $cache 'hmac_key.bin'
     $cacheHash = (Get-FileHash -LiteralPath $hmac).Hash
     Run-Setup $installer 'upgrade-existing-owned-service' $true

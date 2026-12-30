@@ -63,6 +63,26 @@ function Assert-ProtectedTree {
     }
 }
 
+function Assert-ServicePermissions {
+    $lines = & "$env:SystemRoot\System32\sc.exe" sdshow $serviceName
+    if ($LASTEXITCODE) { throw 'Unable to read search service permissions.' }
+    $sddl = @($lines | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[OGDS]:' })
+    if ($sddl.Count -ne 1) { throw 'Unexpected search service security descriptor.' }
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($sddl[0])
+    if ($null -eq $descriptor.DiscretionaryAcl) { throw 'Search service has no DACL.' }
+    # SERVICE_CHANGE_CONFIG, DELETE, WRITE_DAC, WRITE_OWNER, GENERIC_WRITE,
+    # GENERIC_ALL. Ordinary users need QUERY_STATUS, not privileged writes.
+    $writeMask = 0x500D0002
+    foreach ($ace in $descriptor.DiscretionaryAcl) {
+        if ($ace -isnot [Security.AccessControl.QualifiedAce]) { throw 'Unsupported search service access entry.' }
+        if ($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and
+            $ace.SecurityIdentifier.Value -notin $trustedSids -and ($ace.AccessMask -band $writeMask)) {
+            throw "Unprivileged service configuration access for $($ace.SecurityIdentifier.Value). Registration was not modified."
+        }
+    }
+    Write-Host 'Search service configuration DACL verified.'
+}
+
 function Get-VerifiedService {
     # CIM errors are not treated as absence. Require exact executable path
     # without arguments and the expected LocalSystem own-process registration.
@@ -76,6 +96,7 @@ function Get-VerifiedService {
         [string]$service.ServiceType -notmatch 'Own Process' -or $service.StartMode -ne 'Auto') {
         throw 'A service named MTTFileManagerSearch has a different or insecure configuration. It has not been modified.'
     }
+    Assert-ServicePermissions
     return $service
 }
 
