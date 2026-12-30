@@ -1,0 +1,9 @@
+[package]
+name="mtt-glyph-atlas-probe"
+version="0.0.0"
+edition="2024"
+[workspace]
+[dependencies]
+epaint="=0.35.0"
+[build-dependencies]
+cc="1"
