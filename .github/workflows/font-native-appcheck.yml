@@ -1,0 +1,77 @@
+name: Check full native text application before release
+on:
+  push:
+    branches: [font-native-central-appcheck]
+permissions:
+  contents: read
+jobs:
+  actual-windows-app:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Set up the exact Windows toolchain and verified PDFium runtime
+        run: |
+          rustup toolchain install 1.99.0-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          "CARGO_ENCODED_RUSTFLAGS=-Lnative=$env:GITHUB_WORKSPACE" >> $env:GITHUB_ENV
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC toolchain missing' }
+          $devcmd = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          $vars = & cmd.exe /c ('call "{0}" -no_logo -arch=x64 -host_arch=x64 && set' -f $devcmd)
+          if ($LASTEXITCODE) { throw 'MSVC environment failed' }
+          $vars | Where-Object { $_ -match '^(LIB|INCLUDE)=' } | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $runtime = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'mtt-runtime')).FullName
+          $pdfArchive = Join-Path $runtime 'pdfium.tgz'
+          curl.exe --fail --location --retry 3 --connect-timeout 15 --max-time 180 --output $pdfArchive 'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8230/pdfium-win-x64.tgz'
+          if ($LASTEXITCODE -or (Get-FileHash -LiteralPath $pdfArchive).Hash -ne '87e9e231c61305fb571cd18e2fa19f9d95a2f3604bd2214a82153da9bfaebdfa') { throw 'PDFium archive verification failed' }
+          tar.exe -xf $pdfArchive -C $runtime
+          if ($LASTEXITCODE) { throw 'PDFium extraction failed' }
+          $pdfBin = Join-Path $runtime 'bin'
+          if ((Get-FileHash -LiteralPath (Join-Path $pdfBin 'pdfium.dll')).Hash -ne '1E87882FD4E480FC1CED12D6FB5C1B39F0D920F00A228832422CC8BBC128CB8F') { throw 'PDFium DLL verification failed' }
+          "PDFIUM_DYNAMIC_LIB_PATH=$pdfBin" >> $env:GITHUB_ENV
+      - name: Compile-check the actual app and related workspace targets
+        run: |
+          cargo +1.99.0-x86_64-pc-windows-msvc check --locked --workspace --all-targets
+          if ($LASTEXITCODE) { throw 'Actual application compile check failed' }
+  non-windows-raster-fallback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Compile the real non-Windows native entry and safe epaint fallback
+        run: |
+          rustup toolchain install 1.99.0-x86_64-unknown-linux-gnu --profile minimal
+          mkdir -p "$RUNNER_TEMP/mtt-nonwindows-check/src"
+          cd "$RUNNER_TEMP/mtt-nonwindows-check"
+          cat >Cargo.toml <<EOF
+          [package]
+          name="mtt-nonwindows-check"
+          version="0.0.0"
+          edition="2024"
+          [dependencies]
+          epaint={path="$GITHUB_WORKSPACE/vendor/epaint"}
+          EOF
+          cat >src/main.rs <<EOF
+          extern crate self as eframe;
+          struct CreationContext<'a>{ marker:std::marker::PhantomData<&'a ()> }
+          #[path="$GITHUB_WORKSPACE/src/ui/fonts/native.rs"]
+          mod native;
+          fn main(){
+            native::configure(&CreationContext{marker:std::marker::PhantomData});
+            let mut fonts=epaint::text::Fonts::new(epaint::text::TextOptions::default(),epaint::text::FontDefinitions::default());
+            fonts.begin_pass(epaint::text::TextOptions::default());
+          }
+          EOF
+          cargo +1.99.0-x86_64-unknown-linux-gnu check

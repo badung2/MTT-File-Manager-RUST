@@ -16,7 +16,7 @@ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) { throw '.NET Framework 4.x compiler unavailable' }
 $exe = Join-Path $out 'MTT-File-Manager-KR-Portable-x64.exe'
 $options = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/warnaserror+', '/reference:System.Windows.Forms.dll',
-    '/reference:System.dll', '/reference:Microsoft.CSharp.dll', ('/out:'+ $exe), ('/resource:'+(Join-Path $work 'payload.tar.xz')+',mtt.payload.tar.xz'),
+    '/reference:System.dll', ('/out:'+ $exe), ('/resource:'+(Join-Path $work 'payload.tar.xz')+',mtt.payload.tar.xz'),
     ('/resource:'+(Join-Path $work 'payload.manifest')+',mtt.payload.manifest'))
 if ($Icon) { $options += '/win32icon:' + (Resolve-Path -LiteralPath $Icon).Path }
 $options += Join-Path $PSScriptRoot 'PortableLauncher.cs'
