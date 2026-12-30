@@ -1,4 +1,4 @@
-name: Windows DirectWrite RGB typography
+name: Windows mixed Korean grayscale and English ClearType
 on:
   push:
     branches: [font-raster-probe]
@@ -26,7 +26,7 @@ jobs:
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vs) { throw 'Visual Studio C++ toolchain was not found' }
           $devcmd = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
-          $command = 'call "{0}" -no_logo -arch=x64 -host_arch=x64 && cl.exe /nologo /EHsc /std:c++17 /utf-8 /O2 directwrite.cpp /Fe:font-rgb-probe.exe /link dwrite.lib d2d1.lib Windowscodecs.lib ole32.lib' -f $devcmd
+          $command = 'call "{0}" -no_logo -arch=x64 -host_arch=x64 && cl.exe /nologo /EHsc /std:c++17 /utf-8 /O2 mixed.cpp /Fe:font-rgb-probe.exe /link dwrite.lib d2d1.lib Windowscodecs.lib ole32.lib' -f $devcmd
           & cmd.exe /c $command
           if ($LASTEXITCODE) { throw "DirectWrite compiler exit code: $LASTEXITCODE" }
           $exe = Get-Item -LiteralPath .\font-rgb-probe.exe
@@ -35,6 +35,6 @@ jobs:
           if ($LASTEXITCODE) { throw "DirectWrite comparator exit code: $LASTEXITCODE" }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: directwrite-rgb-comparison
-          path: tools/font-raster-probe/out-directwrite
+          name: native-mixed-text
+          path: tools/font-raster-probe/out-mixed
           retention-days: 2
