@@ -8,6 +8,7 @@ Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 public static class NativeAppCapture {
     [StructLayout(LayoutKind.Sequential)]
     public struct Rect { public int Left, Top, Right, Bottom; }
@@ -22,6 +23,7 @@ public static class NativeAppCapture {
     private delegate bool EnumWindowCallback(IntPtr hwnd, IntPtr data);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowCallback callback, IntPtr data);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out uint value, int size);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int size);
     [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point pos);
@@ -33,12 +35,16 @@ public static class NativeAppCapture {
         GetWindowText(hwnd,title,title.Capacity);
         return title.ToString();
     }
+    public static bool Cloaked(IntPtr hwnd) {
+        uint state;
+        return DwmGetWindowAttribute(hwnd, 14, out state, 4) == 0 && state != 0;
+    }
     public static IntPtr FindVisibleMainWindow(uint target) {
         var result = IntPtr.Zero;
         EnumWindows((hwnd, _) => {
             uint pid;
             GetWindowThreadProcessId(hwnd, out pid);
-            if (pid != target || !IsWindowVisible(hwnd) || !Title(hwnd).Contains("MTT File Manager"))
+            if (pid != target || !IsWindowVisible(hwnd) || Cloaked(hwnd) || !Title(hwnd).Contains("MTT File Manager"))
                 return true;
             result = hwnd;
             return false;
@@ -49,7 +55,12 @@ public static class NativeAppCapture {
         // Only this disposable runner. Put the verified test app above the
         // runner console, then let an ordinary click give it keyboard focus.
         SetWindowPos(hwnd, new IntPtr(-1), 0, 0, 0, 0, 0x0013);
-        if (GetAncestor(WindowFromPoint(new Point { X=x, Y=y }), 2) != hwnd) return false;
+        Thread.Sleep(700);
+        var hit = GetAncestor(WindowFromPoint(new Point { X=x, Y=y }), 2);
+        if (hit != hwnd) {
+            Console.WriteLine("Focus point {0},{1}: foreground=\"{2}\", hit=\"{3}\", target cloaked={4}", x, y, Title(GetForegroundWindow()), Title(hit), Cloaked(hwnd));
+            return false;
+        }
         SetCursorPos(x,y);
         mouse_event(0x0002,0,0,0,UIntPtr.Zero);
         mouse_event(0x0004,0,0,0,UIntPtr.Zero);
@@ -92,6 +103,7 @@ with sqlite3.connect(p) as db:
         ("language", "ko-KR"), ("theme_mode", "light"), ("view_mode", "list"),
         ("interface_scale", "1"), ("list_stripes_enabled", "false"),
         ("dual_panel_enabled", "false"), ("minimize_to_tray", "false"),
+        ("window_is_maximized", "false"), ("window_width", "1100"), ("window_height", "700"),
     ])
 '@ | python -
 if ($LASTEXITCODE) { throw 'Failed to seed synthetic fixture preferences.' }
@@ -152,16 +164,20 @@ for ($case=0;$case -lt 2;$case++) {
         if ($hwnd -eq [IntPtr]::Zero) {
             throw "Cannot identify a visible $label MTT File Manager window (PID $($app.Id))."
         }
-        $null = [NativeAppCapture]::ShowWindow($hwnd,3)
+        $null = [NativeAppCapture]::ShowWindow($hwnd,9)
         $null = $ws.AppActivate($app.Id)
         $null = [NativeAppCapture]::SetForegroundWindow($hwnd)
         Start-Sleep -Seconds 1
         if ([NativeAppCapture]::GetForegroundWindow() -ne $hwnd) {
             $target = New-Object NativeAppCapture+Rect
             if (-not [NativeAppCapture]::GetWindowRect($hwnd,[ref]$target)) { throw 'Missing app bounds.' }
+            $screen = [Windows.Forms.Screen]::FromHandle($hwnd).WorkingArea
+            $visible = [Drawing.Rectangle]::Intersect($screen,
+                [Drawing.Rectangle]::FromLTRB($target.Left,$target.Top,$target.Right,$target.Bottom))
+            Write-Host "App bounds $($target.Left),$($target.Top),$($target.Right),$($target.Bottom); visible: $visible"
             $clicked = [NativeAppCapture]::ForegroundByClick($hwnd,
-                [int]($target.Left + 0.65 * ($target.Right - $target.Left)),
-                [int]($target.Top + 0.83 * ($target.Bottom - $target.Top)))
+                [int]($visible.Left + 0.65 * $visible.Width),
+                [int]($visible.Top + 0.80 * $visible.Height))
             if (-not $clicked) { throw 'Could not focus the verified MTT window.' }
         }
         Start-Sleep -Seconds 2
