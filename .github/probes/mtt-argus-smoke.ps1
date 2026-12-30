@@ -5,9 +5,15 @@ Add-Type -AssemblyName System.Drawing,System.Windows.Forms,UIAutomationClient,UI
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class ArgusDesktopProbe {
     [StructLayout(LayoutKind.Sequential)] public struct R { public int L,T,Rt,B; }
     [StructLayout(LayoutKind.Sequential)] public struct P { public int X,Y; }
+    private delegate bool WindowCallback(IntPtr hwnd, IntPtr arg);
+    [DllImport("user32.dll")] static extern bool EnumWindows(WindowCallback callback, IntPtr arg);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd,StringBuilder text,int length);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd,int attribute,out uint value,int size);
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd,out R rect);
@@ -26,6 +32,18 @@ public static class ArgusDesktopProbe {
         SetCursorPos(x,y); mouse_event(2,0,0,0,UIntPtr.Zero); mouse_event(4,0,0,0,UIntPtr.Zero);
     }
     public static uint Pid(IntPtr hwnd) { uint id; GetWindowThreadProcessId(hwnd,out id); return id; }
+    public static IntPtr FindMtt(uint wanted) {
+        IntPtr found=IntPtr.Zero;
+        EnumWindows((hwnd,_) => {
+            uint cloak;
+            var title=new StringBuilder(256);
+            GetWindowText(hwnd,title,title.Capacity);
+            if(Pid(hwnd)!=wanted || !IsWindowVisible(hwnd) || !title.ToString().Contains("MTT File Manager")
+                || (DwmGetWindowAttribute(hwnd,14,out cloak,4)==0 && cloak!=0)) return true;
+            found=hwnd; return false;
+        },IntPtr.Zero);
+        return found;
+    }
 }
 '@
 $null=[ArgusDesktopProbe]::SetThreadDpiAwarenessContext([IntPtr](-4))
@@ -67,6 +85,9 @@ function Rect([IntPtr]$Window) {
     return $r
 }
 function Capture([string]$Name) {
+    if ([ArgusDesktopProbe]::GetForegroundWindow() -ne $hwnd) {
+        throw "MTT is not foreground for capture $Name"
+    }
     $r=Rect $hwnd
     $screen=[Windows.Forms.Screen]::PrimaryScreen.Bounds
     $left=[Math]::Max(0,$r.L); $top=[Math]::Max(0,$r.T)
@@ -82,14 +103,48 @@ function Find-Name([string]$Name) {
     try {
         $a=[Windows.Automation.AutomationElement]::FromHandle($hwnd)
         $criterion=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$Name)
-        $a.FindFirst([Windows.Automation.TreeScope]::Descendants,$criterion)
+        $element=$a.FindFirst([Windows.Automation.TreeScope]::Descendants,$criterion)
+        if ($element -and -not $element.Current.IsOffscreen) { $element }
     } catch { }
 }
-function Click-Name([string]$Name) {
-    $control=Wait-Until { Find-Name $Name } "UI element $Name" 6
+function Click-Client([int]$X,[int]$Y) {
+    $r=Rect $hwnd
+    $sx=$r.L+$X; $sy=$r.T+$Y
+    $at=[ArgusDesktopProbe]::At($sx,$sy)
+    if ([ArgusDesktopProbe]::GetAncestor($at,2) -ne $hwnd) {
+        throw "Refuse to click outside visible MTT at relative $X,$Y"
+    }
+    [ArgusDesktopProbe]::Click($sx,$sy)
+}
+function Ensure-Foreground {
+    $shell=New-Object -ComObject WScript.Shell
+    for ($i=0;$i -lt 6;$i++) {
+        if ([ArgusDesktopProbe]::GetForegroundWindow() -eq $hwnd) { return }
+        $null=$shell.AppActivate($app.Id)
+        $null=[ArgusDesktopProbe]::SetForegroundWindow($hwnd)
+        Start-Sleep -Milliseconds 400
+    }
+    Click-Client 500 550
+    Start-Sleep -Milliseconds 450
+    if ([ArgusDesktopProbe]::GetForegroundWindow() -ne $hwnd) {
+        throw 'Verified MTT window did not gain foreground focus'
+    }
+}
+function Click-Name([string]$Name,[int]$X=-1,[int]$Y=-1) {
+    try {
+        $control=Wait-Until { Find-Name $Name } "UI element $Name" 3
+    } catch {
+        if ($X -ge 0 -and $Y -ge 0) {
+            Write-Host "UIA did not expose $Name; using calibrated relative click $X,$Y"
+            Click-Client $X $Y
+            return
+        }
+        throw
+    }
     $r=$control.Current.BoundingRectangle
     if ($r.Width -lt 2 -or $r.Height -lt 2) { throw "No click bounds for $Name" }
-    [ArgusDesktopProbe]::Click([int]($r.Left+$r.Width/2),[int]($r.Top+$r.Height/2))
+    $frame=Rect $hwnd
+    Click-Client ([int]($r.Left+$r.Width/2-$frame.L)) ([int]($r.Top+$r.Height/2-$frame.T))
 }
 function Probe-Child {
     $r=Rect $hwnd
@@ -100,17 +155,21 @@ function Probe-Child {
     if ($process.ProcessName -eq 'argus') { $p }
 }
 function Open-Argus {
-    Click-Name 'New tab'
+    Click-Name 'New tab' 418 18
     Start-Sleep -Milliseconds 250
     Capture '01-plus-menu'
-    Click-Name 'Task Manager'
+    Click-Name 'Task Manager' 460 70
 }
 $app=Start-Process -FilePath $Candidate -ArgumentList @('--open-folder',('"' + $fixture.FullName + '"')) -WorkingDirectory (Split-Path $Candidate) -PassThru
 try {
-    $hwnd=Wait-Until { $app.Refresh(); if ($app.MainWindowHandle -ne [IntPtr]::Zero) { $app.MainWindowHandle } } 'MTT main window' 55
-    [ArgusDesktopProbe]::ShowWindowAsync($hwnd,9) | Out-Null
-    [ArgusDesktopProbe]::SetWindowPos($hwnd,[IntPtr](-1),22,22,940,700,0x0040) | Out-Null
-    [ArgusDesktopProbe]::SetForegroundWindow($hwnd) | Out-Null
+    $hwnd=Wait-Until {
+        $h=[ArgusDesktopProbe]::FindMtt([uint32]$app.Id)
+        if ($h -ne [IntPtr]::Zero) { $h }
+    } 'visible MTT main window' 55
+    [ArgusDesktopProbe]::ShowWindowAsync($hwnd,3) | Out-Null
+    Start-Sleep -Milliseconds 700
+    [ArgusDesktopProbe]::SetWindowPos($hwnd,[IntPtr](-1),0,0,0,0,0x0013) | Out-Null
+    Ensure-Foreground
     Start-Sleep -Seconds 2
     Write-Host "Actual MTT DPI: $([ArgusDesktopProbe]::GetDpiForWindow($hwnd))"
     Capture '00-explorer-before'
@@ -133,7 +192,10 @@ try {
     Start-Sleep -Milliseconds 600
     Capture '03-mtt-argus-type'
 
+    [ArgusDesktopProbe]::ShowWindowAsync($hwnd,9) | Out-Null
+    Start-Sleep -Milliseconds 400
     [ArgusDesktopProbe]::SetWindowPos($hwnd,[IntPtr](-1),22,22,860,630,0x0040) | Out-Null
+    Ensure-Foreground
     $resized=Wait-Until {
         $current=Probe-Child
         if ($current) {
@@ -145,17 +207,17 @@ try {
     Capture '04-mtt-argus-resized'
 
     $frame=Rect $hwnd
-    [ArgusDesktopProbe]::Click($frame.L+65,$frame.T+18)
+    Click-Client 65 18
     Start-Sleep -Milliseconds 500
     if (Probe-Child) { throw 'Argus still covers Explorer after switching tabs' }
     if (-not (Get-Process -Id $argusId -ErrorAction SilentlyContinue)) { throw 'Argus process ended during tab hide' }
     Write-Host 'PASS Explorer switch hides Argus but leaves its process alive'
     Capture '05-explorer-after-switch'
-    Click-Name 'Task Manager'
+    Click-Name 'Task Manager' 450 18
     $child=Wait-Until { Probe-Child } 'return to existing Task Manager'
     if ([ArgusDesktopProbe]::Pid($child) -ne $argusId) { throw 'Task Manager tab unexpectedly respawned' }
     Write-Host 'PASS selecting Task Manager again uses existing process'
-    Click-Name 'Close Task Manager'
+    Click-Name 'Close Task Manager' 509 18
     $null=Wait-Until { -not (Get-Process -Id $argusId -ErrorAction SilentlyContinue) } 'owned process exits after tab close'
     Write-Host 'PASS tab close ends only the process it launched'
     Open-Argus
@@ -163,6 +225,18 @@ try {
     if ([ArgusDesktopProbe]::Pid($child) -eq $argusId) { throw 'Closing the tab did not start a new Argus instance' }
     Capture '06-mtt-argus-reopened'
     Write-Host 'PASS reopen embeds another owned instance'
+    $id2=[ArgusDesktopProbe]::Pid($child)
+    Click-Name 'Close Task Manager' 509 18
+    $null=Wait-Until { -not (Get-Process -Id $id2 -ErrorAction SilentlyContinue) } 'reopened process exits'
+    $shortcut=Start-Process -FilePath $Candidate -ArgumentList '--task-manager' -WorkingDirectory (Split-Path $Candidate) -PassThru
+    if (-not $shortcut.WaitForExit(3000) -or $shortcut.ExitCode) { throw 'Shortcut did not hand off cleanly to existing MTT' }
+    $child=Wait-Until { Probe-Child } 'shortcut opens a Task Manager tab in the existing MTT'
+    Write-Host 'PASS --task-manager reused the visible MTT window and verified saved Argus path'
+    Capture '07-mtt-argus-shortcut'
+    $id3=[ArgusDesktopProbe]::Pid($child)
+    $null=$app.CloseMainWindow()
+    $null=Wait-Until { -not (Get-Process -Id $id3 -ErrorAction SilentlyContinue) } 'closing MTT also closes the only owned child'
+    Write-Host 'PASS closing MTT cleans its embedded Argus'
 } catch {
     if ($hwnd) { try { Capture 'failed-stage' } catch {} }
     throw

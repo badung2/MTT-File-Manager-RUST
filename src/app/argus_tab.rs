@@ -27,6 +27,7 @@ use windows::{
 const X64_HASH: &str = "812d1f60254ccd0c14a24a18b55605aa0f109dde2b6a08b99feb15e0d8238a54";
 const ARM64_HASH: &str = "b8ade7ec7317ece340038a92fa12fac32d272f2c6bbb7e1ed6c2bc832b884712";
 const ID: &str = "dev.argus.taskmanager.mtt";
+const PREF: &str = "argus_portable_executable";
 
 struct OwnedArgus {
     child: Child,
@@ -86,6 +87,8 @@ impl OwnedArgus {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
+        // MTT can use process::exit or forced teardown, so do not rely on Drop alone.
+        crate::viewer_processes::assign_to_job(&child);
         Ok(Self { child, _directory: directory })
     }
 
@@ -148,7 +151,13 @@ impl ArgusTab {
         self.stop(false);
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, parent: Option<HWND>, blocked: bool) {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        parent: Option<HWND>,
+        blocked: bool,
+        db: &crate::infrastructure::app_state_db::AppStateDb,
+    ) {
         let area = ui.available_rect_before_wrap();
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
@@ -171,6 +180,8 @@ impl ArgusTab {
                 if let Some(child) = find_process_window(process.child.id()) {
                     if let Err(error) = self.attach(parent, child) {
                         self.fail(error);
+                    } else if let Some(path) = self.executable.as_deref().and_then(std::path::Path::to_str) {
+                        let _ = db.try_set_preference(PREF, path);
                     }
                 }
             }
@@ -268,6 +279,10 @@ impl ArgusTab {
         self.visible = false;
     }
 
+    pub fn shutdown_now(&mut self) {
+        self.stop(true);
+    }
+
     pub fn close(&mut self) {
         self.open = false;
         self.selected = false;
@@ -336,3 +351,30 @@ fn focus(hwnd: HWND) {
     }
 }
 
+
+impl crate::app::ImageViewerApp {
+    pub(crate) fn open_task_manager_tab(&mut self, ctx: &egui::Context) {
+        let start = !self.argus_tab.open || self.argus_tab.executable.is_none();
+        if self.argus_tab.executable.is_none() {
+            if !self.argus_tab.open {
+                self.argus_tab.executable = self.app_state_db.get_preference(PREF)
+                    .map(PathBuf::from).filter(|path| path.is_file());
+            }
+            if self.argus_tab.executable.is_none() {
+                self.argus_tab.hide();
+                self.argus_tab.executable = rfd::FileDialog::new()
+                    .set_title(rust_i18n::t!("tabs.argus_pick"))
+                    .add_filter("Argus portable EXE", &["exe"])
+                    .pick_file();
+            }
+        }
+        if self.argus_tab.executable.is_some() {
+            self.argus_tab.open = true;
+            self.argus_tab.selected = true;
+            self.update_video_visibility();
+            if start {
+                self.argus_tab.launch(ctx);
+            }
+        }
+    }
+}

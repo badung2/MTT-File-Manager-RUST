@@ -81,24 +81,7 @@ pub(crate) fn render_tab_bar_layer(
                     app.update_video_visibility();
                 }
                 #[cfg(all(windows, feature = "argus-experiment"))]
-                TabBarAction::ArgusOpen => {
-                    let start = !app.argus_tab.open || app.argus_tab.executable.is_none();
-                    if app.argus_tab.executable.is_none() {
-                        app.argus_tab.hide();
-                        app.argus_tab.executable = rfd::FileDialog::new()
-                            .set_title(rust_i18n::t!("tabs.argus_pick"))
-                            .add_filter("Argus portable EXE", &["exe"])
-                            .pick_file();
-                    }
-                    if app.argus_tab.executable.is_some() {
-                        app.argus_tab.open = true;
-                        app.argus_tab.selected = true;
-                        app.update_video_visibility();
-                        if start {
-                            app.argus_tab.launch(&ctx);
-                        }
-                    }
-                }
+                TabBarAction::ArgusOpen => app.open_task_manager_tab(&ctx),
                 #[cfg(all(windows, feature = "argus-experiment"))]
                 TabBarAction::ArgusSwitch => {
                     app.argus_tab.selected = true;

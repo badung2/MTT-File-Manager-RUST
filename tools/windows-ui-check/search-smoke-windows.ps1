@@ -18,6 +18,11 @@ public static class LocalSearchCapture {
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
     [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr hwnd, ref Point point);
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("dwmapi.dll")] public static extern int DwmFlush();
+    public static bool PostAppMove(IntPtr hwnd, int clientX, int clientY) {
+        return PostMessage(hwnd,0x0200,IntPtr.Zero,new IntPtr((clientY << 16) | (clientX & 0xffff)));
+    }
+
     public static bool PostAppClick(IntPtr hwnd, int x, int y) {
         var pt = new Point { X=x, Y=y };
         if (!ScreenToClient(hwnd,ref pt) || pt.X < 0 || pt.Y < 0) return false;
@@ -139,6 +144,14 @@ $ws = New-Object -ComObject WScript.Shell
 
 function Capture-Window {
     param([IntPtr]$Handle,[string]$Name)
+    # Accessibility state can be committed before the WGPU swapchain presents
+    # the corresponding frame. Nudge this verified app HWND, wait for repaint
+    # and DWM composition, and only then take the actual pixels.
+    $null = [LocalSearchCapture]::PostAppMove($Handle,8,40)
+    Start-Sleep -Milliseconds 800
+    $null = [LocalSearchCapture]::PostAppMove($Handle,9,41)
+    Start-Sleep -Milliseconds 1400
+    $null = [LocalSearchCapture]::DwmFlush()
     $rect = New-Object LocalSearchCapture+Rect
     if (-not [LocalSearchCapture]::GetWindowRect($Handle,[ref]$rect)) { throw 'Missing app bounds.' }
     $width = $rect.Right - $rect.Left
@@ -232,18 +245,37 @@ function Ensure-Foreground([IntPtr]$Handle,[int]$ProcessId) {
     }
     if ([LocalSearchCapture]::GetForegroundWindow() -ne $Handle) { throw 'MTT is not in the foreground; keyboard input was not sent.' }
 }
+function Confirm-FocusedText([IntPtr]$Handle,[string]$Expected) {
+    if ([LocalSearchCapture]::GetForegroundWindow() -ne $Handle) { throw 'MTT lost focus.' }
+    # Clipboard contains synthetic test text only. Empty first so a missing
+    # Copy event cannot be mistaken for a successful exact input assertion.
+    [Windows.Forms.Clipboard]::Clear()
+    [Windows.Forms.SendKeys]::SendWait('^a')
+    Start-Sleep -Milliseconds 300
+    [Windows.Forms.SendKeys]::SendWait('^c')
+    Start-Sleep -Milliseconds 400
+    $actual = [Windows.Forms.Clipboard]::GetText()
+    [Windows.Forms.SendKeys]::SendWait('{RIGHT}')
+    if ($actual -cne $Expected) { throw "Expected exact focused query '$Expected', got '$actual'." }
+    Write-Host "Verified exact query text: $Expected"
+}
 function Input-Search([IntPtr]$Handle, $Mode, [string]$Text) {
     if ([LocalSearchCapture]::GetForegroundWindow() -ne $Handle) { throw 'MTT lost focus.' }
     $b = $Mode.Current.BoundingRectangle
-    $px = [int]($b.Left - 55)
+    $px = [int]($b.Left - 100)
     $py = [int]($b.Top + $b.Height/2)
     $null = [LocalSearchCapture]::SetCursorPos($px,$py)
     [LocalSearchCapture]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero)
     [LocalSearchCapture]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 180
+    Start-Sleep -Milliseconds 400
     if ([LocalSearchCapture]::GetForegroundWindow() -ne $Handle) { throw 'MTT lost focus.' }
+    # Do not issue selection and paste in one WGPU input pass.
+    [Windows.Forms.SendKeys]::SendWait('^a')
+    Start-Sleep -Milliseconds 400
     [Windows.Forms.Clipboard]::SetText($Text)
-    [Windows.Forms.SendKeys]::SendWait('^a^v')
+    [Windows.Forms.SendKeys]::SendWait('^v')
+    Start-Sleep -Milliseconds 500
+    Confirm-FocusedText $Handle $Text
 }
 function Assert-NoTagControls([IntPtr]$Handle, [string]$Surface) {
     $root = [Windows.Automation.AutomationElement]::FromHandle($Handle)
@@ -337,8 +369,12 @@ try {
     Start-Sleep -Milliseconds 650
     Send-AppKeys $hwnd '^+p'
     $null = Wait-Visible $hwnd '명령 팔레트'
+    Send-AppKeys $hwnd '^a'
+    Start-Sleep -Milliseconds 350
     [Windows.Forms.Clipboard]::SetText('태그 관리')
-    Send-AppKeys $hwnd '^a^v'
+    Send-AppKeys $hwnd '^v'
+    Start-Sleep -Milliseconds 450
+    Confirm-FocusedText $hwnd '태그 관리'
     $null = Wait-Visible $hwnd '일치하는 명령이 없습니다.'
     Assert-NoTagControls $hwnd 'command palette tag query'
     Capture-Window $hwnd 'legacy-tags-hidden-palette'

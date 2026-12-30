@@ -692,7 +692,25 @@ impl eframe::App for ImageViewerApp {
             .show_settings_window
             .then(|| settings_window::disable_background(ui));
 
+        #[cfg(all(windows, feature = "argus-experiment"))]
+        if self.native_hwnd.is_some_and(|hwnd| unsafe {
+            windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd)
+        }.as_bool())
+            && !self.navigation_state.show_settings_window
+            && !cleanup_blocks_frame
+            && !palette_blocks_frame
+            && !dialog_blocks_frame
+            && crate::infrastructure::windows::app_instances::take_pending_task_manager()
+        {
+            self.open_task_manager_tab(ctx);
+        }
+
         // 6. Layout: Status Bar (Bottom) - its button can also open settings.
+        #[cfg(all(windows, feature = "argus-experiment"))]
+        if !self.argus_tab.selected {
+            app::layers::render_status_bar_layer(self, ui);
+        }
+        #[cfg(not(all(windows, feature = "argus-experiment")))]
         app::layers::render_status_bar_layer(self, ui);
         if self.navigation_state.show_settings_window {
             settings_input.get_or_insert_with(|| settings_window::disable_background(ui));
@@ -706,7 +724,11 @@ impl eframe::App for ImageViewerApp {
 
         #[cfg(all(windows, feature = "argus-experiment"))]
         if self.argus_tab.selected {
-            self.argus_tab.show(ui, self.native_hwnd, egui::Popup::is_any_open(ctx));
+            self.argus_tab.show(
+                ui, self.native_hwnd, egui::Popup::is_any_open(ctx),
+                &self.app_state_db,
+            );
+            crate::ui::tab_drag_preview::finish_frame(ctx);
             self.last_ui_exit = Some(std::time::Instant::now());
             return;
         }

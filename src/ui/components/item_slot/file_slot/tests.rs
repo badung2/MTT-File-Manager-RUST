@@ -45,6 +45,8 @@ fn scrolling_reuses_the_thumbnail_and_keeps_fallbacks_and_upgrades() {
             idx: 0,
             thumbnail_size: 128.0,
             hover_scale: 1.0,
+            is_selected: false,
+            is_hovered: false,
             is_renaming: false,
             renaming_text: None,
             focus_rename: false,

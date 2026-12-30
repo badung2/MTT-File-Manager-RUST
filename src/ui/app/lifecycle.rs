@@ -458,6 +458,8 @@ fn flush_opengl_gpu_textures_for_reupload(app: &mut ImageViewerApp, reason: &str
 }
 
 pub fn handle_exit(app: &mut ImageViewerApp) {
+    #[cfg(all(windows, feature = "argus-experiment"))]
+    app.argus_tab.shutdown_now();
     if let Some(size) = app.properties_windows.close_all() {
         app.layout.properties_window_size = Some(crate::app::properties::clamp_size(size));
     }

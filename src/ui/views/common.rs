@@ -138,6 +138,31 @@ pub fn should_start_item_drag(
     }
 }
 
+/// Paint Explorer-style selection and hover surfaces independently of keyboard focus.
+pub(super) fn paint_item_selection(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    rounding: f32,
+    selected: bool,
+    hovered: bool,
+    focused: bool,
+) {
+    use crate::ui::theme;
+    if selected {
+        ui.painter().rect_filled(rect, rounding, theme::selection_color(ui.ctx()));
+    } else if hovered {
+        ui.painter().rect_filled(rect, rounding, theme::selection_hover_color(ui.ctx()));
+    }
+    if focused {
+        ui.painter().rect_stroke(
+            rect,
+            rounding,
+            egui::Stroke::new(1.0, theme::accent_color(ui.ctx())),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
 /// A secondary click targets an item when it hits visible item content or any
 /// part of a row that already belongs to the current selection.
 pub fn secondary_click_targets_item(is_selected: bool, content_hit: bool) -> bool {
@@ -195,6 +220,42 @@ impl Default for ViewportTracker {
 mod tests {
     use super::{effective_item_selection, secondary_click_targets_item, should_start_item_drag};
     use eframe::egui;
+
+    #[test]
+    fn selection_fill_and_hover_are_distinct_in_every_theme() {
+        use crate::{app::navigation_state::ThemeMode, ui::theme};
+        let ctx = egui::Context::default();
+        for mode in [
+            ThemeMode::Light, ThemeMode::Dark, ThemeMode::DarkDeep,
+            ThemeMode::GitHubDark, ThemeMode::SoftGraphite, ThemeMode::WarmIvory,
+        ] {
+            theme::apply_theme_visuals(&ctx, mode);
+            let selected_fill = theme::selection_color(&ctx);
+            let hover_fill = theme::selection_hover_color(&ctx);
+            assert_ne!(selected_fill, hover_fill, "{mode:?}");
+            let row = egui::Rect::from_min_size(egui::pos2(30.0, 40.0), egui::vec2(150.0, 24.0));
+            for (selected, hovered, focused, expected_fill) in [
+                (true, false, false, Some(selected_fill)),
+                (true, true, true, Some(selected_fill)),
+                (false, true, false, Some(hover_fill)),
+                (false, false, true, None),
+                (false, false, false, None),
+            ] {
+                let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    super::paint_item_selection(ui, row, 4.0, selected, hovered, focused);
+                });
+                let matching: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if rect.rect == row => Some(rect),
+                    _ => None,
+                }).collect();
+                let fills: Vec<_> = matching.iter().filter_map(|rect| {
+                    (rect.fill != egui::Color32::TRANSPARENT).then_some(rect.fill)
+                }).collect();
+                assert_eq!(fills, expected_fill.into_iter().collect::<Vec<_>>(), "{mode:?}");
+                assert_eq!(matching.iter().any(|rect| rect.stroke.width > 0.0), focused, "{mode:?}");
+            }
+        }
+    }
 
     #[test]
     fn grid_padding_does_not_give_an_offscreen_row_upload_priority() {

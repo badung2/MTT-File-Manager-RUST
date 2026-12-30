@@ -90,7 +90,7 @@ fn matches_title_group_category_description_and_nested_choices_in_any_order() {
         ("pt-BR", "desfoque", "settings.window_background_blur"),
         ("pt-BR", "politica de conflito", "organizer.conflict_policy"),
         ("pt-BR", "pasta de conflito", "organizer.conflict_folder"),
-        ("pt-BR", "incluir subpastas", "tags.auto_section"),
+        ("pt-BR", "incluir subpastas", "settings.folder_typing"),
         ("en", "portugues", "settings.language"),
         ("en", "YYYY-MM-DD", "settings.date_format"),
         ("en", "OpenGL", "settings.backend_title"),
@@ -110,6 +110,19 @@ fn matches_title_group_category_description_and_nested_choices_in_any_order() {
     for query in ["   ", "GPU nonexistent-term", "\u{301}", "\u{301} \u{301}"] {
         results.update(query, "en", &shortcuts, false);
         assert_eq!(results.iter().len(), 0);
+    }
+}
+
+#[test]
+fn retired_tag_settings_are_not_indexed_in_any_locale() {
+    let shortcuts = ShortcutBindings::default();
+    for &(locale, _) in LANGUAGES {
+        let entries = entries(locale, &shortcuts, false);
+        assert!(entries.iter().all(|entry| {
+            !entry.destination.key.starts_with("tags.")
+                && entry.destination.key != "settings.tags"
+                && entry.destination.key != "settings.show_tags_sidebar"
+        }), "retired custom tag settings indexed in {locale}");
     }
 }
 
