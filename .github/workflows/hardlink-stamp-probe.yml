@@ -1,0 +1,16 @@
+name: Hard-link metadata timestamp fixture
+on:
+  push:
+    branches: [hardlink-stamp-probe]
+permissions:
+  contents: read
+jobs:
+  metadata-stamp:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - shell: pwsh
+        run: ./tools/hardlink-stamp-probe/probe.ps1
