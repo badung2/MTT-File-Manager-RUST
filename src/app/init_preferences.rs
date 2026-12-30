@@ -46,7 +46,7 @@ pub(super) struct StartupPreferences {
     pub(super) drive_usage_colors: crate::ui::drive_usage_colors::DriveUsageColors,
     pub(super) file_type_colors: crate::ui::file_type_colors::FileTypeColors,
     pub(super) always_on_top: bool,
-    pub(super) local_search_include_subfolders: bool,
+    pub(super) local_search_contents: bool,
     pub(super) clipboard_highlights: crate::ui::clipboard_feedback::HighlightPreferences,
     pub(super) interface_scale: f32,
     pub(super) gpu_backend_preference: String,
@@ -527,7 +527,7 @@ impl StartupPreferences {
                     .get(crate::ui::file_type_colors::COLORS_PREFERENCE_KEY)
                     .map(String::as_str),
             ),
-            local_search_include_subfolders: crate::app::subtree_search_state::from_preference(
+            local_search_contents: crate::app::subtree_search_state::from_preference(
                 prefs
                     .get(crate::app::subtree_search_state::PREFERENCE_KEY)
                     .map(String::as_str),

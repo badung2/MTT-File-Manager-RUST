@@ -54,6 +54,12 @@ pub fn is_search_view_path(path: &str) -> bool {
     search_id_from_view_path(path).is_some()
 }
 
+/// Worker-generated search results have already matched the query, including
+/// content-only matches. Re-filtering their names would silently discard them.
+pub fn effective_listing_search_query<'a>(path: &str, query: &'a str) -> &'a str {
+    if is_search_view_path(path) { "" } else { query }
+}
+
 /// Returns `true` if the given path is a virtual view (not a real filesystem path).
 pub fn is_virtual_path(path: &str) -> bool {
     path == COMPUTER_VIEW_ID
@@ -79,5 +85,7 @@ mod tests {
         assert_eq!(search_id_from_view_path(r"::search::x|C:\"), None);
         assert_eq!(search_id_from_view_path("::search::7|"), None);
         assert!(!is_search_view_path(r"C:\Users"));
+        assert_eq!(effective_listing_search_query(&path, "source text"), "");
+        assert_eq!(effective_listing_search_query(r"C:\Users", "source text"), "source text");
     }
 }

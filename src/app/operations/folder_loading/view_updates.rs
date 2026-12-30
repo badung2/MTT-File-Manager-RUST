@@ -21,7 +21,9 @@ impl ImageViewerApp {
         // signaling we should use all_items directly without cloning.
         match sorting::filter_items_opt_with_tags(
             &self.all_items,
-            &self.search_query,
+            crate::domain::special_paths::effective_listing_search_query(
+                &self.navigation_state.current_path, &self.search_query,
+            ),
             active_tag_filter.as_deref(),
             self.tag_assignments_normalized.as_ref(),
         ) {

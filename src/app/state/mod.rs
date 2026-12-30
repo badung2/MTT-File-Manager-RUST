@@ -475,8 +475,8 @@ pub struct ImageViewerApp {
     pub all_items: Arc<Vec<FileEntry>>, // Master cache for search
     pub items_revision: u64,
     pub search_query: String, // Search text
-    /// The toolbar search also covers subfolders (a search view).
-    pub local_search_include_subfolders: bool,
+    /// Preferred document-content mode; both folder search modes include subfolders.
+    pub local_search_contents: bool,
     pub(crate) subtree_search: crate::app::subtree_search_state::SubtreeSearchState,
     pub last_grid_cols: usize, // Memory for vertical navigation (keyboard)
     pub generation: usize,     // Local counter (Main Thread)

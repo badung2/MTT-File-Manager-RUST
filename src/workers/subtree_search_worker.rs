@@ -20,7 +20,7 @@ use rayon::prelude::*;
 use crate::domain::file_entry::FileEntry;
 use crate::infrastructure::global_search::{subtree_search, SearchPage};
 use crate::infrastructure::windows::file_entry_probe::probe_file_entry;
-use crate::infrastructure::windows::subtree_walk::{walk_subtree, WalkEnd};
+use crate::infrastructure::windows::subtree_walk::{walk_content_subtree, walk_subtree, WalkEnd};
 use crate::workers::global_search_worker::{FolderSearchRequest, GlobalSearchRequest};
 
 /// Most results one folder search shows.
@@ -38,6 +38,7 @@ pub struct SubtreeSearchJob {
     pub generation: usize,
     pub base: PathBuf,
     pub query: String,
+    pub search_contents: bool,
     pub show_hidden: bool,
     /// The panel's folder-load generation; the search stops once it moves on.
     pub generation_tracker: Arc<AtomicUsize>,
@@ -77,6 +78,22 @@ fn run(job: SubtreeSearchJob) {
     };
 
     let mut index_end = IndexEnd::Unavailable;
+    if job.search_contents {
+        // The elevated service indexes names only; file content is read under
+        // this unelevated app's own permissions.
+        let end = walk_content_subtree(
+            &job.base,
+            &job.query,
+            job.show_hidden,
+            SUBTREE_SEARCH_LIMIT,
+            cancelled,
+            send,
+        );
+        job.truncated.store(end == WalkEnd::Truncated, Ordering::Relaxed);
+        let _ = job.sender.send((job.generation, Vec::new()));
+        job.ui_ctx.request_repaint();
+        return;
+    }
     if !is_remote(&job.base) {
         index_end = search_with_service(&job, &cancelled, &send);
         if matches!(index_end, IndexEnd::Unavailable) {

@@ -98,7 +98,9 @@ impl ImageViewerApp {
         let generation = self.generation;
         let signature = self.current_items_rebuild_signature();
         let items = self.all_items.clone();
-        let query = signature.search_query.clone();
+        let query = crate::domain::special_paths::effective_listing_search_query(
+            &signature.path, &signature.search_query,
+        ).to_owned();
         let active_tag_filter = if self.navigation_state.is_computer_view
             || self.navigation_state.is_recycle_bin_view
             || crate::domain::special_paths::is_tag_view_path(&self.navigation_state.current_path)
@@ -183,7 +185,9 @@ impl ImageViewerApp {
         let generation = self.generation;
         let signature = self.current_items_rebuild_signature();
         let items = self.all_items.clone();
-        let query = signature.search_query.clone();
+        let query = crate::domain::special_paths::effective_listing_search_query(
+            &signature.path, &signature.search_query,
+        ).to_owned();
         let active_tag_filter = if self.navigation_state.is_computer_view
             || self.navigation_state.is_recycle_bin_view
             || crate::domain::special_paths::is_tag_view_path(&self.navigation_state.current_path)

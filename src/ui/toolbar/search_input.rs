@@ -25,7 +25,8 @@ pub(super) fn render(
     ui: &mut egui::Ui,
     svg_manager: &mut SvgIconManager,
     query: &mut String,
-    include_subfolders: bool,
+    search_contents: bool,
+    allow_content_search: bool,
     address: &AddressBar<'_>,
     address_id: egui::Id,
 ) -> Option<ToolbarAction> {
@@ -48,7 +49,7 @@ pub(super) fn render(
     contents.spacing_mut().item_spacing.x = 2.0;
     icon_image(&mut contents, svg_manager, "search", 14.0);
 
-    // Keep the folder toggle fixed at the right edge when the clear button appears.
+    // Keep the search mode button fixed at the right edge when clear appears.
     let toggle = egui::Rect::from_center_size(
         egui::pos2(field.right() - 3.0 - BUTTON / 2.0, field.center().y),
         egui::Vec2::splat(BUTTON),
@@ -70,7 +71,11 @@ pub(super) fn render(
             .interactive(!address_first)
             .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 2)))
             .hint_text(
-                egui::RichText::new(t!("toolbar.search_placeholder"))
+                egui::RichText::new(if search_contents && allow_content_search {
+                    t!("toolbar.content_search_placeholder")
+                } else {
+                    t!("toolbar.search_placeholder")
+                })
                     .color(theme::secondary_text_color(ui.ctx())),
             )
             .text_color(theme::text_color(ui.ctx()))
@@ -97,19 +102,34 @@ pub(super) fn render(
             result = Some(ToolbarAction::Search(String::new()));
         }
     }
-    let subfolders = ui.place(toggle, |ui: &mut egui::Ui| {
-        settings_ui::icon_toggle_button_sized(
-            ui,
-            SettingsIcon::Folder,
-            include_subfolders,
-            &t!("toolbar.include_subfolders"),
-            BUTTON,
-        )
+    let contents = search_contents && allow_content_search;
+    let label = if !allow_content_search {
+        t!("toolbar.content_search_virtual")
+    } else if contents {
+        t!("toolbar.content_search_mode")
+    } else {
+        t!("toolbar.name_search_mode")
+    };
+    let mode = ui.place(toggle, |ui: &mut egui::Ui| {
+        ui.add_enabled_ui(allow_content_search, |ui| {
+            settings_ui::icon_toggle_button_sized(
+                ui,
+                if contents {
+                    SettingsIcon::Document
+                } else {
+                    SettingsIcon::Folder
+                },
+                contents,
+                &label,
+                BUTTON,
+            )
+        })
+        .inner
     });
-    if !address_first && (container.clicked() || subfolders.clicked()) {
+    if !address_first && (container.clicked() || mode.clicked()) {
         response.request_focus();
-        if subfolders.clicked() {
-            result = Some(ToolbarAction::ToggleSearchSubfolders);
+        if mode.clicked() {
+            result = Some(ToolbarAction::ToggleSearchMode);
         }
     }
     result
