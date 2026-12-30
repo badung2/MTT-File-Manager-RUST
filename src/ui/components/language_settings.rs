@@ -41,6 +41,7 @@ pub fn render_language_row(ui: &mut egui::Ui) -> bool {
                 let chosen = chosen.filter(|code| *code != &*current_locale);
                 if let Some(code) = chosen {
                     rust_i18n::set_locale(code);
+                    crate::ui::fonts::selection::refresh_locale(ui.ctx());
                 }
                 chosen.is_some()
             },

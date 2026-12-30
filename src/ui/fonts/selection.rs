@@ -1,3 +1,4 @@
+// Modified in the Korean Windows fork: apply Korean fallback using the active locale.
 //! UI font preference and asynchronous switching. The original definitions are
 //! retained so resetting never loses icon fonts or multilingual fallbacks.
 
@@ -289,6 +290,15 @@ fn apply(ctx: &egui::Context, state: &mut State, fonts: egui::FontDefinitions, f
     ctx.request_repaint();
 }
 
+/// Reapply the committed font family after the UI language changes.
+pub(crate) fn refresh_locale(ctx: &egui::Context) {
+    let Some(state) = state(ctx) else { return };
+    let Ok(mut state) = state.lock() else { return };
+    let fonts = state.committed_fonts.clone();
+    let selected = state.selected.clone();
+    apply(ctx, &mut state, fonts, &selected);
+}
+
 /// Submit only the final choice of this UI pass. egui compares against the
 /// currently active fonts, not its pending update: submitting B then restoring
 /// A in one pass can otherwise leave B pending even though A was requested last.
@@ -298,6 +308,8 @@ pub(crate) fn flush_font_updates(ctx: &egui::Context) {
     let Some(mut fonts) = state.queued_fonts.take() else {
         return;
     };
+    // Font prefetch starts before the saved language is loaded.
+    super::apply_korean_fallback_order(&mut fonts, &rust_i18n::locale());
     sizing::apply(&mut fonts, state.sizes.get(&state.displayed_family));
     ctx.set_fonts(fonts);
     clear_metrics();

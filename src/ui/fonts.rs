@@ -147,6 +147,33 @@ fn prefer_korean_fonts(locale: &str) -> bool {
     locale_is(locale, "ko")
 }
 
+/// Put Malgun before other system CJK faces for Korean UI, but after those
+/// faces for other locales. Leave custom and embedded font ordering intact.
+pub(super) fn apply_korean_fallback_order(fonts: &mut egui::FontDefinitions, locale: &str) {
+    let prefer_korean = prefer_korean_fonts(locale);
+    let is_other_cjk = |name: &String| {
+        matches!(
+            name.as_str(),
+            "ms_yahei" | "ms_jhenghei" | "yu_gothic" | "ms_gothic"
+        )
+    };
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        let Some(names) = fonts.families.get_mut(&family) else {
+            continue;
+        };
+        let Some(index) = names.iter().position(|name| name == "malgun") else {
+            continue;
+        };
+        let malgun = names.remove(index);
+        let insertion = if prefer_korean {
+            names.iter().position(is_other_cjk)
+        } else {
+            names.iter().rposition(is_other_cjk).map(|last| last + 1)
+        };
+        names.insert(insertion.unwrap_or(index), malgun);
+    }
+}
+
 /// Load the primary Windows face and the appropriate CJK fallback for the
 /// first frame. The asynchronous loader adds the rest of the system catalog.
 pub(crate) fn install_startup_system_fonts(fonts: &mut egui::FontDefinitions, language: &str) {
@@ -172,12 +199,12 @@ fn install_fallbacks(fonts: &mut egui::FontDefinitions, shared: bool, startup: O
         return;
     };
     let locale = rust_i18n::locale();
-    let prefer_korean = prefer_korean_fonts(startup.unwrap_or(&locale));
+    let language = startup.unwrap_or(&locale);
     let mut segoe = Vec::new();
     let mut fallback: Vec<String> = Vec::new();
     for face in &SYSTEM_FONTS {
         if let Some(language) = startup {
-            let first_cjk = (prefer_korean && face.key == "malgun")
+            let first_cjk = (prefer_korean_fonts(language) && face.key == "malgun")
                 || (locale_is(language, "zh") && face.key == "ms_yahei");
             if !face.is_ui_segoe() && !first_cjk {
                 continue;
@@ -200,8 +227,6 @@ fn install_fallbacks(fonts: &mut egui::FontDefinitions, shared: bool, startup: O
                 .insert(key.clone(), std::sync::Arc::new(font));
             if face.is_ui_segoe() {
                 segoe.push(key);
-            } else if prefer_korean && face.key == "malgun" {
-                fallback.insert(0, key);
             } else {
                 fallback.push(key);
             }
@@ -216,10 +241,35 @@ fn install_fallbacks(fonts: &mut egui::FontDefinitions, shared: bool, startup: O
         monospace.extend(segoe);
         monospace.extend(fallback);
     }
+    apply_korean_fallback_order(fonts, language);
 }
 
 #[cfg(all(test, windows))]
 mod tests {
+    #[test]
+    fn switching_locale_reorders_only_korean_fallback() {
+        use eframe::egui::{FontDefinitions, FontFamily};
+
+        let mut fonts = FontDefinitions::default();
+        let family = FontFamily::Proportional;
+        fonts.families.insert(
+            family.clone(),
+            ["custom", "segoe_ui", "ms_yahei", "yu_gothic", "malgun"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        super::apply_korean_fallback_order(&mut fonts, "ko-KR");
+        assert_eq!(
+            fonts.families[&family],
+            ["custom", "segoe_ui", "malgun", "ms_yahei", "yu_gothic"]
+        );
+        super::apply_korean_fallback_order(&mut fonts, "zh-CN");
+        assert_eq!(
+            fonts.families[&family],
+            ["custom", "segoe_ui", "ms_yahei", "yu_gothic", "malgun"]
+        );
+    }
+
     #[test]
     fn windows_explorer_faces_use_segoe_metrics_and_korean_fallback() {
         let mut fonts = eframe::egui::FontDefinitions::default();
