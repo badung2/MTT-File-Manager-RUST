@@ -39,7 +39,6 @@ pub struct SettingsWindowOutput {
     pub quick_access_changed: bool,
     pub recycle_bin_changed: bool,
     pub minimize_to_tray_changed: bool,
-    pub tags_changed: bool,
     pub diagnostic_mode_changed: bool,
     pub open_diagnostic_folder: bool,
     pub default_file_manager_action: Option<bool>,
@@ -157,7 +156,6 @@ pub fn render_settings_window(
     let mut quick_access_changed = false;
     let mut recycle_bin_changed = false;
     let mut minimize_to_tray_changed = false;
-    let mut tags_changed = false;
     let mut diagnostic_mode_changed = false;
     let mut open_diagnostic_folder = false;
     let mut default_file_manager_action = None;
@@ -310,10 +308,6 @@ pub fn render_settings_window(
                                                 &mut app.shortcut_editor,
                                             );
                                         }
-                                        SettingsSection::Tags => {
-                                            let tag_output = crate::ui::components::tag_settings::render_tag_settings_section(ui, app);
-                                            tags_changed |= tag_output.show_tags_changed;
-                                        }
                                         SettingsSection::Organizer => {
                                             crate::ui::components::organizer_settings::render_organizer_settings_section(ui, app);
                                         }
@@ -362,7 +356,6 @@ pub fn render_settings_window(
         quick_access_changed,
         recycle_bin_changed,
         minimize_to_tray_changed,
-        tags_changed,
         diagnostic_mode_changed,
         open_diagnostic_folder,
         default_file_manager_action,

@@ -8,7 +8,7 @@ use lru::LruCache;
 use std::num::NonZeroUsize;
 // PERFORMANCE: FxHashSet uses faster hashing for PathBuf keys
 use crate::app::startup_folder::{is_valid_startup_folder_path, validate_requested_folder};
-use crate::domain::special_paths::{tag_view_path, COMPUTER_VIEW_ID};
+use crate::domain::special_paths::{is_tag_view_path, COMPUTER_VIEW_ID};
 use crate::ui::cache::FxHashSet;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -230,7 +230,6 @@ impl ImageViewerApp {
             show_quick_access,
             quick_access_placement,
             auto_expand_folder_tree,
-            show_tags,
             language,
             theme_mode,
             window_effects,
@@ -245,7 +244,7 @@ impl ImageViewerApp {
             drive_usage_colors,
             file_type_colors,
             always_on_top,
-            local_search_include_subfolders,
+            local_search_contents,
             clipboard_highlights,
             interface_scale,
             gpu_backend_preference,
@@ -261,10 +260,8 @@ impl ImageViewerApp {
             dual_panel_inactive_path: saved_dual_panel_inactive_path,
             dual_panel_active_view_mode: saved_dual_panel_active_view_mode,
             dual_panel_inactive_view_mode: saved_dual_panel_inactive_view_mode,
-            active_tag_filter: saved_active_tag_filter,
             sidebar_quick_access_height,
             sidebar_drives_height,
-            sidebar_tag_order,
             sidebar_tags_collapsed,
             initial_indexing_notice_generation,
             mut saved_tab_session,
@@ -315,40 +312,16 @@ impl ImageViewerApp {
         let pinned_folders = app_state_db.get_all_pinned_folders();
         let folder_groups = app_state_db.get_all_folder_groups();
 
-        // Load file tag metadata and path assignments once at startup.
-        let tag_definitions: rustc_hash::FxHashMap<_, _> = app_state_db
-            .get_all_tags()
-            .into_iter()
-            .map(|tag| (tag.id, tag))
-            .collect();
-        // One-time upgrade: complete legacy assignments with their ancestors
-        // (implicit-parent invariant). Additive; runs before the in-memory
-        // assignment map is loaded so the UI sees the repaired state.
-        crate::app::operations::tag_ops::migration::run_ancestor_backfill_once(
-            &app_state_db,
-            &tag_definitions,
-        );
-        let sorted_tag_ids =
-            crate::app::operations::tag_ops::build_sorted_tag_ids(&tag_definitions);
-        let sidebar_tag_ids = crate::app::operations::tag_ops::reconcile_sidebar_tag_order(
-            &sidebar_tag_order,
-            &sorted_tag_ids,
-        );
-        let auto_tag_rules = app_state_db.get_auto_tag_rules();
-        let mut tag_assignments = app_state_db.get_all_tag_assignments();
-        let tag_assignments_normalized = Arc::new(
-            crate::app::operations::tag_ops::normalized::build_tag_assignments_normalized(
-                &mut tag_assignments,
-                &auto_tag_rules,
-                &tag_definitions,
-            ),
-        );
-        let tag_assignments = Arc::new(tag_assignments);
-        let tag_counts = app_state_db.get_tag_counts();
-        let tag_persistence = crate::app::operations::tag_ops::persistence::TagPersistence::new(
-            app_state_db.clone(),
-            ctx.clone(),
-        );
+        // Legacy tag data remains in SQLite but is not loaded or modified.
+        let tag_definitions = Default::default();
+        let sorted_tag_ids = Default::default();
+        let sidebar_tag_ids = Default::default();
+        let auto_tag_rules = Vec::new();
+        let tag_assignments = Arc::new(Default::default());
+        let tag_assignments_normalized = Arc::new(Default::default());
+        let tag_counts = Default::default();
+        let tag_persistence =
+            crate::app::operations::tag_ops::persistence::TagPersistence::disabled();
         let organizer_rules = app_state_db.get_organizer_rules();
         let organizer_state = crate::app::organizer_state::OrganizerState::new(
             file_op_tx.clone(),
@@ -356,34 +329,20 @@ impl ImageViewerApp {
             organizer_rules,
             ctx.clone(),
         );
-        let auto_tag_manager = crate::infrastructure::auto_tag::AutoTagManager::start(
-            app_state_db.clone(),
-            auto_tag_rules.clone(),
-            tag_definitions.values().cloned().collect(),
-            ctx.clone(),
-        );
+        let auto_tag_manager =
+            crate::infrastructure::auto_tag::AutoTagManager::disabled(ctx.clone());
         if let Some(session) = saved_tab_session.as_mut() {
             session.replace_invalid_paths(|path| {
-                if let Some(tag_id) = crate::domain::special_paths::tag_id_from_view_path(path) {
-                    tag_definitions.contains_key(&tag_id)
-                } else {
-                    crate::app::startup_folder::is_valid_saved_tab_path(path)
-                }
+                !is_tag_view_path(path) && crate::app::startup_folder::is_valid_saved_tab_path(path)
             });
-            session.replace_invalid_tag_filters(|id| tag_definitions.contains_key(&id));
+            session.replace_invalid_tag_filters(|_| false);
         }
 
-        let mut active_tag_filter =
-            saved_active_tag_filter.filter(|id| tag_definitions.contains_key(id));
+        let active_tag_filter = None;
         let (initial_path, is_computer_view_initial) = if let Some(session) = &saved_tab_session {
             let path = session.active_path().to_owned();
-            active_tag_filter = crate::domain::special_paths::tag_id_from_view_path(&path)
-                .or(session.active_tab_record().active_tag_filter)
-                .filter(|id| tag_definitions.contains_key(id));
             let is_computer = path == COMPUTER_VIEW_ID;
             (path, is_computer)
-        } else if let Some(tag_id) = active_tag_filter {
-            (tag_view_path(tag_id), false)
         } else if let Some(path) = fixed_startup_path {
             let is_computer = path == COMPUTER_VIEW_ID;
             (path, is_computer)
@@ -445,7 +404,6 @@ impl ImageViewerApp {
                 active.view_mode = saved_dual_panel_active_view_mode;
             }
         }
-        tab_manager.restore_tag_titles(&tag_definitions);
         let initial_tab = tab_manager.active();
         let initial_sort_mode = initial_tab.sort_mode;
         let initial_sort_descending = initial_tab.sort_descending;
@@ -608,7 +566,7 @@ impl ImageViewerApp {
             startup_custom_path,
             tab_preferences,
             quick_access_placement, // Loaded from SQLite
-            show_tags,              // Loaded from SQLite
+            show_tags: false,
             collapse_quick_access: false,
             collapse_cloud_drives: false,
             collapse_local_disks: false,
@@ -650,7 +608,7 @@ impl ImageViewerApp {
             all_items: Arc::new(Vec::new()),
             items_revision: 0,
             search_query: String::new(),
-            local_search_include_subfolders,
+            local_search_contents,
             subtree_search: Default::default(),
             last_grid_cols: 1,
             generation: 0,
@@ -1153,17 +1111,8 @@ impl ImageViewerApp {
 
         app.finish_startup_visuals(&ctx, &language, img_tx, icon_disk_cache, custom_folder_icon);
         app.global_search.spawn_tooltip_worker(disk_cache, &ctx);
-        app.global_search.spawn_tagged_results_worker(&ctx);
         app.start_initial_indexing_notice();
 
-        // Edits and sidebar counts use these derived indexes. Build from the
-        // same normalized snapshot before the first event or batch is consumed.
-        app.tag_path_index =
-            crate::app::operations::tag_ops::path_index::TagPathIndex::build(&app.tag_assignments);
-        app.subtree_tag_counts = crate::domain::tag_tree::compute_subtree_counts(
-            &app.tag_definitions,
-            &app.tag_assignments,
-        );
         app.auto_reveal_active_tab();
 
         // Log GPU adapter info to file for diagnostics (works without console).

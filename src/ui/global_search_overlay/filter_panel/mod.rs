@@ -3,7 +3,6 @@
 
 mod date_input;
 mod drive_picker;
-mod tag_picker;
 
 use super::layout::CONTROL_HEIGHT;
 use crate::app::state::ImageViewerApp;
@@ -19,7 +18,6 @@ const LABEL_SIZE: f32 = 12.0;
 
 /// Closes the panel's popups, for when the panel or the window goes away.
 pub(super) fn close_popups(ctx: &egui::Context) {
-    tag_picker::close(ctx);
     super::keyboard::clear_filter_focus(ctx);
 }
 
@@ -53,11 +51,6 @@ fn groups(ui: &mut egui::Ui, app: &mut ImageViewerApp) {
     group_title(ui, SettingsIcon::Drive, &t!("search.filter_group_location"));
     field_label(ui, &t!("search.filter_drive"));
     drive_picker::render(ui, app);
-    separator(ui);
-
-    group_title(ui, SettingsIcon::Tag, &t!("search.filter_group_tags"));
-    field_label(ui, &t!("search.filter_tag"));
-    tag_picker::render(ui, app);
     separator(ui);
 
     group_title(ui, SettingsIcon::Archive, &t!("search.filter_group_size"));

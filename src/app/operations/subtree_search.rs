@@ -1,5 +1,4 @@
-//! The toolbar search with "include subfolders" on: results of the whole
-//! folder tree in a virtual "search results in <folder>" view.
+//! Recursive toolbar name or document searches in virtual result views.
 
 use crate::app::state::ImageViewerApp;
 use crate::domain::special_paths::{
@@ -31,11 +30,22 @@ impl ImageViewerApp {
             .is_some_and(|search| search.truncated.load(Ordering::Relaxed))
     }
 
+    /// Restore the exact mode of a search view when switching history or tabs.
+    pub(crate) fn active_local_search_contents(&self) -> bool {
+        let path = &self.navigation_state.current_path;
+        if let Some(id) = search_id_from_view_path(path) {
+            return self
+                .subtree_search
+                .searches
+                .get(&id)
+                .map(|search| search.contents)
+                .unwrap_or(self.local_search_contents);
+        }
+        !is_virtual_path(path) && self.local_search_contents
+    }
+
     /// Reacts to an edit of the toolbar search text.
     pub(crate) fn on_local_search_changed(&mut self) {
-        if !self.local_search_include_subfolders {
-            return;
-        }
         let in_search_view =
             search_id_from_view_path(&self.navigation_state.current_path).is_some();
         if self.search_query.trim().is_empty() {
@@ -49,51 +59,66 @@ impl ImageViewerApp {
             // This PC, Recycle Bin and tag views keep the plain filter.
             return;
         }
-        self.subtree_search.due = Some(Instant::now() + SEARCH_DEBOUNCE);
+        if in_search_view {
+            // Do not display superseded content hits during the debounce, or
+            // allow late batches from the previous query to overwrite them.
+            self.reset_search_listing();
+            if let Some(search) = search_id_from_view_path(&self.navigation_state.current_path)
+                .and_then(|id| self.subtree_search.searches.get_mut(&id))
+            {
+                // Preserve what the user typed if this tab is left before
+                // the debounce expires; restoring the view uses this query.
+                search.query = self.search_query.trim().to_owned();
+                search.truncated = Default::default();
+            }
+        }
+        self.subtree_search.due = Some((Instant::now() + SEARCH_DEBOUNCE, self.generation));
         self.ui_ctx.request_repaint_after(SEARCH_DEBOUNCE);
     }
 
     /// Enter in the search box searches without waiting for the debounce.
     pub(crate) fn submit_local_search(&mut self) {
-        if self.subtree_search.due.take().is_some() {
-            self.run_subtree_search();
+        if self
+            .subtree_search
+            .due
+            .take()
+            .is_some_and(|(_, generation)| generation == self.generation)
+        {
+            self.run_subtree_search(self.active_local_search_contents());
         }
     }
 
     /// Starts a debounced search once it is due. Called every frame.
     pub(crate) fn poll_subtree_search(&mut self) {
-        let Some(due) = self.subtree_search.due else {
+        let Some((due, generation)) = self.subtree_search.due else {
             return;
         };
+        if generation != self.generation {
+            self.subtree_search.due = None;
+            return;
+        }
         let now = Instant::now();
         if now < due {
             self.ui_ctx.request_repaint_after(due - now);
             return;
         }
         self.subtree_search.due = None;
-        self.run_subtree_search();
+        self.run_subtree_search(self.active_local_search_contents());
     }
 
-    pub(crate) fn toggle_local_search_subfolders(&mut self) {
-        self.local_search_include_subfolders = !self.local_search_include_subfolders;
-        self.save_preferences();
-        let query = self.search_query.clone();
-        if self.local_search_include_subfolders {
-            if !query.trim().is_empty() && !is_virtual_path(&self.navigation_state.current_path) {
-                self.run_subtree_search();
-            }
+    pub(crate) fn toggle_local_search_mode(&mut self) {
+        let path = &self.navigation_state.current_path;
+        if is_virtual_path(path) && search_id_from_view_path(path).is_none() {
             return;
         }
+        let contents = !self.active_local_search_contents();
+        self.local_search_contents = contents;
+        self.save_preferences();
         self.subtree_search.due = None;
-        if search_id_from_view_path(&self.navigation_state.current_path).is_some() {
-            // Back to filtering the folder itself with the same text.
-            self.leave_search_view();
-            self.search_query = query;
-            self.filter_items();
-        }
+        self.run_subtree_search(contents);
     }
 
-    fn run_subtree_search(&mut self) {
+    fn run_subtree_search(&mut self, contents: bool) {
         let query = self.search_query.trim().to_owned();
         if query.is_empty() {
             return;
@@ -101,17 +126,16 @@ impl ImageViewerApp {
         let current = self.navigation_state.current_path.clone();
         if let Some(id) = search_id_from_view_path(&current) {
             if let Some(search) = self.subtree_search.searches.get_mut(&id) {
-                if search.query != query {
-                    search.query = query;
-                    self.setup_search_view();
-                }
+                search.query = query;
+                search.contents = contents;
+                self.setup_search_view();
                 return;
             }
         }
         if is_virtual_path(&current) {
             return;
         }
-        let id = self.subtree_search.add(query);
+        let id = self.subtree_search.add(query, contents);
         self.navigate_to(&search_view_path(id, &current));
     }
 
@@ -145,21 +169,45 @@ impl ImageViewerApp {
             return;
         };
         let search = search_id_from_view_path(&path)
-            .and_then(|id| self.subtree_search.searches.get(&id))
-            .map(|search| (search.query.clone(), search.truncated.clone()));
-        let Some((query, truncated)) = search else {
+            .and_then(|id| self.subtree_search.searches.get_mut(&id))
+            .map(|search| {
+                // A cancelled older job keeps its own flag. It cannot clear
+                // the new job's result-limit state.
+                search.truncated = Default::default();
+                (search.query.clone(), search.contents, search.truncated.clone())
+            });
+        let Some((query, contents, truncated)) = search else {
             // A search from history or a restored session that is gone.
             self.navigate_to(&base);
             return;
         };
 
-        self.bump_folder_load_generation();
-        self.invalidate_active_items_rebuild();
+        self.reset_search_listing();
         self.navigation_state.path_input = self.search_view_display_name(&path).unwrap_or_default();
         self.navigation_state.is_computer_view = false;
         self.navigation_state.is_recycle_bin_view = false;
         self.active_tag_filter = None;
         self.search_query = query.clone();
+
+        crate::workers::subtree_search_worker::spawn(
+            crate::workers::subtree_search_worker::SubtreeSearchJob {
+                generation: self.generation,
+                base: base.into(),
+                query,
+                search_contents: contents,
+                show_hidden: self.show_hidden_files,
+                generation_tracker: self.folder_load_generation.clone(),
+                sender: self.file_entry_sender.clone(),
+                truncated,
+                global_search: self.global_search.sender.clone(),
+                ui_ctx: self.ui_ctx.clone(),
+            },
+        );
+    }
+
+    fn reset_search_listing(&mut self) {
+        self.bump_folder_load_generation();
+        self.invalidate_active_items_rebuild();
         self.clear_listing_for_navigation();
         self.total_items = 0;
         self.is_loading_folder = true;
@@ -169,21 +217,6 @@ impl ImageViewerApp {
         self.pending_items_rebuild = false;
         self.pending_items_count = 0;
         self.loading_started_at = Instant::now();
-        self.loaded_path = path;
-        truncated.store(false, Ordering::Relaxed);
-
-        crate::workers::subtree_search_worker::spawn(
-            crate::workers::subtree_search_worker::SubtreeSearchJob {
-                generation: self.generation,
-                base: base.into(),
-                query,
-                show_hidden: self.show_hidden_files,
-                generation_tracker: self.folder_load_generation.clone(),
-                sender: self.file_entry_sender.clone(),
-                truncated,
-                global_search: self.global_search.sender.clone(),
-                ui_ctx: self.ui_ctx.clone(),
-            },
-        );
+        self.loaded_path = self.navigation_state.current_path.clone();
     }
 }

@@ -3,6 +3,10 @@
 //! The fallback for folder searches the search service cannot answer: network
 //! shares, volumes it does not index, and an older or stopped service.
 
+mod source_content;
+
+pub(crate) use source_content::walk_content_subtree;
+
 use std::path::{Path, PathBuf};
 
 use mtt_search_protocol::name_query::NameQuery;
@@ -83,6 +87,22 @@ fn list_folder(
     is_onedrive: bool,
     show_hidden: bool,
 ) -> Vec<(FileEntry, Option<PathBuf>)> {
+    let mut items = Vec::new();
+    visit_folder(folder, is_onedrive, show_hidden, |entry, descend, _attributes| {
+        items.push((entry, descend));
+        true
+    });
+    items
+}
+
+/// Stream one directory entry at a time. Returning false closes enumeration
+/// immediately, avoiding a full directory allocation for content searches.
+fn visit_folder(
+    folder: &Path,
+    is_onedrive: bool,
+    show_hidden: bool,
+    mut visit: impl FnMut(FileEntry, Option<PathBuf>, u32) -> bool,
+) {
     let wide: Vec<u16> = folder
         .join("*")
         .as_os_str()
@@ -101,10 +121,16 @@ fn list_folder(
             FIND_FIRST_EX_LARGE_FETCH,
         )
     }) else {
-        return Vec::new();
+        return;
     };
+    struct SearchHandle(windows::Win32::Foundation::HANDLE);
+    impl Drop for SearchHandle {
+        fn drop(&mut self) {
+            unsafe { let _ = FindClose(self.0); }
+        }
+    }
+    let handle = SearchHandle(handle);
 
-    let mut items = Vec::new();
     loop {
         if let Ok(name) = extract_filename(&data.cFileName) {
             let attributes = data.dwFileAttributes;
@@ -116,18 +142,16 @@ fn list_folder(
                     let real_folder = (attributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
                         && !is_junction_or_symlink(attributes, data.dwReserved0);
                     let descend = real_folder.then(|| entry.path.clone());
-                    items.push((entry, descend));
+                    if !visit(entry, descend, attributes) {
+                        break;
+                    }
                 }
             }
         }
-        if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
+        if unsafe { FindNextFileW(handle.0, &mut data) }.is_err() {
             break;
         }
     }
-    unsafe {
-        let _ = FindClose(handle);
-    }
-    items
 }
 
 #[cfg(test)]

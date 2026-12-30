@@ -60,7 +60,6 @@ impl StartupPreferences {
             .map(str::to_owned)
             .or_else(|| self.startup_location.resolve(&self.startup_custom_path));
         self.saved_tab_session = None;
-        self.active_tag_filter = None;
         self.dual_panel_enabled = false;
         self.dual_panel_inactive_path = None;
         path

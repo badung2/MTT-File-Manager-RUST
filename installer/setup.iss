@@ -1,8 +1,8 @@
-; Modified in the Korean Windows fork: use the installed Explorer icon for MTT shortcuts without changing their targets.
+﻿; Modified in the Korean Windows fork: use local Explorer shortcut icons and guard the privileged search-service lifecycle.
 ; ==========================================================================
 ; MTT File Manager - Inno Setup Script
 ; ==========================================================================
-; Requires: Inno Setup 6+ (https://jrsoftware.org/isinfo.php)
+; Requires: Inno Setup 6.5+ (https://jrsoftware.org/isinfo.php)
 ; Build:    ISCC.exe installer\setup.iss
 ; ==========================================================================
 
@@ -25,6 +25,8 @@
   #define InstallerSuffix ""
 #endif
 #define MyAppExeHash   GetSHA256OfFile(AddBackslash(BuildOutputDir) + MyAppExeName)
+#define MySearchSvcHash GetSHA256OfFile(AddBackslash(BuildOutputDir) + MySearchSvc)
+#define ServiceGuardHash GetSHA256OfFile(AddBackslash(SourcePath) + "search_service_guard.ps1")
 
 [Setup]
 AppId={{E3A9F1B2-7C4D-4E5F-8A1B-2C3D4E5F6A7B}
@@ -49,12 +51,14 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
 PrivilegesRequired=admin
+SetupLogging=yes
 MinVersion=10.0
 DisableProgramGroupPage=yes
 DisableDirPage=yes
 
 [Languages]
 Name: "english";    MessagesFile: "compiler:Default.isl"
+Name: "korean";     MessagesFile: "compiler:Languages\Korean.isl"
 Name: "portuguese";  MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
 Name: "chinese";     MessagesFile: "languages\ChineseSimplified.isl"
 Name: "russian";     MessagesFile: "languages\Russian.isl"
@@ -81,8 +85,12 @@ Source: "{#SrcRoot}\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SrcRoot}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SrcRoot}\third_party_licenses\*"; DestDir: "{app}\third_party_licenses"; Flags: ignoreversion recursesubdirs
 
-; libmpv runtime
-Source: "{#BuildOutputDir}\libmpv-2.dll"; DestDir: "{app}"; Flags: ignoreversion
+; libmpv-2.dll is not redistributed in this public fork. An existing runtime
+; is left intact; new users can obtain the verified upstream DLL separately.
+Source: "{#SrcRoot}\installer\VIDEO-RUNTIME.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SrcRoot}\installer\search_service_guard.ps1"; Flags: dontcopy
+Source: "{#SrcRoot}\installer\search_service_guard.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SrcRoot}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 ; Pdfium runtime
 Source: "{#BuildOutputDir}\pdfium.dll"; DestDir: "{app}"; Flags: ignoreversion
@@ -108,12 +116,8 @@ Name: "{group}\{#MyAppName}";         Filename: "{app}\{#MyAppExeName}"; Working
 Name: "{autodesktop}\{#MyAppName}";   Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; WorkingDir: "{app}"; IconFilename: "{win}\explorer.exe"; IconIndex: 0
 
 [Run]
-; (Re)install and start the search indexer Windows service.
-; The service was already stopped in CurStepChanged(ssInstall) before files
-; were copied, so "install" here is idempotent for fresh installs and safe
-; for upgrades.
-Filename: "{app}\{#MySearchSvc}"; Parameters: "install"; StatusMsg: "{cm:InstallSearchService}"; Flags: runhidden waituntilterminated
-Filename: "{sys}\sc.exe"; Parameters: "start {#MySearchName}"; StatusMsg: "{cm:StartSearchService}"; Flags: runhidden waituntilterminated
+; Start only if explicitly selected, under the original user's token.
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser unchecked; Check: SearchServiceReady
 
 [UninstallRun]
 ; Older uninstall logs retain the removed MSIX command. The latest entry with
@@ -124,15 +128,15 @@ Filename: "{sys}\cmd.exe"; Parameters: "/d /c exit /b 0"; RunOnceId: "Unregister
 ; from opening an older application's UI after an upgrade/downgrade.
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\restore_folder_integration.ps1"" -ApplicationPath ""{app}\{#MyAppExeName}"" -ExpectedSha256 ""{#MyAppExeHash}"""; RunOnceId: "RestoreMttFolderIntegration"; Flags: runhidden waituntilterminated
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\cleanup_context_menu.ps1"" -ApplicationPath ""{app}\{#MyAppExeName}"""; RunOnceId: "CleanupMttContextMenu"; Flags: runhidden waituntilterminated
-; Stop and remove the search service before files are deleted
-Filename: "{sys}\sc.exe"; Parameters: "stop {#MySearchName}"; RunOnceId: "StopSearchService"; Flags: runhidden waituntilterminated
-Filename: "{app}\{#MySearchSvc}"; Parameters: "uninstall"; RunOnceId: "UninstallSearchService"; Flags: runhidden waituntilterminated
+; Suppress older unguarded uninstall commands. The new guard stops and removes
+; only the verified product registration in CurUninstallStepChanged.
+Filename: "{sys}\cmd.exe"; Parameters: "/d /c exit /b 0"; RunOnceId: "StopSearchService"; Flags: runhidden waituntilterminated
+Filename: "{sys}\cmd.exe"; Parameters: "/d /c exit /b 0"; RunOnceId: "UninstallSearchService"; Flags: runhidden waituntilterminated
 
 [Code]
 #include "vcredist.iss"
 
 const
-  ProgramDataCacheDir = 'C:\ProgramData\MTT-File-Manager';
   DefaultFolderOpenCommandKey = 'Software\Classes\Folder\shell\open\command';
   DefaultFolderExploreCommandKey = 'Software\Classes\Folder\shell\explore\command';
   ExplorerDelegateExecute = '{11dbb47c-a525-400b-9e80-a54615a090c0}';
@@ -182,24 +186,20 @@ begin
     Log('Could not restore Win+E completely; remaining recovery data was retained.');
 end;
 
-function DeleteProgramDataCache: Boolean;
 var
-  Attempts: Integer;
-begin
-  Result := not DirExists(ProgramDataCacheDir);
-  Attempts := 0;
-  while (not Result) and (Attempts < 60) do
-  begin
-    Log('Deleting MTT ProgramData cache directory: ' + ProgramDataCacheDir);
-    DelTree(ProgramDataCacheDir, True, True, True);
-    Result := not DirExists(ProgramDataCacheDir);
-    if not Result then
-      Sleep(500);
-    Attempts := Attempts + 1;
-  end;
+  SearchReady: Boolean;
 
-  if not Result then
-    Log('Failed to delete MTT ProgramData cache directory after retries: ' + ProgramDataCacheDir);
+function SearchServiceReady: Boolean;
+begin
+  Result := SearchReady;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  if SearchReady then
+    Result := 0
+  else
+    Result := 90;
 end;
 
 function IsSecureInstallDirectory: Boolean;
@@ -209,65 +209,31 @@ begin
     ExpandConstant('{autopf}\{#MyAppName}')) = 0;
 end;
 
-function StartSearchServiceAfterFailedStop: Boolean;
+procedure RunSearchServiceGuard(Phase: String; Installed: Boolean);
 var
+  GuardPath: String;
   ResultCode: Integer;
-  Attempts: Integer;
 begin
-  Result := False;
-  Attempts := 0;
-  while (not Result) and (Attempts < 60) do
+  if Installed then
+    GuardPath := ExpandConstant('{app}\search_service_guard.ps1')
+  else
   begin
-    ResultCode := -1;
-    if Exec(ExpandConstant('{sys}\sc.exe'), 'start {#MySearchName}', '', SW_HIDE,
-      ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
-      Result := True
-    else
-      Sleep(500);
-    Attempts := Attempts + 1;
+    GuardPath := ExpandConstant('{tmp}\search_service_guard.ps1');
+    if not FileExists(GuardPath) then
+      ExtractTemporaryFile('search_service_guard.ps1');
   end;
-end;
 
-// Query the numeric ServiceControllerStatus through the trusted system
-// PowerShell so setup does not depend on localized `sc query` output.
-function IsSearchServiceStopped: Boolean;
-var
-  ResultCode: Integer;
-begin
-  ResultCode := -1;
-  Result := Exec(
-    ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -NonInteractive -Command "$s=Get-Service -Name ''{#MySearchName}'' ' +
-    '-ErrorAction SilentlyContinue; if ($null -eq $s -or [int]$s.Status -eq 1) ' +
-    '{ exit 0 } else { exit 1 }"',
-    '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
-end;
-
-function StopSearchServiceIfRunning(var WasRunning: Boolean): Boolean;
-var
-  ResultCode: Integer;
-  Attempts: Integer;
-begin
-  WasRunning := not IsSearchServiceStopped;
-  if not WasRunning then
-  begin
-    Result := True;
-    Exit;
-  end;
+  if not FileExists(GuardPath) or
+    (CompareText(GetSHA256OfFile(GuardPath), '{#ServiceGuardHash}') <> 0) then
+    RaiseException(CustomMessage('SearchServiceGuardError'));
 
   ResultCode := -1;
-  Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#MySearchName}', '', SW_HIDE,
-    ewWaitUntilTerminated, ResultCode);
-
-  Result := False;
-  Attempts := 0;
-  while (not Result) and (Attempts < 60) do
-  begin
-    Result := IsSearchServiceStopped;
-    if not Result then
-      Sleep(500);
-    Attempts := Attempts + 1;
-  end;
+  if not ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + GuardPath +
+    '" -Phase ' + Phase + ' -InstallDirectory "' + ExpandConstant('{app}') +
+    '" -ExpectedServiceSha256 {#MySearchSvcHash}',
+    ExpandConstant('{sys}'), SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode, nil) or (ResultCode <> 0) then
+    RaiseException(CustomMessage('SearchServiceGuardError'));
 end;
 
 // Before Inno Setup copies any files, stop the running service so that:
@@ -275,20 +241,13 @@ end;
 //   2. The service cannot be killed mid-write leaving .bin.tmp on disk.
 // The search index cache is retained across upgrades.
 procedure CurStepChanged(CurStep: TSetupStep);
-var
-  ServiceWasRunning: Boolean;
 begin
   if CurStep = ssInstall then
   begin
     if not IsSecureInstallDirectory then
       RaiseException(CustomMessage('SecureInstallDirectoryError'));
 
-    if not StopSearchServiceIfRunning(ServiceWasRunning) then
-    begin
-      if ServiceWasRunning then
-        StartSearchServiceAfterFailedStop;
-      RaiseException(CustomMessage('SearchServiceStopTimeout'));
-    end;
+    RunSearchServiceGuard('Prepare', False);
   end;
 
   // Persist the language selected during installation so the app can
@@ -297,7 +256,17 @@ begin
   // Cleanup happens in CurUninstallStepChanged.
   if CurStep = ssPostInstall then
   begin
-    if ActiveLanguage = 'english' then
+    try
+      RunSearchServiceGuard('Start', False);
+      SearchReady := True;
+    except
+      Log(GetExceptionMessage);
+      SuppressibleMsgBox(CustomMessage('SearchServiceGuardError'), mbError, MB_OK, IDOK);
+      Exit;
+    end;
+    if ActiveLanguage = 'korean' then
+      RegWriteStringValue(HKLM, 'SOFTWARE\MTT-File-Manager', 'InstallerLanguage', 'ko-KR')
+    else if ActiveLanguage = 'english' then
       RegWriteStringValue(HKLM, 'SOFTWARE\MTT-File-Manager', 'InstallerLanguage', 'en')
     else if ActiveLanguage = 'portuguese' then
       RegWriteStringValue(HKLM, 'SOFTWARE\MTT-File-Manager', 'InstallerLanguage', 'pt-BR')
@@ -315,14 +284,24 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
+  begin
+    try
+      RunSearchServiceGuard('Uninstall', True);
+    except
+      Log(GetExceptionMessage);
+      SuppressibleMsgBox(CustomMessage('SearchServiceGuardError'), mbError, MB_OK, IDOK);
+      Abort;
+    end;
     RestoreExplorerDefaultManagerIfOwned;
+  end;
 
   if CurUninstallStep = usPostUninstall then
   begin
-    if not DeleteProgramDataCache then
-      Log('Search index cache could not be fully removed during uninstall.');
+    // Keep all user settings and search-cache data. A fresh service registration
+    // can regenerate its recognized cache files; nothing is recursively erased here.
     RegDeleteValue(HKLM, 'SOFTWARE\MTT-File-Manager', 'InstallerLanguage');
-    RegDeleteKeyIncludingSubkeys(HKLM, 'SOFTWARE\MTT-File-Manager');
+    RegDeleteValue(HKLM, 'SOFTWARE\MTT-File-Manager', 'InstallGeneration');
+    RegDeleteKeyIfEmpty(HKLM, 'SOFTWARE\MTT-File-Manager');
   end;
 end;
 
@@ -331,24 +310,35 @@ end;
 english.InstallSearchService=Installing search service...
 english.StartSearchService=Starting search service...
 english.SecureInstallDirectoryError=MTT File Manager must be installed in its protected Program Files directory.
+english.SearchServiceGuardError=Setup could not safely validate or manage the MTT search service. Check the installation directory permissions, existing service registration and Setup log.
 english.SearchServiceStopTimeout=The search service did not stop within 30 seconds. Setup was stopped before updating any files.
+
+korean.InstallSearchService=검색 서비스 설치 중...
+korean.StartSearchService=검색 서비스 시작 중...
+korean.SecureInstallDirectoryError=MTT File Manager는 보호된 Program Files 경로에 설치해야 합니다.
+korean.SearchServiceGuardError=MTT 검색 서비스의 설치 또는 확인을 안전하게 완료하지 못했습니다. 설치 경로의 권한, 기존 서비스 등록 및 설치 로그를 확인해 주세요.
+korean.SearchServiceStopTimeout=검색 서비스가 30초 안에 중지되지 않았습니다. 파일을 변경하기 전에 설치를 중단했습니다.
 
 portuguese.InstallSearchService=Instalando o serviço de busca...
 portuguese.StartSearchService=Iniciando o serviço de busca...
 portuguese.SecureInstallDirectoryError=O MTT File Manager deve ser instalado na pasta protegida Arquivos de Programas.
+portuguese.SearchServiceGuardError=Setup could not safely validate or manage the MTT search service. Check Setup log.
 portuguese.SearchServiceStopTimeout=O serviço de busca não foi interrompido em 30 segundos. A instalação foi interrompida antes da atualização dos arquivos.
 
 chinese.InstallSearchService=正在安装搜索服务...
 chinese.StartSearchService=正在启动搜索服务...
 chinese.SecureInstallDirectoryError=MTT File Manager 必须安装在受保护的“程序文件”目录中。
+chinese.SearchServiceGuardError=Setup could not safely validate or manage the MTT search service. Check Setup log.
 chinese.SearchServiceStopTimeout=搜索服务未能在 30 秒内停止。安装程序已停止，尚未更新任何文件。
 
 russian.InstallSearchService=Установка службы поиска...
 russian.StartSearchService=Запуск службы поиска...
 russian.SecureInstallDirectoryError=MTT File Manager необходимо установить в защищённую папку Program Files.
+russian.SearchServiceGuardError=Setup could not safely validate or manage the MTT search service. Check Setup log.
 russian.SearchServiceStopTimeout=Служба поиска не остановилась за 30 секунд. Установка прервана до обновления файлов.
 
 greek.InstallSearchService=Εγκατάσταση της υπηρεσίας αναζήτησης...
 greek.StartSearchService=Εκκίνηση της υπηρεσίας αναζήτησης...
 greek.SecureInstallDirectoryError=Το MTT File Manager πρέπει να εγκατασταθεί στον προστατευμένο κατάλογο Program Files.
+greek.SearchServiceGuardError=Setup could not safely validate or manage the MTT search service. Check Setup log.
 greek.SearchServiceStopTimeout=Η υπηρεσία αναζήτησης δεν σταμάτησε εντός 30 δευτερολέπτων. Η εγκατάσταση διακόπηκε πριν ενημερωθούν αρχεία.

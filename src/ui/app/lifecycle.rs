@@ -273,9 +273,6 @@ pub fn track_window_state(app: &mut ImageViewerApp, ctx: &egui::Context) {
         restored_from_background = true;
         app.request_current_folder_liveness_probe("window focus restored");
         app.reload_folder_size_policy();
-        // Run on a background thread to avoid blocking the UI on a cold
-        // NTFS cache (one stat per item in every open tag view).
-        app.spawn_purge_missing_tag_views();
     }
     if !is_focused && app.was_focused {
         app.focus_lost_at = Some(std::time::Instant::now());

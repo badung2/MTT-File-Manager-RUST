@@ -127,7 +127,6 @@ impl ImageViewerApp {
         self.redirect_tabs_from_removed_drives(&removed);
 
         self.process_pending_folder_cover_removals();
-        self.flush_tag_updates();
         self.poll_folder_access();
         self.poll_network_location_wizard();
         self.poll_network_drive_dialog();
@@ -138,17 +137,13 @@ impl ImageViewerApp {
             self.process_organizer_events(listing.normalized(&self.navigation_state.current_path));
             self.process_file_operation_results(&mut listing, ctx);
             self.flush_organizer_notification_summary();
-            self.process_tag_assignment_gc_results();
-            self.process_auto_tag_events();
             #[cfg(feature = "notify-watcher")]
             self.defer_watcher_events_while_hidden();
             self.process_items_rebuild_results(ctx);
             self.process_inactive_items_rebuild_results(ctx);
-            crate::app::operations::tag_ops::purge_worker::process_purge_results(self);
             self.process_global_search_events(false);
             self.maintain_global_search_while_backgrounded();
             self.process_streaming_and_thumbnail_events(ctx, false);
-            self.apply_ready_tag_view_hides();
             self.poll_folder_timestamps(ctx);
             return;
         }
@@ -180,14 +175,6 @@ impl ImageViewerApp {
             self.drive_state
                 .drive_health_scheduler
                 .reset_preload(Instant::now());
-
-            // A volume can be remounted with the same drive letter and label,
-            // so the drive-list comparison below may report no change. Treat
-            // every device notification as an availability boundary: discard
-            // stale purge results and rebuild visible tag views so paths that
-            // became available can reappear.
-            self.spawn_purge_missing_tag_views();
-            self.refresh_tag_views_after_drive_change();
 
             // Launch async drive scan (non-blocking)
             let now = Instant::now();
@@ -245,12 +232,6 @@ impl ImageViewerApp {
             .reload_history_if_dirty(&self.app_state_db);
         self.flush_organizer_notification_summary();
 
-        self.process_tag_assignment_gc_results();
-        self.process_auto_tag_events();
-
-        // Drain the focus-restore purge worker (replaces the previous
-        // synchronous scan that ran on the UI thread at lifecycle.rs).
-        crate::app::operations::tag_ops::purge_worker::process_purge_results(self);
 
         // 2. CHECK DE AUTO-REFRESH (WATCHER)
         diagnostic_stage.lap("messages_watcher");
@@ -262,7 +243,6 @@ impl ImageViewerApp {
 
         diagnostic_stage.lap("messages_streaming");
         let _t_streaming_done = self.process_streaming_and_thumbnail_events(ctx, true);
-        self.apply_ready_tag_view_hides();
 
         diagnostic_stage.lap("messages_cloud_and_search");
         self.process_cloud_status_badges(ctx);
@@ -283,48 +263,6 @@ impl ImageViewerApp {
                 _t_streaming_done.duration_since(_t_auto_reload_done).as_millis(),
                 _t_msg_start.elapsed().as_millis().saturating_sub(_t_streaming_done.duration_since(_t_msg_start).as_millis()),
             );
-        }
-    }
-
-    fn process_tag_assignment_gc_results(&mut self) {
-        while let Ok(update) = self.tag_assignment_gc_receiver.try_recv() {
-            match update {
-                crate::app::operations::tag_ops::TagPathUpdate::PersistedRemoval(paths) => {
-                    self.reconcile_garbage_collected_tag_assignments(&paths);
-                }
-                crate::app::operations::tag_ops::TagPathUpdate::HideFromViews {
-                    generation,
-                    paths,
-                } => {
-                    self.queue_tag_view_hides_for_generation(generation, &paths);
-                }
-            }
-        }
-    }
-
-    /// Applies worker-applied auto-tag assignments to the in-memory state and
-    /// refreshes per-rule watcher status for the settings UI.
-    fn process_auto_tag_events(&mut self) {
-        let events = self.auto_tag_manager.drain_events();
-        if events.is_empty() {
-            return;
-        }
-        let mut assignments: Vec<(PathBuf, i64)> = Vec::new();
-        for event in events {
-            match event {
-                crate::infrastructure::auto_tag::AutoTagEvent::Applied { assignments: batch } => {
-                    assignments.extend(batch)
-                }
-                crate::infrastructure::auto_tag::AutoTagEvent::Status { rule_id, status } => {
-                    self.auto_tag_status.insert(rule_id, status);
-                }
-                crate::infrastructure::auto_tag::AutoTagEvent::WatcherError { message } => {
-                    log::warn!("[AUTO-TAG] {message}");
-                }
-            }
-        }
-        if !assignments.is_empty() {
-            self.apply_auto_tag_assignments(&assignments);
         }
     }
 

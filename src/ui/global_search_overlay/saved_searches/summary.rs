@@ -1,9 +1,6 @@
-//! Labels for the stored criteria. All data comes from the definition and
-//! the in-memory tag names, including when a drive is unavailable.
+//! Labels for the stored criteria, including when a drive is unavailable.
 use super::*;
-use crate::app::global_search_state::{
-    saved::date_text, GlobalSearchSortMode, GlobalSearchTagFilter,
-};
+use crate::app::global_search_state::{saved::date_text, GlobalSearchSortMode};
 use crate::domain::date_format::date_format;
 
 pub(super) fn criteria(saved: &SavedSearch, tags: &Tags) -> Vec<String> {
@@ -26,7 +23,7 @@ pub(super) fn description(saved: &SavedSearch, tags: &Tags) -> String {
     parts(saved, tags, preview(&saved.query)).join(" · ")
 }
 
-fn parts(saved: &SavedSearch, tags: &Tags, query: &str) -> Vec<String> {
+fn parts(saved: &SavedSearch, _tags: &Tags, query: &str) -> Vec<String> {
     let f = &saved.filters;
     let mut parts = vec![
         engine_picker::engine_name(saved.engine).to_owned(),
@@ -38,17 +35,6 @@ fn parts(saved: &SavedSearch, tags: &Tags, query: &str) -> Vec<String> {
     }
     for drive in f.drive_filter.letters() {
         parts.push(t!("search.chip_drive", value = format!("{drive}:")).into_owned());
-    }
-    match &f.tag_filter {
-        GlobalSearchTagFilter::All => {}
-        GlobalSearchTagFilter::Any => {
-            parts.push(t!("search.filter_tag_any").into_owned());
-        }
-        GlobalSearchTagFilter::Selected(ids) => {
-            for tag in ids.iter().filter_map(|id| tags.get(id)) {
-                parts.push(t!("search.chip_tag", value = tag.name.as_str()).into_owned());
-            }
-        }
     }
     if let Some(mb) = f.min_size_mb {
         parts.push(

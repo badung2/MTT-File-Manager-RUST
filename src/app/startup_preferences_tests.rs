@@ -254,12 +254,11 @@ fn fixed_location_skips_both_saved_session_and_legacy_panels() {
         assert!(prefs.saved_tab_session.is_none());
         assert!(!prefs.dual_panel_enabled);
         assert!(prefs.dual_panel_inactive_path.is_none());
-        assert!(prefs.active_tag_filter.is_none());
     }
 }
 
 #[test]
-fn previous_session_preserves_tabs_panels_and_tag_filter() {
+fn previous_session_preserves_tab_and_panel_preferences() {
     let mut prefs = saved_workspace_preferences();
     assert_eq!(prefs.prepare_fixed_startup(None), None);
     assert_eq!(
@@ -273,7 +272,6 @@ fn previous_session_preserves_tabs_panels_and_tag_filter() {
     );
     assert!(prefs.dual_panel_enabled);
     assert!(prefs.dual_panel_inactive_path.is_some());
-    assert_eq!(prefs.active_tag_filter, Some(1));
 }
 
 #[test]

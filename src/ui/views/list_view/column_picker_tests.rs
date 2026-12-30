@@ -21,6 +21,7 @@ fn menu_groups_active_columns_without_changing_the_saved_layout() {
             .filter(|c| c.visible)
             .chain(layout.columns.iter().filter(|c| !c.visible))
             .map(|c| c.id)
+            .filter(|id| *id != ColumnId::Tags)
             .collect();
         assert_eq!(ids, expected);
         assert_eq!(ids.last(), Some(&hidden));
@@ -30,7 +31,12 @@ fn menu_groups_active_columns_without_changing_the_saved_layout() {
         layout.set_visible(hidden, true);
         assert_eq!(
             menu_ids(&layout, scope, true),
-            layout.columns.iter().map(|c| c.id).collect::<Vec<_>>()
+            layout
+                .columns
+                .iter()
+                .map(|c| c.id)
+                .filter(|id| *id != ColumnId::Tags)
+                .collect::<Vec<_>>()
         );
     }
 }
@@ -58,12 +64,11 @@ fn hidden_extras_leave_the_menu_but_remain_available_in_the_picker() {
     ] {
         let mut layout = ColumnLayout::defaults(scope);
         let defaults = layout.clone();
-        for extra in [ColumnId::Tags, ColumnId::OriginalLocation, property] {
+        for extra in [ColumnId::OriginalLocation, property] {
             layout.set_visible(extra, true);
             assert!(menu_ids(&layout, scope, true).contains(&extra));
             layout.set_visible(extra, false);
         }
-        let saved = layout.clone();
         assert_eq!(
             menu_ids(&layout, scope, true),
             defaults
@@ -72,8 +77,13 @@ fn hidden_extras_leave_the_menu_but_remain_available_in_the_picker() {
                 .map(|column| column.id)
                 .collect::<Vec<_>>()
         );
+        // Even a directly supplied legacy layout cannot offer the retired tag column.
+        layout.set_visible(ColumnId::Tags, true);
+        assert!(!menu_ids(&layout, scope, true).contains(&ColumnId::Tags));
+        let saved = layout.clone();
         let choices = column_choices::choices(&layout, &[], scope, |_| "Label".into());
-        for extra in [ColumnId::Tags, ColumnId::OriginalLocation, property] {
+        assert!(!choices.iter().any(|(id, _, _)| *id == ColumnId::Tags));
+        for extra in [ColumnId::OriginalLocation, property] {
             assert!(choices.iter().any(|(id, _, _)| *id == extra));
         }
         assert_eq!(layout, saved);

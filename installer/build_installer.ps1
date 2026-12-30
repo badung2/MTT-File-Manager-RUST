@@ -92,7 +92,7 @@ if (-not $SkipBuild) {
 }
 
 # Runtime DLLs are shared inputs, but each variant packages its own staged copy.
-foreach ($runtime in @('pdfium.dll', 'libmpv-2.dll')) {
+foreach ($runtime in @('pdfium.dll')) {
     $source = Join-Path $RepoRoot "target\release\$runtime"
     $destination = Join-Path $buildOutputDir $runtime
     if (-not (Test-Path -LiteralPath $destination -PathType Leaf)) {
@@ -115,7 +115,6 @@ $requiredDirectories = @(
 $requiredFiles = @(
     "$buildOutputDir\mtt-file-manager.exe",
     "$buildOutputDir\mtt-search-service.exe",
-    "$buildOutputDir\libmpv-2.dll",
     "$buildOutputDir\pdfium.dll",
     "$RepoRoot\LICENSE",
     "$RepoRoot\NOTICE",
@@ -171,6 +170,8 @@ $requiredFiles = @(
     "$RepoRoot\appicon.ico",
     "$RepoRoot\appicon.png",
     "$RepoRoot\installer\cleanup_context_menu.ps1",
+    "$RepoRoot\installer\search_service_guard.ps1",
+    "$RepoRoot\installer\VIDEO-RUNTIME.md",
     "$RepoRoot\installer\restore_folder_integration.ps1",
     "$RepoRoot\mpv_ui\portable_config\mpv.conf",
     "$RepoRoot\mpv_ui\portable_config\input.conf",
@@ -206,7 +207,6 @@ foreach ($file in $requiredFiles) {
 # Update these hashes when upgrading the corresponding libraries.
 $dllHashes = @{
     "$buildOutputDir\pdfium.dll"    = "1E87882FD4E480FC1CED12D6FB5C1B39F0D920F00A228832422CC8BBC128CB8F"
-    "$buildOutputDir\libmpv-2.dll"  = "AE7B7B6B3ECCC7AEEFF3CBEF30FD175F97B27F1B815F89D0BD0CCA926C8C2D99"
 }
 
 $hashFailed = $false

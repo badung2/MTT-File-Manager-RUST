@@ -27,6 +27,7 @@ impl SortMode {
             _ => value
                 .strip_prefix("column:")
                 .and_then(|id| serde_json::from_str(id).ok())
+                .filter(|id| *id != super::list_columns::ColumnId::Tags)
                 .map(Self::Column)
                 .unwrap_or(Self::Name),
         }
@@ -37,10 +38,15 @@ impl SortMode {
 mod tests {
     use super::*;
     use crate::domain::list_columns::{ColumnId, PropertyId};
+
+    #[test]
+    fn legacy_tag_column_uses_default_preference() {
+        let old = SortMode::Column(ColumnId::Tags).preference_value();
+        assert_eq!(SortMode::from_preference(&old), SortMode::Name);
+    }
     #[test]
     fn shell_sort_identity_round_trips_without_translated_labels() {
         for id in [
-            ColumnId::Tags,
             ColumnId::OriginalLocation,
             ColumnId::Property(PropertyId {
                 fmtid: u128::MAX,

@@ -40,6 +40,7 @@ pub(super) fn choices(
     let mut result: Vec<_> = layout
         .columns
         .iter()
+        .filter(|setting| setting.id != ColumnId::Tags)
         .map(|setting| {
             let canonical = catalog
                 .iter()
@@ -50,11 +51,7 @@ pub(super) fn choices(
         })
         .collect();
     let mut seen: HashSet<_> = result.iter().map(|(id, _, _)| *id).collect();
-    for id in [
-        ColumnId::Tags,
-        ColumnId::OriginalLocation,
-        ColumnId::Location,
-    ] {
+    for id in [ColumnId::OriginalLocation, ColumnId::Location] {
         let offered = match id {
             ColumnId::OriginalLocation => scope == ColumnScope::RecycleBin,
             ColumnId::Location => scope == ColumnScope::SearchResults,
@@ -171,7 +168,6 @@ mod tests {
             let mut layout = ColumnLayout::defaults(scope);
             let hidden = layout.columns[1].id;
             layout.set_visible(hidden, false);
-            layout.set_visible(ColumnId::Tags, true);
             layout.set_visible(catalog[1].id, true);
             let saved = layout.clone();
             let result = choices(&layout, &catalog, scope, |_| "Label".into());

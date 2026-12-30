@@ -61,7 +61,6 @@ pub(crate) struct CommandContext {
     pub can_open_terminal: bool,
     pub can_export_listing: bool,
     pub disk_analysis_drive: Option<char>,
-    pub tag_filter_active: bool,
     pub can_repair_recycle_bin: bool,
     pub can_hash_file: bool,
     pub can_folder_size: bool,
@@ -181,8 +180,6 @@ impl CommandContext {
             disk_analysis_drive: target_drive.as_deref().and_then(|root| {
                 disk_analysis::analyzer_drive(root, |root| app.drive_state.cached_drive_info(root))
             }),
-            tag_filter_active: app.active_tag_filter.is_some()
-                || crate::domain::special_paths::tag_id_from_view_path(current).is_some(),
             can_repair_recycle_bin: app.can_repair_recycle_bin(),
             can_hash_file: panel_entry.is_some_and(crate::app::file_hash::can_hash_file),
             can_folder_size: panel_entry.is_some_and(|item| {

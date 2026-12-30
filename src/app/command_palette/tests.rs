@@ -347,7 +347,6 @@ fn maintenance_and_navigation_commands_follow_their_context() {
         );
     }
     for command in [
-        Command::ClearTagFilter,
         Command::CleanupDrive,
         Command::BulkThumbnails,
         Command::DisconnectNetworkDrive,
@@ -361,5 +360,4 @@ fn maintenance_and_navigation_commands_follow_their_context() {
     context.can_disconnect_network_drive = true;
     assert!(disabled_reason(Command::MapNetworkDrive, &context).is_some());
     assert!(disabled_reason(Command::DisconnectNetworkDrive, &context).is_some());
-    assert_eq!(disabled_reason(Command::ManageTags, &context), None);
 }

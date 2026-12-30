@@ -63,7 +63,6 @@ pub enum SettingsSection {
     Diagnostics,
     Graphics,
     Shortcuts,
-    Tags,
     Organizer,
     Indexing,
     VirtualDrives,

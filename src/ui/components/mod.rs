@@ -1,6 +1,5 @@
 pub mod about_settings;
 pub mod appearance_settings;
-pub mod auto_tag_settings;
 pub mod backend_settings;
 pub mod batch_rename_modal;
 pub mod breadcrumb;
@@ -44,10 +43,9 @@ pub mod shortcut_settings;
 pub mod startup_date_settings;
 pub(crate) mod status_bar_size_controls;
 pub mod tab_settings;
+#[cfg(test)]
 pub mod tag_cascade_modal;
 pub(crate) mod tag_chips;
-pub mod tag_manager_modal;
-pub mod tag_settings;
 #[cfg(feature = "online-updates")]
 pub(crate) mod update_settings;
 pub mod video_controls_state;

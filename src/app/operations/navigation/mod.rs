@@ -121,8 +121,8 @@ impl ImageViewerApp {
             return;
         }
 
-        if let Some(tag_id) = tag_id_from_view_path(&normalized_path) {
-            self.set_tag_filter(Some(tag_id));
+        if tag_id_from_view_path(&normalized_path).is_some() {
+            self.navigate_to_computer();
             return;
         }
 

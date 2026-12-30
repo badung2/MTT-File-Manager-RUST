@@ -31,7 +31,6 @@ mod saved_searches;
 mod scrollbar;
 mod search_field;
 mod search_status;
-mod tagged_results;
 
 /// A few screens of rows: small enough to reach the screen first. The worker
 /// prefetches the rest of a full page right after it.
@@ -212,7 +211,6 @@ pub fn render_global_search_overlay(
                 }
                 filters_before.apply_changes(&mut app.global_search, ctx);
 
-                query_dispatch::sync_everything_tags(app);
                 query_dispatch::refilter_if_changed(&mut app.global_search, ctx);
                 // Process this frame's edits and filters before dispatch.
                 query_dispatch::dispatch_if_due(&mut app.global_search, ctx);

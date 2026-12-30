@@ -428,25 +428,6 @@ pub fn handle_context_menu(app: &mut ImageViewerApp, ctx: &egui::Context) {
                     app.context_menu = context_menu;
                     return;
                 }
-                if let Some(tag_id_raw) = command.strip_prefix("tag_toggle:") {
-                    if let Ok(tag_id) = tag_id_raw.parse::<i64>() {
-                        app.request_tag_toggle(&context_menu.target_paths, tag_id);
-                    }
-                    context_menu.close();
-                    app.context_menu = context_menu;
-                    return;
-                }
-                if command == "tag_manage" {
-                    if context_menu.origin
-                        == crate::application::context_menu::ContextMenuOrigin::GlobalSearch
-                    {
-                        app.close_global_search();
-                    }
-                    app.show_tag_manager = true;
-                    context_menu.close();
-                    app.context_menu = context_menu;
-                    return;
-                }
                 if let Some(value) = command.strip_prefix("group:") {
                     let mode = crate::domain::file_entry::GroupMode::from_preference(value);
                     let origin_panel = context_menu.origin_panel_is_left;
@@ -745,17 +726,8 @@ pub fn handle_context_menu(app: &mut ImageViewerApp, ctx: &egui::Context) {
                         app.open_cleanup_modal(path);
                     }
                 }
-                -90 => {}
                 // "Compress" submenu parent — leaf items dispatch via "compress:" command
                 -102 => {}
-                -91 => {
-                    if context_menu.origin
-                        == crate::application::context_menu::ContextMenuOrigin::GlobalSearch
-                    {
-                        app.close_global_search();
-                    }
-                    app.show_tag_manager = true;
-                }
                 _ => {}
             }
         }

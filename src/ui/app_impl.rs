@@ -793,10 +793,6 @@ impl eframe::App for ImageViewerApp {
                 self.save_preferences();
                 self.save_preferences_async();
             }
-            if output.tags_changed {
-                self.save_preferences();
-                self.save_preferences_async();
-            }
             if output.diagnostic_mode_changed {
                 self.set_diagnostic_mode(self.diagnostic_mode);
             }
@@ -831,13 +827,6 @@ impl eframe::App for ImageViewerApp {
 
         crate::ui::components::folder_group_modal::render_save_group_modal(self, ctx);
 
-        if self.show_tag_manager {
-            crate::ui::components::tag_manager_modal::render_tag_manager_modal(self, ctx);
-        }
-
-        if self.pending_tag_cascade.is_some() {
-            crate::ui::components::tag_cascade_modal::render_tag_cascade_modal(self, ctx);
-        }
 
         // Recycle Bin check and repair (scan → review → recover or delete)
         crate::ui::components::recycle_bin_repair_modal::render_recycle_bin_repair_modal(self, ctx);

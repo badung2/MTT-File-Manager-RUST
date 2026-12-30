@@ -5,9 +5,7 @@ use mtt_search_protocol::name_query::NameQuery;
 use mtt_search_protocol::search_pattern::SearchMode;
 
 use super::INITIAL_PAGE_LIMIT;
-use crate::app::global_search_state::{GlobalSearchState, GlobalSearchTagFilter, RegexSearchError};
-use crate::app::state::ImageViewerApp;
-use crate::infrastructure::everything_search::TagFilter;
+use crate::app::global_search_state::{GlobalSearchState, RegexSearchError};
 use crate::workers::global_search_worker::{
     FirstPageTrace, GlobalSearchRequest, SearchEngine, SearchSource,
 };
@@ -86,43 +84,6 @@ pub(super) fn clear_while_empty(search: &mut GlobalSearchState) {
     search.last_scroll_offset_y = 0.0;
     search.in_flight_query = None;
     search.in_flight_started_at = None;
-}
-
-pub(super) fn sync_everything_tags(app: &mut ImageViewerApp) {
-    let selection = if app.global_search.engine == SearchEngine::Everything
-        && !app.global_search.query.is_empty()
-        && app.global_search.tag_filter != GlobalSearchTagFilter::All
-    {
-        app.expanded_global_tag_filter()
-    } else {
-        GlobalSearchTagFilter::All
-    };
-    let search = &mut app.global_search;
-    let changed = match &search.everything_tags {
-        Some(tags) => tags.selection != selection || tags.epoch != app.tag_assignments_epoch,
-        None => selection != GlobalSearchTagFilter::All,
-    };
-    if !changed {
-        return;
-    }
-    search.everything_tags = (selection != GlobalSearchTagFilter::All).then(|| TagFilter {
-        selection,
-        assignments: app.tag_assignments_normalized.clone(),
-        epoch: app.tag_assignments_epoch,
-        paths: app.tag_assignments.clone(),
-    });
-    if search.engine == SearchEngine::Everything
-        && !search.query.is_empty()
-        && search.pending_query_dispatch_at.is_none()
-    {
-        search.invalidate_search();
-        search.clear_transient_results();
-        search.result_source = None;
-        search.regex_error = None;
-        search.next_page = None;
-        search.loading = true;
-        search.pending_query_dispatch_at = Some(Instant::now());
-    }
 }
 
 pub(super) fn deadline_reached(ctx: &egui::Context, deadline: Instant, now: Instant) -> bool {
@@ -238,6 +199,7 @@ pub(super) fn dispatch_loaded(search: &mut GlobalSearchState, source: SearchSour
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::global_search_state::GlobalSearchTagFilter;
 
     #[test]
     fn everything_edits_keep_the_completed_list_until_the_replacement_arrives() {
@@ -302,7 +264,6 @@ mod tests {
 
     #[test]
     fn changing_regex_filters_cancels_tagged_work_before_dispatching_the_replacement() {
-        use crate::app::global_search_state::GlobalSearchTagFilter;
         use crate::workers::tagged_results_worker::TaggedResultsCacheKey;
 
         let (sender, requests) = std::sync::mpsc::channel();

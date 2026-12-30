@@ -81,6 +81,20 @@ pub(crate) struct TagPersistence {
 }
 
 impl TagPersistence {
+    pub fn disabled() -> Self {
+        let (_, receiver) = mpsc::channel();
+        Self {
+            sender: None,
+            receiver,
+            worker: None,
+            state: Arc::new((Mutex::new(0), Condvar::new())),
+            submitted: 0,
+            acknowledged: 0,
+            needs_reload: false,
+            retry_at: None,
+        }
+    }
+
     pub fn new(db: Arc<AppStateDb>, ctx: eframe::egui::Context) -> Self {
         let (sender, requests) = mpsc::channel::<(u64, TagWrite)>();
         let (results, receiver) = mpsc::channel();
@@ -201,6 +215,9 @@ fn snapshot_is_current(ticket: u64, submitted: u64) -> bool {
 
 impl ImageViewerApp {
     pub(super) fn queue_tag_write(&mut self, operation: TagWrite) -> bool {
+        if self.tag_persistence.sender.is_none() {
+            return false;
+        }
         if self.tag_persistence.submit(operation) {
             true
         } else {

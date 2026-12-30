@@ -24,6 +24,7 @@ impl GroupMode {
             _ => value
                 .strip_prefix("column:")
                 .and_then(|id| serde_json::from_str(id).ok())
+                .filter(|id| *id != super::list_columns::ColumnId::Tags)
                 .map(Self::Column)
                 .unwrap_or(Self::None),
         }
@@ -34,6 +35,12 @@ impl GroupMode {
 mod tests {
     use super::*;
     use crate::domain::list_columns::{ColumnId, PropertyId};
+
+    #[test]
+    fn legacy_tag_column_uses_default_preference() {
+        let old = GroupMode::Column(ColumnId::Tags).preference_value();
+        assert_eq!(GroupMode::from_preference(&old), GroupMode::None);
+    }
     #[test]
     fn grouping_preferences_preserve_existing_modes_and_column_identities() {
         for mode in [
@@ -42,7 +49,6 @@ mod tests {
             GroupMode::Date,
             GroupMode::Type,
             GroupMode::Size,
-            GroupMode::Column(ColumnId::Tags),
             GroupMode::Column(ColumnId::Property(PropertyId {
                 fmtid: u128::MAX,
                 pid: 42,

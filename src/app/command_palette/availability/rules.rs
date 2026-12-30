@@ -30,7 +30,6 @@ pub(crate) fn disabled_reason(command: Command, context: &CommandContext) -> Opt
         Up if !context.can_up => Some("command_palette.no_parent"),
         GoComputer => unavailable(context.is_computer_view),
         GoRecycleBin => unavailable(context.is_recycle_bin_view),
-        ClearTagFilter => unavailable(!context.tag_filter_active),
         PinQuickAccess => unavailable(context.quick_access_pinned != Some(false)),
         UnpinQuickAccess => unavailable(context.quick_access_pinned != Some(true)),
         Grid | Details | Columns | Miller | NextView | PreviousView | SortName | SortDate
