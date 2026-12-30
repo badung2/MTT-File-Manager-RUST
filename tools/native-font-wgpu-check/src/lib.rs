@@ -63,9 +63,8 @@ mod tests {
         renderer.update_texture(device, queue, TextureId::Managed(0), &atlas);
         renderer.update_texture(device, queue, TextureId::Managed(1), &image);
         let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(WIDTH as f32, HEIGHT as f32));
-        let epaint::Shape::Callback(callback) = Callback::new_paint_callback(
-            Rect::from_min_max(pos2(24.0,0.0),pos2(32.0,HEIGHT as f32)), ResetProbe)
-        else { unreachable!() };
+        let callback = Callback::new_paint_callback(
+            Rect::from_min_max(pos2(24.0,0.0),pos2(32.0,HEIGHT as f32)), ResetProbe);
         let primitives = [
             mesh(0,  TextureId::Managed(0), 2.5/3.0, full),
             mesh(8,  TextureId::Managed(0), 1.5/3.0, full),
