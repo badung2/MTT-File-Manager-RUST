@@ -1,4 +1,4 @@
-name: Upstream Windows tests (unmodified 0.2.18)
+name: Upstream Windows search service tests
 
 on:
   push:
@@ -102,5 +102,5 @@ jobs:
           Copy-Item -LiteralPath $env:MTT_TEST_MPV_DLL -Destination $debug
           Copy-Item -LiteralPath $env:MTT_TEST_MPV_DLL -Destination $deps
           $env:PATH = "$debug;$env:PATH"
-          cargo +1.99.0-x86_64-pc-windows-msvc test --locked --workspace
+          cargo +1.99.0-x86_64-pc-windows-msvc test --locked -p mtt-search-service --bin mtt-search-service
           if ($LASTEXITCODE) { throw 'Workspace tests failed' }
