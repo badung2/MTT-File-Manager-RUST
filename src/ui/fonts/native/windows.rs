@@ -185,7 +185,9 @@ pub(super) struct Position {
 }
 
 pub(super) fn begin(ui: &egui::Ui, available_width: Option<f32>) -> Option<Position> {
-    if !ui.is_enabled() && available_width.is_none() {
+    // A fading parent also fades the backing. Do not replace any text in
+    // that transient compositing state, and keep the normal egui fade.
+    if ui.opacity() < 1.0 || (!ui.is_enabled() && available_width.is_none()) {
         return None;
     }
     let scale = super::super::selection::default_native_scale(ui.ctx())?;
@@ -207,6 +209,13 @@ fn supported_text(text: &str) -> bool {
                 0x1100..=0x11FF | 0x2010..=0x2027 | 0x3130..=0x318F |
                 0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xFFA0..=0xFFDC)
         })
+}
+
+fn has_latin_or_digits(text: &str) -> bool {
+    text.chars().any(|ch| {
+        ch.is_ascii_alphanumeric()
+            || matches!(ch as u32, 0x00C0..=0x024F) && ch != '×' && ch != '÷'
+    })
 }
 
 pub(super) fn finish(ui: &egui::Ui, position: Option<Position>, uniform_backing: bool) {
@@ -271,7 +280,9 @@ pub(super) fn finish(ui: &egui::Ui, position: Option<Position>, uniform_backing:
         dpi: dpi.to_bits(),
         width: ((width * dpi).floor() / dpi).to_bits(),
         foreground,
-        background: uniform_backing.then(|| BACKGROUND.get()).flatten(),
+        background: (uniform_backing && has_latin_or_digits(original))
+            .then(|| BACKGROUND.get())
+            .flatten(),
     };
     let cache = ctx.data_mut(|data| {
         data.get_temp_mut_or_default::<Arc<Mutex<Cache>>>(egui::Id::new("native_windows_text"))
@@ -300,11 +311,7 @@ pub(super) fn finish(ui: &egui::Ui, position: Option<Position>, uniform_backing:
         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
         Color32::WHITE,
     );
-    ctx.graphics_mut(|layers| {
-        if let Some(list) = layers.get_mut(layer) {
-            list.set(position.shape, clip, image);
-        }
-    });
+    ui.painter().with_clip_rect(clip).set(position.shape, image);
 }
 
 #[cfg(test)]
@@ -337,7 +344,7 @@ mod tests {
                 // SAFETY: the bitmap owns width*height*4 initialized bytes.
                 let data = unsafe { std::slice::from_raw_parts(bitmap.rgba, size[0] * size[1] * 4) };
                 let pixel = |x, y| &data[4 * (y * size[0] + x)..4 * (y * size[0] + x) + 4];
-                let clear = if opaque == 1 { [255; 4] } else { [0; 4] };
+                let clear = [0; 4];
                 for x in 0..size[0] {
                     assert_eq!(pixel(x, 0), &clear);
                     assert_eq!(pixel(x, size[1] - 1), &clear);
@@ -347,8 +354,8 @@ mod tests {
                     assert_eq!(pixel(size[0] - 1, y), &clear);
                 }
                 if opaque == 1 {
-                    assert!(data.chunks_exact(4).all(|pixel| pixel[3] == 255));
-                    assert!(data.chunks_exact(4).any(|pixel| pixel[0] < 255));
+                    assert!(data.chunks_exact(4).all(|pixel| pixel[3] == 255 || pixel == &clear));
+                    assert!(data.chunks_exact(4).any(|pixel| pixel[3] == 255 && pixel[0] < 255));
                 } else {
                     assert!(data.chunks_exact(4).all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2]));
                     assert!(data.chunks_exact(4).any(|pixel| pixel[3] > 0));
@@ -378,6 +385,28 @@ mod tests {
             if matches!(mesh.texture_id, egui::TextureId::Managed(id) if id > 0))));
         assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape, Shape::Text(text)
             if text.galley.text() == "Nexon…문서.txt")));
+    }
+
+    #[test]
+    fn faded_settings_keep_native_images_off_the_translucent_card() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 500.0))),
+            ..Default::default()
+        };
+        let frame = ctx.run_ui(raw, |ui| {
+            super::super::with_background(Color32::WHITE, || {
+                ui.set_opacity(0.8);
+                super::super::static_label(ui, egui::RichText::new("Windows에 설치된 글꼴")
+                    .size(14.0).color(Color32::BLACK), true);
+            });
+        });
+        assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape, Shape::Text(text)
+            if text.galley.text() == "Windows에 설치된 글꼴")));
+        assert!(!frame.shapes.iter().any(|shape| matches!(&shape.shape, Shape::Mesh(mesh)
+            if matches!(mesh.texture_id, egui::TextureId::Managed(id) if id > 0))));
+        assert!(!has_latin_or_digits("인터페이스 글꼴 ㅣ"));
+        assert!(has_latin_or_digits("Windows에 설치"));
     }
 
     #[test]

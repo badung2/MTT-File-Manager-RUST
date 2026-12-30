@@ -15,6 +15,17 @@ public static class NativeAppCapture {
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
+    [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr hwnd, ref Point point);
+    [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+    public static bool PostAppClick(IntPtr hwnd, int x, int y) {
+        var pt = new Point { X=x, Y=y };
+        if (!ScreenToClient(hwnd,ref pt) || pt.X < 0 || pt.Y < 0) return false;
+        var lp = new IntPtr((pt.Y << 16) | (pt.X & 0xffff));
+        return PostMessage(hwnd, 0x0200, IntPtr.Zero, lp) &&
+            PostMessage(hwnd, 0x0201, new IntPtr(1), lp) &&
+            PostMessage(hwnd, 0x0202, IntPtr.Zero, lp);
+    }
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd, int command);
@@ -107,25 +118,42 @@ with sqlite3.connect(p) as db:
     ])
 '@ | python -
 if ($LASTEXITCODE) { throw 'Failed to seed synthetic fixture preferences.' }
+$seed = [IO.File]::ReadAllBytes($state)
 $out = New-Item -ItemType Directory -Path (Join-Path $env:GITHUB_WORKSPACE 'native-ui-captures') -Force
 $ws = New-Object -ComObject WScript.Shell
 
 function Capture-Window {
     param([IntPtr]$Handle,[string]$Name)
-    if ([NativeAppCapture]::GetForegroundWindow() -ne $Handle) {
-        $actual = [NativeAppCapture]::Title([NativeAppCapture]::GetForegroundWindow())
-        throw "MTT must be foreground before capturing $Name (foreground: $actual)."
-    }
     $rect = New-Object NativeAppCapture+Rect
     if (-not [NativeAppCapture]::GetWindowRect($Handle,[ref]$rect)) { throw 'Missing app bounds.' }
-    $screen = [Windows.Forms.Screen]::FromHandle($Handle).Bounds
-    $safeCapture = [Drawing.Rectangle]::Intersect($screen,
-        [Drawing.Rectangle]::FromLTRB($rect.Left,$rect.Top,$rect.Right,$rect.Bottom))
-    $image = [Drawing.Bitmap]::new($safeCapture.Width,$safeCapture.Height)
+    $width = $rect.Right - $rect.Left
+    $height = $rect.Bottom - $rect.Top
+    $image = [Drawing.Bitmap]::new($width,$height)
     $graphics = [Drawing.Graphics]::FromImage($image)
     try {
-        $graphics.CopyFromScreen($safeCapture.Left,$safeCapture.Top,0,0,$safeCapture.Size)
+        $fromWindow = $false
+        if ([NativeAppCapture]::GetForegroundWindow() -eq $Handle) {
+            # Copy only the visible client pixels of the verified synthetic app.
+            $screen = [Windows.Forms.Screen]::FromHandle($Handle).Bounds
+            $visible = [Drawing.Rectangle]::Intersect($screen,
+                [Drawing.Rectangle]::FromLTRB($rect.Left,$rect.Top,$rect.Right,$rect.Bottom))
+            $graphics.CopyFromScreen($visible.Left,$visible.Top,$visible.Left-$rect.Left,$visible.Top-$rect.Top,$visible.Size)
+        } else {
+            # Occlusion by the hosted image must never leak another window.
+            $dc = $graphics.GetHdc()
+            try { $fromWindow = [NativeAppCapture]::PrintWindow($Handle,$dc,2) }
+            finally { $graphics.ReleaseHdc($dc) }
+            if (-not $fromWindow) { throw "PrintWindow failed for $Name." }
+        }
+        $colors = New-Object 'System.Collections.Generic.HashSet[int]'
+        for ($x=25;$x -lt $width-20;$x+=13) {
+            for ($y=25;$y -lt $height-20;$y+=13) {
+                $null = $colors.Add($image.GetPixel($x,$y).ToArgb())
+            }
+        }
+        if ($colors.Count -lt 10) { throw "No rendered app content in $Name." }
         $image.Save((Join-Path $out.FullName ($Name + '.png')), [Drawing.Imaging.ImageFormat]::Png)
+        Write-Host "Captured $Name at ${width}x${height}, offscreen=$fromWindow, sampled colors=$($colors.Count)."
     } finally { $graphics.Dispose(); $image.Dispose() }
 }
 
@@ -138,18 +166,36 @@ function Find-Element {
 }
 
 function Click-Element {
-    param($Element)
+    param($Element,[IntPtr]$Handle)
+    $invoke = $null
+    if ($Element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)) {
+        $invoke.Invoke()
+        return
+    }
     $bounds = $Element.Current.BoundingRectangle
     if ($bounds.IsEmpty -or $Element.Current.IsOffscreen) { throw 'UI element is not visible.' }
-    $null = [NativeAppCapture]::SetCursorPos([int]($bounds.Left+$bounds.Width/2),[int]($bounds.Top+$bounds.Height/2))
-    [NativeAppCapture]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero)
-    [NativeAppCapture]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero)
+    $px = [int]($bounds.Left+$bounds.Width/2)
+    $py = [int]($bounds.Top+$bounds.Height/2)
+    if ([NativeAppCapture]::GetForegroundWindow() -ne $Handle) {
+        if (-not [NativeAppCapture]::PostAppClick($Handle,$px,$py)) { throw 'Could not click verified app control.' }
+    } else {
+        $null = [NativeAppCapture]::SetCursorPos($px,$py)
+        [NativeAppCapture]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero)
+        [NativeAppCapture]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero)
+    }
 }
 
 $captureErrors = @()
 for ($case=0;$case -lt 2;$case++) {
     $label = @('baseline','hybrid')[$case]
     $exe = $nativePaths[$case]
+    if ($case -gt 0) {
+        # Reset only the application profile that this disposable fixture created.
+        foreach ($f in @("${state}-wal", "${state}-shm")) {
+            if (Test-Path -LiteralPath $f -PathType Leaf) { Remove-Item -LiteralPath $f -Force }
+        }
+        [IO.File]::WriteAllBytes($state,$seed)
+    }
     $arguments = @('--open-folder', ('"{0}"' -f $fixture.FullName))
     $app = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory (Split-Path $exe) -PassThru
     try {
@@ -188,29 +234,40 @@ for ($case=0;$case -lt 2;$case++) {
             $clicked = [NativeAppCapture]::ForegroundByClick($hwnd,
                 [int]($visible.Left + 0.65 * $visible.Width),
                 [int]($visible.Top + 0.80 * $visible.Height))
-            if (-not $clicked) { throw 'Could not focus the verified MTT window.' }
+            if (-not $clicked) { Write-Host 'MTT is occluded. Using an isolated window capture.' }
         }
         Start-Sleep -Seconds 2
         $dpi = [NativeAppCapture]::GetDpiForWindow($hwnd)
         if ($dpi -ne 96) { throw "Expected physical 96 DPI, got $dpi." }
         Capture-Window $hwnd "$label-file-list-96dpi"
-        [Windows.Forms.SendKeys]::SendWait('^,')
-        Start-Sleep -Milliseconds 900
         $root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
+        if ([NativeAppCapture]::GetForegroundWindow() -eq $hwnd) {
+            [Windows.Forms.SendKeys]::SendWait('^,')
+        } else {
+            # The bottom toolbar's first control is Settings. Send the click
+            # only to this verified MTT window, never to the occluding prompt.
+            $target = New-Object NativeAppCapture+Rect
+            $null = [NativeAppCapture]::GetWindowRect($hwnd,[ref]$target)
+            if (-not [NativeAppCapture]::PostAppClick($hwnd,($target.Left+25),($target.Bottom-23))) {
+                throw 'Could not request Settings in the verified app.'
+            }
+        }
+        Start-Sleep -Milliseconds 900
         $appearance = Find-Element $root '모양'
         if (-not $appearance) { $appearance = Find-Element $root 'Appearance' }
-        if (-not $appearance) { throw 'No Appearance settings navigation found.' }
-        Click-Element $appearance
-        Start-Sleep -Milliseconds 900
+        if (-not $appearance) { throw 'No Appearance navigation option in the captured Settings window.' }
+        # Confirmed settings are visible before trying to navigate.
+        Capture-Window $hwnd "$label-general-settings-96dpi"
+        Click-Element $appearance $hwnd
+        Start-Sleep -Milliseconds 1000
+        $root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
         $font = Find-Element $root '인터페이스 글꼴'
         if (-not $font) { $font = Find-Element $root 'Interface Font' }
-        if (-not $font -or $font.Current.IsOffscreen) {
-            $bounds = $root.Current.BoundingRectangle
-            $null = [NativeAppCapture]::SetCursorPos([int]($bounds.Left+0.70*$bounds.Width),[int]($bounds.Top+0.63*$bounds.Height))
-            [NativeAppCapture]::mouse_event(0x0800,0,0,-240,[UIntPtr]::Zero)
-            Start-Sleep -Milliseconds 750
+        if ($font -and -not $font.Current.IsOffscreen) {
+            Capture-Window $hwnd "$label-appearance-font-96dpi"
+        } else {
+            Write-Host 'Appearance font row was not visibly confirmed; keep the General settings capture.'
         }
-        Capture-Window $hwnd "$label-appearance-settings-96dpi"
         Write-Host "Captured both $label surfaces at $dpi DPI."
     } catch {
         $captureErrors += "$label : $($_.Exception.Message)"

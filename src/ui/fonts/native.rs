@@ -29,7 +29,9 @@ pub(crate) fn static_label(
     let response = ui.label(text);
     #[cfg(all(windows, target_env = "msvc"))]
     if !response.is_pointer_button_down_on() && !response.has_focus() {
-        windows::finish(ui, position, true);
+        // A settings card is part of an independently composed modal.
+        // Only the file list supplies a confirmed opaque backing for RGB.
+        windows::finish(ui, position, false);
     }
     response
 }

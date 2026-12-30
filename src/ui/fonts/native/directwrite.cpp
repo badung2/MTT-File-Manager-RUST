@@ -253,7 +253,17 @@ extern "C" TextBitmap mtt_native_text_render(const wchar_t* text, UINT len, floa
         if (FAILED(bitmap->CopyPixels(nullptr, w*4, bytes, data.get()))) return {};
         for (UINT i = 0; i < bytes; i+=4) {
             std::swap(data[i], data[i+2]);
-            if (opaque) data[i+3] = 255;
+            if (opaque) {
+                // ClearType needs an opaque raster target internally, but
+                // its unchanged background must not overwrite the UI layer.
+                const UINT rgb = (static_cast<UINT>(data[i]) << 16)
+                    | (static_cast<UINT>(data[i+1]) << 8) | data[i+2];
+                if (rgb == bg) {
+                    data[i] = data[i+1] = data[i+2] = data[i+3] = 0;
+                } else {
+                    data[i+3] = 255;
+                }
+            }
         }
         return {data.release(), w, h, pad, line.baseline + pad, metrics.widthIncludingTrailingWhitespace};
     } catch (...) {
