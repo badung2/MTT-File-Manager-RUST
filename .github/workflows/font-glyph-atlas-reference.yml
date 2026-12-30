@@ -1,0 +1,40 @@
+name: Windows mixed Korean grayscale and English ClearType
+on:
+  push:
+    branches: [font-glyph-atlas-reference]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: tools/glyph-atlas-reference
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Capture opaque DirectWrite ClearType and grayscale outputs
+        run: |
+          $fonts = Join-Path $env:WINDIR 'Fonts'
+          if (-not (Test-Path (Join-Path $fonts 'malgun.ttf'))) {
+            Add-WindowsCapability -Online -Name 'Language.Fonts.Kore~~~und-KORE~0.0.1.0'
+          }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio C++ toolchain was not found' }
+          $devcmd = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          $command = 'call "{0}" -no_logo -arch=x64 -host_arch=x64 && cl.exe /nologo /EHsc /std:c++17 /utf-8 /O2 reference.cpp /Fe:font-rgb-probe.exe /link dwrite.lib d2d1.lib Windowscodecs.lib ole32.lib' -f $devcmd
+          & cmd.exe /c $command
+          if ($LASTEXITCODE) { throw "DirectWrite compiler exit code: $LASTEXITCODE" }
+          $exe = Get-Item -LiteralPath .\font-rgb-probe.exe
+          "Compiled native comparator bytes: $($exe.Length)"
+          & $exe.FullName
+          if ($LASTEXITCODE) { throw "DirectWrite comparator exit code: $LASTEXITCODE" }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: native-atlas-reference
+          path: tools/glyph-atlas-reference/out-reference
+          retention-days: 2
