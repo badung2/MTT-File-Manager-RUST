@@ -28,6 +28,13 @@ pub(crate) fn apply_text_contrast(ctx: &egui::Context) {
     });
 }
 
+// User-selected font collections still need the face index provided by fontdb.
+fn hinted_font(data: Vec<u8>, index: u32) -> egui::FontData {
+    let mut font = with_hinting(egui::FontData::from_owned(data), false);
+    font.index = index;
+    font
+}
+
 fn with_hinting(data: egui::FontData, is_segoe: bool) -> egui::FontData {
     // Preserve Segoe's designed advance widths instead of rounding the
     // spacing of each Latin glyph to full pixels at small UI sizes.
