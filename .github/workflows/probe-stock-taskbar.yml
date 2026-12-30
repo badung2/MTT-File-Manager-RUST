@@ -1,0 +1,104 @@
+name: Verify the stock Windows taskbar Task Manager entry
+on:
+  push:
+    branches: [probe/windows-taskbar-baseline]
+    paths: [.github/workflows/probe-stock-taskbar.yml]
+permissions:
+  contents: read
+jobs:
+  native-entry:
+    runs-on: windows-11-arm
+    timeout-minutes: 4
+    steps:
+      - name: Observe the real stock shell entry without changing settings
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Disposable Windows runner only' }
+          Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms
+          Add-Type @'
+          using System;
+          using System.Threading;
+          using System.Runtime.InteropServices;
+          public static class StockTaskbarProbe {
+              [StructLayout(LayoutKind.Sequential)] public struct Rect { public int L,T,R,B; }
+              [StructLayout(LayoutKind.Sequential)] public struct Point { public int X,Y; }
+              [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls,string name);
+              [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+              [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h,out Rect r);
+              [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+              [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point p);
+              [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h,uint f);
+              [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
+              [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint x,uint y,int d,UIntPtr e);
+              public static bool IsTaskbarPoint(IntPtr tray,int x,int y) {
+                  return GetAncestor(WindowFromPoint(new Point{X=x,Y=y}),2)==tray;
+              }
+              public static void Click(int x,int y,bool right) {
+                  if(!SetCursorPos(x,y)) throw new InvalidOperationException("Cursor move failed");
+                  Thread.Sleep(100);
+                  mouse_event(right?8u:2u,0,0,0,UIntPtr.Zero);
+                  Thread.Sleep(100);
+                  mouse_event(right?16u:4u,0,0,0,UIntPtr.Zero);
+                  Thread.Sleep(300);
+              }
+          }
+          '@
+          $null=[StockTaskbarProbe]::SetThreadDpiAwarenessContext([IntPtr](-4))
+          $os=Get-CimInstance Win32_OperatingSystem
+          Write-Host "Windows image $($os.Caption) build $($os.BuildNumber), runner arch $env:RUNNER_ARCH"
+          $key='HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe'
+          $before=Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
+          if ($before -and $before.PSObject.Properties['Debugger']) {
+              throw 'Expected stock Task Manager. Existing debugger entry will not be changed.'
+          }
+          if (Get-Process -Name Taskmgr -ErrorAction SilentlyContinue) {
+              throw 'Expected no existing Task Manager process on this disposable runner.'
+          }
+          $tray=[StockTaskbarProbe]::FindWindow('Shell_TrayWnd',$null)
+          if ($tray -eq [IntPtr]::Zero -or -not [StockTaskbarProbe]::IsWindowVisible($tray)) {
+              throw 'The hosted runner has no visible desktop taskbar.'
+          }
+          $r=New-Object StockTaskbarProbe+Rect
+          if (-not [StockTaskbarProbe]::GetWindowRect($tray,[ref]$r)) { throw 'Cannot read taskbar bounds' }
+          Write-Host "Taskbar visible, bounds $($r.L),$($r.T),$($r.R),$($r.B)"
+          $root=[Windows.Automation.AutomationElement]::RootElement
+          $criterion=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'Task Manager')
+          $menu=$null
+          foreach($portion in @(0.81,0.76,0.70,0.86)) {
+              $x=[int]($r.L+($r.R-$r.L)*$portion)
+              $y=[int](($r.T+$r.B)/2)
+              if (-not [StockTaskbarProbe]::IsTaskbarPoint($tray,$x,$y)) { continue }
+              [StockTaskbarProbe]::Click($x,$y,$true)
+              for($i=0;$i -lt 8 -and -not $menu;$i++) {
+                  Start-Sleep -Milliseconds 220
+                  foreach($item in $root.FindAll([Windows.Automation.TreeScope]::Descendants,$criterion)) {
+                      try {
+                          if ($item.Current.IsOffscreen -or -not $item.Current.IsEnabled) { continue }
+                          $p=Get-Process -Id $item.Current.ProcessId -ErrorAction SilentlyContinue
+                          if (-not $p -or $p.ProcessName -notin @('explorer','ShellExperienceHost','StartMenuExperienceHost')) { continue }
+                          $b=$item.Current.BoundingRectangle
+                          if ($b.Width -lt 15 -or $b.Height -lt 10 -or $b.Bottom -gt $r.B -or [Math]::Abs(($b.Left+$b.Width/2)-$x) -gt 350) { continue }
+                          $menu=$b
+                          break
+                      } catch { }
+                  }
+              }
+              if($menu){ break }
+              [Windows.Forms.SendKeys]::SendWait('{ESC}')
+          }
+          if (-not $menu) { throw 'The stock Task Manager item could not be located in the actual taskbar right-click menu. No registry was written.' }
+          Write-Host 'PASS actual shell-owned Task Manager context-menu item found.'
+          [StockTaskbarProbe]::Click([int]($menu.Left+$menu.Width/2),[int]($menu.Top+$menu.Height/2),$false)
+          $proc=$null
+          for($i=0;$i -lt 40 -and -not $proc;$i++){
+              Start-Sleep -Milliseconds 250
+              $proc=Get-Process -Name Taskmgr -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
+          }
+          if(-not $proc){ throw 'The actual taskbar selection produced no visible Task Manager process.' }
+          if($proc.Path -ine (Join-Path $env:WINDIR 'System32\Taskmgr.exe')){
+              throw "Unexpected image path: $($proc.Path)"
+          }
+          $after=Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
+          if($after -and $after.PSObject.Properties['Debugger']){ throw 'Unexpected debugger configuration had appeared' }
+          Write-Host "PASS taskbar item launched stock $($proc.Path) with a visible window. No registry written."
