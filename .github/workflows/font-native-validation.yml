@@ -1,7 +1,7 @@
 name: Validate native font rendering integration
 on:
   push:
-    branches: [font-native-integration]
+    branches: [font-native-integration, font-native-delivery]
 permissions:
   contents: read
 jobs:

@@ -196,6 +196,19 @@ pub(super) fn begin(ui: &egui::Ui, available_width: Option<f32>) -> Option<Posit
     Some(Position { shape, available_width, scale })
 }
 
+// Only switch the scripts this renderer was tuned for. Other names retain the
+// existing font fallback (especially language-specific Japanese/Chinese Han).
+fn supported_text(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 1024
+        && text.chars().all(|ch| {
+            matches!(ch as u32,
+                0x0020..=0x007E | 0x00A0..=0x024F | 0x0300..=0x036F |
+                0x1100..=0x11FF | 0x2010..=0x2027 | 0x3130..=0x318F |
+                0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xFFA0..=0xFFDC)
+        })
+}
+
 pub(super) fn finish(ui: &egui::Ui, position: Option<Position>, uniform_backing: bool) {
     let Some(position) = position else { return };
     let ctx = ui.ctx();
@@ -234,7 +247,7 @@ pub(super) fn finish(ui: &egui::Ui, position: Option<Position>, uniform_backing:
     }
     let Some(glyph) = row.glyphs.first() else { return };
     let original = galley.text();
-    if original.is_empty() || original.len() > 1024 || original.chars().any(|ch| ch.is_control() || ch as u32 > 0xFFFF) {
+    if !supported_text(original) {
         return;
     }
     let foreground = paint.override_text_color.unwrap_or(
@@ -365,6 +378,16 @@ mod tests {
             if matches!(mesh.texture_id, egui::TextureId::Managed(id) if id > 0))));
         assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape, Shape::Text(text)
             if text.galley.text() == "Nexon…문서.txt")));
+    }
+
+    #[test]
+    fn other_writing_systems_keep_the_existing_fallback() {
+        assert!(supported_text("Nexon…한글 ㅣ-2026.txt"));
+        assert!(supported_text("Épée Windows에"));
+        assert!(!supported_text("汉字かな.docx"));
+        assert!(!supported_text("日本語（한국어）"));
+        assert!(!supported_text("한글🚀.txt"));
+        assert!(!supported_text("한글\t.txt"));
     }
 
     #[test]
