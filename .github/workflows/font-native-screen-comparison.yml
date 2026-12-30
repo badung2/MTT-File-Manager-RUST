@@ -1,0 +1,45 @@
+name: Capture both verified MTT builds on Windows 11 at 100 percent
+on:
+  push:
+    branches: [font-native-screen-comparison]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: 18224400168
+          run-id: 52700853710
+          github-token: ${{ github.token }}
+          path: native-app-baseline
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: 18233829674
+          run-id: 52732715460
+          github-token: ${{ github.token }}
+          path: native-app-hybrid
+      - name: Capture both actual x64 applications using the same fixture
+        run: |
+          $fonts = Join-Path $env:WINDIR 'Fonts'
+          if (-not (Test-Path (Join-Path $fonts 'malgun.ttf'))) {
+            Add-WindowsCapability -Online -Name 'Language.Fonts.Kore~~~und-KORE~0.0.1.0'
+          }
+          powershell.exe -NoProfile -Sta -File tools/native-font-check/capture-mtt.ps1 -Baseline native-app-baseline -Candidate native-app-hybrid
+          if ($LASTEXITCODE) { throw "MTT screenshot harness exit code: $LASTEXITCODE" }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: MTT-before-after-actual-Windows-11-100percent
+          path: native-ui-captures/
+          if-no-files-found: error
+          retention-days: 7
