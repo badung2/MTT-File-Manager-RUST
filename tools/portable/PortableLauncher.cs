@@ -349,24 +349,23 @@ internal static class PortableLauncher
         string explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
         if (!File.Exists(explorer)) throw new IOException("Windows Explorer icon source not found.");
         string destination = Path.ChangeExtension(launcher, ".lnk");
-        // Reserve the name without replacing an existing shortcut.
-        using (new FileStream(destination, FileMode.CreateNew)) { }
+        string temporary = Path.Combine(directory, ".mtt-" + Guid.NewGuid().ToString("N") + ".lnk");
         try
         {
             dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
-            dynamic link = shell.CreateShortcut(destination);
+            dynamic link = shell.CreateShortcut(temporary);
             link.TargetPath = launcher;
             link.WorkingDirectory = directory;
             link.Description = "MTT File Manager (Portable)";
             link.IconLocation = explorer + ",0";
             link.Save();
-            if (new FileInfo(destination).Length == 0)
+            if (new FileInfo(temporary).Length == 0)
                 throw new IOException("Windows did not save the shortcut.");
+            File.Move(temporary, destination); // Same-directory publish, never overwrite.
         }
-        catch
+        finally
         {
-            File.Delete(destination);
-            throw;
+            if (File.Exists(temporary)) File.Delete(temporary);
         }
     }
 

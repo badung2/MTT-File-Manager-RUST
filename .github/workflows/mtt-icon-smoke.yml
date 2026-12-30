@@ -23,7 +23,7 @@ jobs:
         run: |
           $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
           $exe = Join-Path $env:RUNNER_TEMP 'MTT 한글 Portable.exe'
-          & $csc '/nologo' '/target:winexe' '/platform:x64' '/warnaserror+' '/reference:System.Windows.Forms.dll' '/reference:Microsoft.CSharp.dll' "/out:$exe" tools/portable/PortableLauncher.cs
+          & $csc '/nologo' '/target:winexe' '/platform:x64' '/warnaserror+' '/reference:System.Windows.Forms.dll' '/reference:Microsoft.CSharp.dll' "/out:$exe" (Join-Path $env:GITHUB_WORKSPACE 'tools\portable\PortableLauncher.cs')
           if ($LASTEXITCODE) { throw "Portable launcher compile failed: $LASTEXITCODE" }
           $linkPath = [IO.Path]::ChangeExtension($exe,'.lnk')
           if (Test-Path -LiteralPath $linkPath) { throw 'Shortcut unexpectedly exists before opt-in' }

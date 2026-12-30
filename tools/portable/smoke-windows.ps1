@@ -83,6 +83,68 @@ try {
 $repaired = Verify-Only 0
 Write-Host ('Restored valid fixture verified: {0:N3}s' -f $repaired)
 if ($LaunchApp) {
+    Add-Type -AssemblyName System.Drawing
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class MttWindowIcons
+{
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("user32.dll")] public static extern int GetSystemMetricsForDpi(int metric, uint dpi);
+    [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr icon);
+    [DllImport("user32.dll", EntryPoint="SendMessageW")]
+    public static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr kind, IntPtr dpi);
+    [DllImport("shell32.dll", EntryPoint="SHDefExtractIconW", CharSet=CharSet.Unicode)]
+    public static extern int Extract(string path, int index, uint flags, out IntPtr big, out IntPtr small, uint sizes);
+}
+'@
+
+    function Assert-ExplorerWindowIcons([IntPtr]$window) {
+        $dpi = [uint32][Math]::Max(96, [int][MttWindowIcons]::GetDpiForWindow($window))
+        $sizes = [uint32]([MttWindowIcons]::GetSystemMetricsForDpi(11, $dpi) -bor
+            ([MttWindowIcons]::GetSystemMetricsForDpi(49, $dpi) -shl 16))
+        $localBig = [IntPtr]::Zero
+        $localSmall = [IntPtr]::Zero
+        try {
+            $explorer = Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe'
+            $hr = [MttWindowIcons]::Extract($explorer, 0, 0, [ref]$localBig, [ref]$localSmall, $sizes)
+            if ($hr -ne 0 -or $localBig -eq [IntPtr]::Zero -or $localSmall -eq [IntPtr]::Zero) {
+                throw 'Could not load both local Explorer icon sizes'
+            }
+            for ($kind = 0; $kind -le 1; $kind++) {
+                $native = if ($kind -eq 0) { $localSmall } else { $localBig }
+                $live = [MttWindowIcons]::SendMessage($window, 0x7F, [IntPtr]$kind, [IntPtr]$dpi)
+                if ($live -eq [IntPtr]::Zero) { throw "Missing MTT window icon kind $kind" }
+                $a = $b = $wrappedA = $wrappedB = $null
+                try {
+                    $wrappedA = [System.Drawing.Icon]::FromHandle($live)
+                    $wrappedB = [System.Drawing.Icon]::FromHandle($native)
+                    $a = $wrappedA.ToBitmap()
+                    $b = $wrappedB.ToBitmap()
+                    if ($a.Size -ne $b.Size) { throw "MTT window icon size differs, kind $kind" }
+                    for ($y = 0; $y -lt $a.Height; $y++) {
+                        for ($x = 0; $x -lt $a.Width; $x++) {
+                            if ($a.GetPixel($x, $y).ToArgb() -ne $b.GetPixel($x, $y).ToArgb()) {
+                                throw "MTT native icon differs from local Explorer, kind $kind at $x,$y"
+                            }
+                        }
+                    }
+                    Write-Host "MTT live window icon kind $kind, $($a.Width)x$($a.Height): pixel-exact local Explorer match."
+                } finally {
+                    foreach ($object in @($a, $b, $wrappedA, $wrappedB)) {
+                        if ($null -ne $object) { $object.Dispose() }
+                    }
+                }
+            }
+        } finally {
+            if ($localBig -ne [IntPtr]::Zero) { $null = [MttWindowIcons]::DestroyIcon($localBig) }
+            if ($localSmall -ne [IntPtr]::Zero -and $localSmall -ne $localBig) {
+                $null = [MttWindowIcons]::DestroyIcon($localSmall)
+            }
+        }
+    }
+
     $originalIds = @((Get-Process mtt-file-manager -ErrorAction SilentlyContinue).Id)
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $proc = Start-Process -FilePath $launcher -PassThru
@@ -98,6 +160,7 @@ if ($LaunchApp) {
         }
         if (-not $app) { throw 'MTT main window did not appear in 30s' }
         Write-Host ('MTT actual process/window: {0:N3}s, PID {1}' -f $watch.Elapsed.TotalSeconds,$app.Id)
+        Assert-ExplorerWindowIcons $app.MainWindowHandle
         # A benign write-open of a verified notice must fail while the app runs.
         # Never alter the notice if this check fails.
         $writeBlocked = $false
