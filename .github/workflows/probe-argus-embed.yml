@@ -1,0 +1,38 @@
+name: Isolated Argus HWND probe
+on:
+  push:
+    branches: [probe/argus-embed]
+    paths: [.github/workflows/probe-argus-embed.yml, .github/probes/argus-embed.ps1]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/probe/argus-embed'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            mode: matched
+          - os: windows-11-arm
+            mode: matched
+          - os: windows-11-arm
+            mode: mixed
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Try original Argus in a synthetic Win32 host
+        shell: powershell
+        run: ./.github/probes/argus-embed.ps1 -Mode ${{ matrix.mode }}
+      - name: Upload only cropped synthetic-run window screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: probe-${{ matrix.os }}-${{ matrix.mode }}
+          path: ${{ runner.temp }}/argus-artifacts-${{ matrix.mode }}/*.png
+          if-no-files-found: ignore
+          retention-days: 1
