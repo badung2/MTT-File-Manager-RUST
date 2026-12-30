@@ -41,14 +41,21 @@ static void bmp(const std::filesystem::path& file, UINT width, UINT height, cons
 }
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+    std::puts("Starting the native RGB comparator");
     check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "COM init");
+    std::puts("COM ready");
     ComPtr<IWICImagingFactory> wic;
     check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(wic.GetAddressOf())), "WIC factory");
+    std::puts("WIC factory ready");
     ComPtr<ID2D1Factory> d2d;
     check(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d.GetAddressOf()), "D2D factory");
+    std::puts("Direct2D factory ready");
     ComPtr<IDWriteFactory> dwrite;
     check(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
         reinterpret_cast<IUnknown**>(dwrite.GetAddressOf())), "DirectWrite factory");
+    std::puts("DirectWrite factory ready");
     ComPtr<IDWriteRenderingParams> sys;
     check(dwrite->CreateRenderingParams(sys.GetAddressOf()), "System rendering params");
     std::printf("System geometry=%d level=%.3f gamma=%.3f contrast=%.3f\n",
@@ -80,6 +87,7 @@ int main() {
             Mode{"dark-rgb", D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, DWRITE_PIXEL_GEOMETRY_RGB, true},
             Mode{"dark-gray", D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, DWRITE_PIXEL_GEOMETRY_FLAT, true},
         }) {
+            std::printf("Comparing %s at DPI scale %.2f\n", mode.label, scale);
             ComPtr<IWICBitmap> bitmap;
             check(wic->CreateBitmap(width, height, GUID_WICPixelFormat32bppBGR, WICBitmapCacheOnLoad, bitmap.GetAddressOf()), "Opaque WIC bitmap");
             ComPtr<ID2D1RenderTarget> target;
