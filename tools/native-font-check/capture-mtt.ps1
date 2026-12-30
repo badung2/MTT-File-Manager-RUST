@@ -19,6 +19,11 @@ public static class NativeAppCapture {
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
     [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr hwnd, ref Point point);
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("dwmapi.dll")] public static extern int DwmFlush();
+    public static bool PostAppMove(IntPtr hwnd, int clientX, int clientY) {
+        return PostMessage(hwnd,0x0200,IntPtr.Zero,new IntPtr((clientY << 16) | (clientX & 0xffff)));
+    }
+
     public static bool PostAppClick(IntPtr hwnd, int x, int y) {
         var pt = new Point { X=x, Y=y };
         if (!ScreenToClient(hwnd,ref pt) || pt.X < 0 || pt.Y < 0) return false;
@@ -128,6 +133,14 @@ $ws = New-Object -ComObject WScript.Shell
 
 function Capture-Window {
     param([IntPtr]$Handle,[string]$Name)
+    # Accessibility state can be committed before the WGPU swapchain presents
+    # the corresponding frame. Nudge this verified app HWND, wait for repaint
+    # and DWM composition, and only then take the actual pixels.
+    $null = [NativeAppCapture]::PostAppMove($Handle,8,40)
+    Start-Sleep -Milliseconds 800
+    $null = [NativeAppCapture]::PostAppMove($Handle,9,41)
+    Start-Sleep -Milliseconds 1400
+    $null = [NativeAppCapture]::DwmFlush()
     $rect = New-Object NativeAppCapture+Rect
     if (-not [NativeAppCapture]::GetWindowRect($Handle,[ref]$rect)) { throw 'Missing app bounds.' }
     $width = $rect.Right - $rect.Left
