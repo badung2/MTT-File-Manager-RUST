@@ -1,0 +1,82 @@
+param(
+    [Parameter(Mandatory=$true)][string]$Launcher,
+    [Parameter(Mandatory=$true)][string]$Manifest,
+    [switch]$LaunchApp
+)
+$ErrorActionPreference = 'Stop'
+$launcher = (Resolve-Path -LiteralPath $Launcher).Path
+$manifestLines = @(Get-Content -LiteralPath $Manifest)
+$archiveHash = $manifestLines[1].Split("`t")[0]
+$cacheRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MTT-File-Manager-Portable'
+$cache = Join-Path $cacheRoot ('app-' + $archiveHash)
+if (Test-Path -LiteralPath $cache) { throw 'Smoke test requires untouched payload cache' }
+
+function Verify-Only([int]$Expected) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $proc = Start-Process -FilePath $launcher -ArgumentList '--portable-verify-only' -PassThru
+    if (-not $proc.WaitForExit(240000)) { Stop-Process -Id $proc.Id -Force; throw 'Verifier timed out' }
+    $watch.Stop()
+    if ($proc.ExitCode -ne $Expected) { throw "Verifier exit $($proc.ExitCode) != $Expected" }
+    $watch.Elapsed.TotalSeconds
+}
+$cold = Verify-Only 0
+$warm = Verify-Only 0
+Write-Host ('Cold extract+verify: {0:N3}s; cached verify: {1:N3}s' -f $cold,$warm)
+$expectedCount = $manifestLines.Count - 2
+$actualCount = @(Get-ChildItem -LiteralPath $cache -Recurse -File -Force).Count
+if ($expectedCount -ne $actualCount) { throw 'Cache file count mismatch' }
+foreach ($line in $manifestLines[2..($manifestLines.Count-1)]) {
+    $digest,$size,$relative = $line.Split("`t",3)
+    $path = Join-Path $cache ($relative.Replace('/','\'))
+    if ((Get-Item -LiteralPath $path).Length -ne [long]$size) { throw "Size mismatch: $relative" }
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $digest) { throw "Hash mismatch: $relative" }
+}
+Write-Host "All $actualCount manifest files hash-verified."
+$license = Join-Path $cache 'NOTICE'
+$original = [IO.File]::ReadAllBytes($license)
+try {
+    [IO.File]::AppendAllText($license,'tamper')
+    $tamper = Verify-Only 1
+    Write-Host ('Tampered notice rejected: {0:N3}s' -f $tamper)
+} finally { [IO.File]::WriteAllBytes($license,$original) }
+$unexpected = Join-Path $cache 'untrusted-extra.txt'
+try {
+    Set-Content -LiteralPath $unexpected -Value 'fixture'
+    $extra = Verify-Only 1
+    Write-Host ('Unexpected cached file rejected: {0:N3}s' -f $extra)
+} finally { Remove-Item -LiteralPath $unexpected -Force }
+# Verify a directory reparse point is rejected, not followed.
+$junction = Join-Path $cache 'untrusted-junction'
+try {
+    $null = New-Item -ItemType Junction -Path $junction -Target $env:TEMP
+    $reparse = Verify-Only 1
+    Write-Host ('Cache reparse point rejected: {0:N3}s' -f $reparse)
+} finally {
+    if ([IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
+}
+$repaired = Verify-Only 0
+Write-Host ('Restored valid fixture verified: {0:N3}s' -f $repaired)
+if ($LaunchApp) {
+    $originalIds = @((Get-Process mtt-file-manager -ErrorAction SilentlyContinue).Id)
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $proc = Start-Process -FilePath $launcher -PassThru
+    $app = $null
+    try {
+        while ($watch.Elapsed.TotalSeconds -lt 30) {
+            if ($proc.HasExited) { throw "Launcher exited prematurely: $($proc.ExitCode)" }
+            $app = Get-Process mtt-file-manager -ErrorAction SilentlyContinue | Where-Object {
+                $_.Id -notin $originalIds -and $_.Path -eq (Join-Path $cache 'mtt-file-manager.exe') -and $_.MainWindowHandle -ne 0
+            } | Select-Object -First 1
+            if ($app) { break }
+            Start-Sleep -Milliseconds 250
+        }
+        if (-not $app) { throw 'MTT main window did not appear in 30s' }
+        Write-Host ('MTT actual process/window: {0:N3}s, PID {1}' -f $watch.Elapsed.TotalSeconds,$app.Id)
+    } finally {
+        if ($app -and -not $app.HasExited) {
+            $null = $app.CloseMainWindow()
+            if (-not $app.WaitForExit(10000)) { Stop-Process -Id $app.Id -Force }
+        }
+        if (-not $proc.WaitForExit(10000)) { Stop-Process -Id $proc.Id -Force }
+    }
+}

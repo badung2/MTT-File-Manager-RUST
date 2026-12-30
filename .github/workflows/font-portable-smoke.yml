@@ -1,0 +1,32 @@
+name: Verify Windows x64 single-file XZ portable launcher
+on:
+  push:
+    branches: [font-portable-smoke]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  portable:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: 18224400168
+          run-id: 52700853710
+          github-token: ${{ github.token }}
+          path: native-app-baseline
+      - name: Create an actual XZ-compressed executable
+        run: |
+          $matches = @(Get-ChildItem -LiteralPath native-app-baseline -Recurse -Filter 'mtt-file-manager.exe' -File)
+          if ($matches.Count -ne 1) { throw 'Expected one baseline executable.' }
+          ./tools/portable/build-windows.ps1 -ReleaseDirectory $matches[0].Directory.FullName -OutputDirectory portable-build -Icon appicon.ico
+      - name: Verify extraction, intact cache, and actual startup
+        run: |
+          ./tools/portable/smoke-windows.ps1 -Launcher portable-build/MTT-File-Manager-KR-Portable-x64.exe -Manifest portable-build/build-input/payload.manifest -LaunchApp
