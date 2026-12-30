@@ -1,0 +1,95 @@
+name: Package verified MTT candidate without Cargo
+on:
+  push:
+    branches: [probe/mtt-argus-artifact]
+    paths: [.github/workflows/package-verified-mtt-candidate.yml]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  native-portable:
+    name: Package and smoke-test the single-file XZ executable
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: MTT-File-Manager-KR-windows-x64
+          github-token: ${{ github.token }}
+          run-id: 52797541605
+          path: native-app-hybrid
+      - name: Build and verify the self-extracting executable
+        run: |
+          $matches = @(Get-ChildItem -LiteralPath native-app-hybrid -Recurse -Filter 'mtt-file-manager.exe' -File)
+          if ($matches.Count -ne 1) { throw 'Expected one built executable.' }
+          if (Get-ChildItem $matches[0].Directory.FullName -Recurse -Filter 'argus*.exe') { throw 'Unexpected Argus redistribution' }
+          Write-Host "Input MTT SHA-256 $((Get-FileHash $matches[0].FullName).Hash)"
+          ./tools/portable/build-windows.ps1 -ReleaseDirectory $matches[0].Directory.FullName -OutputDirectory portable-build -Icon appicon.ico
+          ./tools/portable/smoke-windows.ps1 -Launcher portable-build/MTT-File-Manager-KR-Portable-x64.exe -Manifest portable-build/build-input/payload.manifest -LaunchApp
+      - name: Verify XZ candidate package hash
+        run: |
+          $exe = 'portable-build/MTT-File-Manager-KR-Portable-x64.exe'
+          $line = "$((Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant())  $(Split-Path $exe -Leaf)"
+          Write-Host $line
+          Set-Content -LiteralPath portable-build/SHA256SUMS.txt -Value $line -Encoding ascii
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: MTT-File-Manager-KR-Argus-Candidate-Portable-XZ-x64
+          path: |
+            portable-build/MTT-File-Manager-KR-Portable-x64.exe
+            portable-build/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+
+
+  installer-proof:
+    name: Package and verify installed indexing service
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      -
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: MTT-File-Manager-KR-windows-x64
+          github-token: ${{ github.token }}
+          run-id: 52797541605
+          path: tested-release
+      - name: Build setup from the same release and verify lifecycle
+        run: |
+          $matches = @(Get-ChildItem -LiteralPath tested-release -Recurse -Filter mtt-file-manager.exe -File)
+          if ($matches.Count -ne 1) { throw 'Expected exactly one release executable' }
+          foreach ($script in @('installer/search_service_guard.ps1','installer/package-release.ps1','installer/tests/smoke-installed.ps1','installer/tests/search-installed-ui.ps1')) {
+            $tokens = $null; $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script),[ref]$tokens,[ref]$errors)
+            if ($errors.Count) { throw "$script syntax errors: $($errors | Out-String)" }
+          }
+          if (Get-ChildItem $matches[0].Directory.FullName -Recurse -Filter 'argus*.exe') { throw 'Unexpected Argus redistribution' }
+          Write-Host "Input MTT SHA-256 $((Get-FileHash $matches[0].FullName).Hash)"
+          ./installer/tests/test_index_cache.ps1
+          ./installer/package-release.ps1 -ReleaseDirectory $matches[0].Directory.FullName -OutputDirectory installer-output
+          powershell.exe -NoProfile -Sta -File installer/tests/smoke-installed.ps1 -Installer installer-output/MTT-File-Manager-KR-Setup-x64.exe -ReleaseDirectory $matches[0].Directory.FullName -DisposableCi
+          if ($LASTEXITCODE) { throw 'Installer lifecycle test failed' }
+      - name: Verify installer candidate package hash
+        run: |
+          $exe = 'installer-output/MTT-File-Manager-KR-Setup-x64.exe'
+          $line = "$((Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant())  $(Split-Path $exe -Leaf)"
+          Write-Host $line
+          Set-Content -LiteralPath installer-output/SHA256SUMS.txt -Value $line -Encoding ascii
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: MTT-File-Manager-KR-Argus-Candidate-Setup-x64
+          path: |
+            installer-output/MTT-File-Manager-KR-Setup-x64.exe
+            installer-output/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+
