@@ -11,6 +11,24 @@ $cacheRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'M
 $cache = Join-Path $cacheRoot ('app-' + $archiveHash)
 if (Test-Path -LiteralPath $cache) { throw 'Smoke test requires untouched payload cache' }
 
+$linkPath = [IO.Path]::ChangeExtension($launcher, '.lnk')
+if (Test-Path -LiteralPath $linkPath) { throw 'Smoke test requires no preexisting shortcut' }
+$shortcutProcess = Start-Process -FilePath $launcher -ArgumentList '--create-shortcut' -PassThru
+if (-not $shortcutProcess.WaitForExit(15000)) {
+    Stop-Process -Id $shortcutProcess.Id -Force
+    throw 'Portable shortcut creator timed out'
+}
+if ($shortcutProcess.ExitCode -ne 0) { throw "Portable shortcut creator exit $($shortcutProcess.ExitCode)" }
+$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($linkPath)
+$expectedIcon = (Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe') + ',0'
+if ($shortcut.TargetPath -ne $launcher -or $shortcut.WorkingDirectory -ne (Split-Path -Parent $launcher) -or
+    $shortcut.IconLocation.Replace(', ', ',') -ne $expectedIcon) {
+    throw "Incorrect shortcut: $($shortcut.TargetPath) / $($shortcut.IconLocation)"
+}
+if (Test-Path -LiteralPath $cache) { throw 'Shortcut creation unexpectedly extracted the app' }
+Remove-Item -LiteralPath $linkPath
+Write-Host 'Opt-in shortcut targets the portable launcher and uses the installed Explorer icon.'
+
 function Verify-Only([int]$Expected) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $stderr = Join-Path $env:TEMP ('mtt-portable-verify-' + [Guid]::NewGuid().ToString('N') + '.txt')

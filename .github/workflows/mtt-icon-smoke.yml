@@ -1,0 +1,44 @@
+name: Validate local Windows Explorer app icon
+on:
+  push:
+    branches: [mtt-native-app-icon]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  icon:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Verify the native icon pair on a real window
+        shell: pwsh
+        run: |
+          cargo run --manifest-path tools/windows-icon-check/Cargo.toml
+          if ($LASTEXITCODE) { throw "Native window icon probe failed: $LASTEXITCODE" }
+      - name: Verify opt-in portable shortcut
+        shell: pwsh
+        run: |
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          $exe = Join-Path $env:RUNNER_TEMP 'MTT 한글 Portable.exe'
+          & $csc '/nologo' '/target:winexe' '/platform:x64' '/warnaserror+' '/reference:System.Windows.Forms.dll' '/reference:Microsoft.CSharp.dll' "/out:$exe" tools/portable/PortableLauncher.cs
+          if ($LASTEXITCODE) { throw "Portable launcher compile failed: $LASTEXITCODE" }
+          $linkPath = [IO.Path]::ChangeExtension($exe,'.lnk')
+          if (Test-Path -LiteralPath $linkPath) { throw 'Shortcut unexpectedly exists before opt-in' }
+          $p = Start-Process -FilePath $exe -ArgumentList '--create-shortcut' -PassThru
+          if (-not $p.WaitForExit(15000)) {
+            Stop-Process -Id $p.Id -Force
+            throw 'Shortcut creator timed out'
+          }
+          if ($p.ExitCode -ne 0) { throw "Shortcut creator failed: $($p.ExitCode)" }
+          $link = (New-Object -ComObject WScript.Shell).CreateShortcut($linkPath)
+          if ($link.TargetPath -ne $exe -or $link.WorkingDirectory -ne $env:RUNNER_TEMP -or
+              $link.IconLocation.Replace(', ', ',') -ne (Join-Path $env:WINDIR 'explorer.exe,0')) {
+            throw "Link did not retain native icon path or portable target: $($link.IconLocation)"
+          }
+          if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'MTT-File-Manager-Portable')) {
+            throw 'Opt-in shortcut mode unexpectedly extracted application data'
+          }
+          Write-Host 'Windows shortcut verified, including Unicode target name and local Explorer icon.'

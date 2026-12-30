@@ -5,7 +5,7 @@
 이 저장소는 [MTTamurex와 기여자들의 MTT File Manager](https://github.com/MTTamurex/MTT-File-Manager-RUST)를 바탕으로 한 비공식 포크입니다. Microsoft 또는 Windows 파일 탐색기의 공식 제품이 아닙니다.
 
 - **한국어:** 설정의 일반 탭에서 `한국어`를 선택할 수 있습니다. 저장된 언어 및 설치 시 지정한 언어가 없는 경우, Windows 표시 언어가 한국어이면 자동 선택됩니다.
-- **아이콘:** 기본 폴더 아이콘은 실행 중 Windows Shell에서 가져옵니다. 메인 창, 알림 영역 아이콘과 설치형 바로가기는 해당 PC의 `explorer.exe` 아이콘을 참조합니다. 앱 이름, EXE 파일 자체의 MTT 아이콘, 사용자 지정 아이콘 팩은 유지됩니다.
+- **아이콘:** 기본 폴더 아이콘은 실행 중 Windows Shell에서 가져옵니다. 메인 창, 작업표시줄의 실행 중 아이콘, 알림 영역과 바로가기는 해당 PC의 `explorer.exe` 아이콘을 사용합니다. 포터블 EXE 파일 자체의 아이콘은 MTT 것으로 유지합니다. 탐색기 아이콘이 표시되는 포터블 바로가기가 필요하면 EXE가 있는 폴더의 PowerShell에서 `./MTT-File-Manager-KR-Portable-x64.exe --create-shortcut`을 한 번 실행하세요. 같은 폴더에 `.lnk`가 생깁니다. 자동으로 만들거나 기존 바로가기를 덮어쓰지 않습니다.
 - **글꼴:** 기본 비례 글꼴은 시스템에 Segoe UI Variable이 있으면 우선 사용하고, 한국어 글꼴은 맑은 고딕을 우선 사용합니다. Windows 글꼴과 아이콘을 새로 복사하거나 배포하지 않습니다. 글꼴 종류와 간격을 맞췄지만, MTT와 파일 탐색기의 글자 그리기 방식은 달라 픽셀 단위로 같지는 않습니다.
 - **테스트 빌드:** [Windows 빌드](https://github.com/badung2/MTT-File-Manager-RUST/actions)에서 성공한 실행의 결과물을 받을 수 있습니다. 이 빌드는 테스트용으로, 원본 설치 프로그램과 구분됩니다. ZIP을 별도 폴더에 풀고 `mtt-file-manager.exe`를 실행하세요. 테스트 빌드는 기본 탐색기나 Windows 서비스를 설치하지 않으며, 기존 MTT와 사용자 설정 저장소는 공유합니다. 동영상 기능을 쓰려면 [검증한 libmpv DLL](third_party_licenses/PROVENANCE.md)을 별도로 받아 실행 파일 옆에 두세요. 기존 Everything 연결과 파일 관리 기능은 변경하지 않았습니다.
 

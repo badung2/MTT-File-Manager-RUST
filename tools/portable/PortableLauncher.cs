@@ -340,13 +340,50 @@ internal static class PortableLauncher
         Directory.Delete(stage);
     }
 
+    // Opt-in only. The link launches this verified portable entry point, not
+    // the cached app, and asks Windows for its own Explorer icon at display time.
+    private static void CreateExplorerShortcut()
+    {
+        string launcher = Application.ExecutablePath;
+        string directory = Path.GetDirectoryName(launcher);
+        string explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+        if (!File.Exists(explorer)) throw new IOException("Windows Explorer icon source not found.");
+        string destination = Path.ChangeExtension(launcher, ".lnk");
+        // Reserve the name without replacing an existing shortcut.
+        using (new FileStream(destination, FileMode.CreateNew)) { }
+        try
+        {
+            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true));
+            dynamic link = shell.CreateShortcut(destination);
+            link.TargetPath = launcher;
+            link.WorkingDirectory = directory;
+            link.Description = "MTT File Manager (Portable)";
+            link.IconLocation = explorer + ",0";
+            link.Save();
+            if (new FileInfo(destination).Length == 0)
+                throw new IOException("Windows did not save the shortcut.");
+        }
+        catch
+        {
+            File.Delete(destination);
+            throw;
+        }
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
         bool verifyOnly = args.Length == 1 && args[0] == "--portable-verify-only";
+        bool createShortcut = args.Length == 1 && args[0] == "--create-shortcut";
         string root = "";
         try
         {
+            if (createShortcut)
+            {
+                CreateExplorerShortcut();
+                return 0;
+            }
+
             Manifest manifest = ReadManifest();
             string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (String.IsNullOrEmpty(local)) throw new IOException("Missing LocalAppData");
@@ -401,7 +438,10 @@ internal static class PortableLauncher
         catch (Exception ex)
         {
             // Non-interactive verifier returns a nonzero code on any failure.
-            if (verifyOnly)
+            if (createShortcut)
+                MessageBox.Show("Could not create the MTT shortcut.\r\n" + ex.Message,
+                    "MTT Portable", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            else if (verifyOnly)
                 Console.Error.WriteLine(ex.Message);
             else
                 MessageBox.Show("Portable MTT could not be started.\r\n" + ex.Message +
