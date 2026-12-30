@@ -81,6 +81,13 @@ jobs:
 
       - name: Run workspace tests
         run: |
+          # The hosted runner's default TEMP may use the RUNNER~1 alias.
+          # Shell APIs return long paths; use a long-path test root on the
+          # profile's normal filesystem so both refer to the same spelling.
+          $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+          $testTemp = (New-Item -ItemType Directory -Path (Join-Path $localAppData 'MTT-CI-Test-Temp') -Force).FullName
+          $env:TEMP = $testTemp
+          $env:TMP = $testTemp
           $debug = Join-Path $env:GITHUB_WORKSPACE 'target\debug'
           $deps = (New-Item -ItemType Directory -Path (Join-Path $debug 'deps') -Force).FullName
           Copy-Item -LiteralPath $env:MTT_TEST_MPV_DLL -Destination $debug
