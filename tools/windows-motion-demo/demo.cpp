@@ -83,14 +83,14 @@ static void paint_mock(IDXGISurface* dxgi, POINT offset) {
     ComPtr<IDWriteFactory> write;
     check(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
         reinterpret_cast<IUnknown**>(write.GetAddressOf())));
-    ComPtr<IDWriteTextFormat> normal, heading, small;
+    ComPtr<IDWriteTextFormat> normal, heading, smallText;
     auto text_format = [&](float size, DWRITE_FONT_WEIGHT weight, IDWriteTextFormat** result) {
         check(write->CreateTextFormat(L"Segoe UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL, size, L"en-US", result));
     };
     text_format(15.f, DWRITE_FONT_WEIGHT_NORMAL, normal.GetAddressOf());
     text_format(17.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, heading.GetAddressOf());
-    text_format(13.f, DWRITE_FONT_WEIGHT_NORMAL, small.GetAddressOf());
+    text_format(13.f, DWRITE_FONT_WEIGHT_NORMAL, smallText.GetAddressOf());
     ComPtr<ID2D1SolidColorBrush> brush;
     check(rt->CreateSolidColorBrush(D2D1::ColorF(0xffffff), &brush));
     const float W = static_cast<float>(g.width), H = static_cast<float>(g.height);
@@ -118,7 +118,7 @@ static void paint_mock(IDXGISurface* dxgi, POINT offset) {
     label(L"‹    ›    ↑",18,57,160,88,heading.Get(),0xe0e1e3);
     label(L"This PC  ›  Documents",181,60,W-252,91,normal.Get(),0xf2f2f3);
     rect(W-237,55,W-12,87,0x383b40);
-    label(L"Search Documents",W-225,60,W-13,90,small.Get(),0xb7b9bd);
+    label(L"Search Documents",W-225,60,W-13,90,smallText.Get(),0xb7b9bd);
     rect(0,97,W,139,0x292b2f);
     label(L"+ New     Cut     Copy     Paste     Rename     Delete    ···",20,108,W-18,137,normal.Get(),0xe3e5e7);
     rect(0,139,204,H-28,0x26282b);
@@ -131,9 +131,9 @@ static void paint_mock(IDXGISurface* dxgi, POINT offset) {
         label(side[i],38,y+2,200,y+29,normal.Get(),0xe0e1e3);
     }
     rect(204,139,W,170,0x2e3034);
-    label(L"Name",226,145,W*.60f,168,small.Get(),0xd6d7d8);
-    label(L"Type",W*.61f,145,W*.80f,168,small.Get(),0xd6d7d8);
-    label(L"Size",W*.82f,145,W-10,168,small.Get(),0xd6d7d8);
+    label(L"Name",226,145,W*.60f,168,smallText.Get(),0xd6d7d8);
+    label(L"Type",W*.61f,145,W*.80f,168,smallText.Get(),0xd6d7d8);
+    label(L"Size",W*.82f,145,W-10,168,smallText.Get(),0xd6d7d8);
     const wchar_t* names[]={L"Archive",L"Desktop",L"Projects",L"Reports",L"Opening demo.txt",L"Reference.pdf",L"Screenshot.png",L"Notes.md"};
     const wchar_t* types[]={L"File folder",L"File folder",L"File folder",L"File folder",L"Text document",L"PDF document",L"PNG image",L"Markdown"};
     const wchar_t* sizes[]={L"",L"",L"",L"",L"2 KB",L"48 KB",L"184 KB",L"1 KB"};
@@ -143,11 +143,11 @@ static void paint_mock(IDXGISurface* dxgi, POINT offset) {
         rect(225,y+5,242,y+20,i<4?0xe5b64d:0xd1d9e4);
         if(i<4)rect(225,y+2,232,y+7,0xf1c96b);
         label(names[i],253,y+1,W*.59f,y+29,normal.Get(),0xf2f2f2);
-        label(types[i],W*.61f,y+2,W*.81f,y+28,small.Get(),0xbec1c5);
-        label(sizes[i],W*.82f,y+2,W-12,y+28,small.Get(),0xbec1c5);
+        label(types[i],W*.61f,y+2,W*.81f,y+28,smallText.Get(),0xbec1c5);
+        label(sizes[i],W*.82f,y+2,W-12,y+28,smallText.Get(),0xbec1c5);
     }
     rect(0,H-28,W,H,0x202124);
-    label(L"8 items     |     This is an animation-only mock. Close X to compare again.",13,H-23,W-8,H,small.Get(),0xbfc1c7);
+    label(L"8 items     |     This is an animation-only mock. Close X to compare again.",13,H-23,W-8,H,smallText.Get(),0xbfc1c7);
     rt->PopAxisAlignedClip();
     check(rt->EndDraw());
 }
