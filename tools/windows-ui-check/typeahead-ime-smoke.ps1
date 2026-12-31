@@ -484,11 +484,20 @@ try {
     Save-Screen '13-search-after-handoff'
     Send-Key 0x1B
     Start-Sleep -Seconds 2
-    # A real click restores the file pane. Verify regular typing still works.
-    $row=Find-Visible $first
-    if (-not $row) {throw 'Expected file list after leaving search.'}
+    # The first Korean row is ALREADY selected. Clicking its name slowly can
+    # legitimately start inline rename (observed on the previous artifact run).
+    # Instead click a genuinely different visible row and check the actual
+    # editor focus before entering a file-list prefix.
+    $row=Find-Visible 'a0239.txt'
+    if (-not $row) {throw 'Expected a different visible file after leaving search.'}
     Click-Verified $row
+    Wait-Selected 'a0239.txt' '14a-file-list-focus'
     if (-not (Switch-Language 0x0409 '00000409')) {throw 'Could not restore English keyboard.'}
+    $focused=[Windows.Automation.AutomationElement]::FocusedElement
+    if ($focused -and $focused.Current.ProcessId -eq $app.Id -and
+        $focused.Current.ControlType -eq [Windows.Automation.ControlType]::Edit) {
+        throw 'File-list return did not leave the text editor; Latin prefix not sent.'
+    }
     Send-Key 0x41;Send-Key 0x42;Send-Key 0x43
     Wait-Selected $latin '14-return-to-file-prefix'
     Assert-CopyPath $latin

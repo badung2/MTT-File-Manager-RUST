@@ -1,11 +1,11 @@
-﻿param([Parameter(Mandatory=$true)][string]$Candidate)
+﻿param([Parameter(Mandatory=$true)][string]$Candidate,[switch]$DirectBoundaryDiagnostic)
 # Disposable runner only: verify real details-view header drag and persisted width.
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') {
     throw 'Run this synthetic desktop test on a disposable GitHub Actions runner.'
 }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
-Add-Type @'
+Add-Type -ReferencedAssemblies System.Drawing @'
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -109,6 +109,33 @@ public static class LocalSearchCapture {
             }
             return count>=2 ? (int)Math.Round((double)sum/count) : -1;
         } finally { ReleaseDC(IntPtr.Zero,dc); }
+    }
+    // Match the actual rendered date caption, not metadata or UIA geometry.
+    // The reference mask preserves the glyph silhouette under small subpixel
+    // positioning changes; require a strong match in the post-drag image.
+    public static int[] MatchCaption(string before,string after,int refX,int refY,int width,int height,int minX,int maxX) {
+        using(var a=new System.Drawing.Bitmap(before))
+        using(var b=new System.Drawing.Bitmap(after)) {
+            bool[,] reference=new bool[width,height]; int darkCount=0;
+            for(int i=0;i<width;i++) for(int j=0;j<height;j++) {
+                var c=a.GetPixel(refX+i,refY+j);
+                reference[i,j]=c.R<185 && c.G<185 && c.B<185;
+                if(reference[i,j]) darkCount++;
+            }
+            if(darkCount<20) return new int[]{-1,-1,0,darkCount};
+            double best=-1; int bestX=-1,bestY=-1;
+            for(int x=Math.Max(0,minX);x<=Math.Min(maxX,b.Width-width);x++) for(int y=Math.Max(0,refY-2);y<=Math.Min(refY+2,b.Height-height);y++) {
+                int hit=0,total=0;
+                for(int i=0;i<width;i++) for(int j=0;j<height;j++) {
+                    var c=b.GetPixel(x+i,y+j); bool dark=c.R<185 && c.G<185 && c.B<185;
+                    if(dark || reference[i,j]) total++;
+                    if(dark && reference[i,j]) hit++;
+                }
+                double score=total==0?0:(double)hit/total;
+                if(score>best) {best=score;bestX=x;bestY=y;}
+            }
+            return new int[]{bestX,bestY,(int)Math.Round(1000*best),darkCount};
+        }
     }
     public static bool ResizeFixtureWindow(IntPtr hwnd,int left,int top,int width,int height) {
         return SetWindowPos(hwnd,IntPtr.Zero,left,top,width,height,0x0014);
@@ -372,11 +399,11 @@ function Measure-Columns([IntPtr]$Handle,[double]$ExpectedWidth=0,[double]$Expec
     Write-Host "Actual Name/Date boundaries: x=$($first.X)/$($second.X), y=$($first.Y), origin=$($geometry.Origin)"
     [PSCustomObject]@{NameRight=$first.X;DateRight=$second.X;Y=$first.Y;Origin=$geometry.Origin}
 }
-function Drag-Boundary([IntPtr]$Handle,[int]$From,[int]$To,[int]$Y) {
+function Drag-Boundary([IntPtr]$Handle,[int]$From,[int]$To,[int]$Y,[switch]$Diagnostic) {
     Move-Real $Handle $From $Y
     Start-Sleep -Milliseconds 140
     $r=Get-WindowBounds $Handle
-    if (-not [LocalSearchCapture]::HorizontalCursor()) {
+    if (-not $Diagnostic -and -not [LocalSearchCapture]::HorizontalCursor()) {
         throw 'Pointer is not on actual header separator.'
     }
     [LocalSearchCapture]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
@@ -439,6 +466,44 @@ try {
     $instance=Open-Fixture $edited.FullName $true
     $h=$instance.Handle
     Capture-Proof $h '00-actual-fixture-before-scan'
+    if ($DirectBoundaryDiagnostic) {
+        # The previous actual capture establishes the exact separator on this
+        # disposable fixture. Compute that same boundary from the current
+        # named row and stored autofit width; click/drag it even if an OS cursor
+        # handle differs between processes. Require actual changed pixels AND
+        # the persisted minimum. This path cannot pass on predicted geometry.
+        $geometry=Header-Geometry $h
+        $width=[double](Read-Preference 'list_col_name_width')
+        if ($width -lt 180) { throw "Expected wide auto column, got $width" }
+        $r=Get-WindowBounds $h
+        $screen=[Windows.Forms.Screen]::FromHandle($h).Bounds
+        $clip=[Drawing.Rectangle]::Intersect($screen,[Drawing.Rectangle]::FromLTRB($r.Left,$r.Top,$r.Right,$r.Bottom))
+        $boundary=[int]($geometry.Origin+$width)
+        $y=[int]($geometry.Rows[0])
+        # Save the actual initial caption image with the pointer out of header.
+        Move-Real $h ($geometry.Origin+180) 340
+        Start-Sleep -Milliseconds 400
+        Capture-Proof $h '01-direct-before'
+        Write-Host "DIAGNOSTIC actual physical drag from $boundary,$y to $($geometry.Origin+60),$y; autofit width=$width"
+        Drag-Boundary $h ($boundary-1) ($geometry.Origin+60) $y -Diagnostic
+        Move-Real $h ($geometry.Origin+180) 340
+        Start-Sleep -Milliseconds 400
+        Capture-Proof $h '02-direct-after'
+        $refX=$r.Left+$boundary+6-$clip.Left
+        $refY=$r.Top+$y-10-$clip.Top
+        $expected=$r.Left+$geometry.Origin+100+6-$clip.Left
+        $match=[LocalSearchCapture]::MatchCaption((Join-Path $out.FullName '01-direct-before.png'),(Join-Path $out.FullName '02-direct-after.png'),$refX,$refY,68,20,$expected-24,$refX+20)
+        $widths=Read-Widths $edited.FullName
+        [ordered]@{before_name_width=$width;actual_date_caption_before=$refX;expected_date_caption_after=$expected;matched_date_caption_after=$match[0];match_score=$match[2];dark_pixels=$match[3];persisted=$widths} |
+            ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $out.FullName 'actual-drag-diagnostic.json') -Encoding UTF8
+        Write-Host "Actual caption before=$refX after=$($match[0]), expected=$expected match=$($match[2])/1000; persisted=$($widths | ConvertTo-Json -Compress)"
+        if ($match[2] -lt 600 -or [Math]::Abs($match[0]-$expected) -gt 7) { throw 'Name drag did not move the actual rendered Date caption to the expected minimum.' }
+        $null=Wait-Width $edited.FullName 100
+        Write-Host 'PASS direct physical drag to minimum: actual Date pixels shifted and durable per-folder Name width=100. Full widen/reopen proof is a separate check.'
+        Close-ByX $instance
+        $instance=$null
+        return
+    }
     $initial=Measure-Columns $h
     Capture-Proof $h '01-before-drag'
     $autoWidth=[double](Read-Preference 'list_col_name_width')

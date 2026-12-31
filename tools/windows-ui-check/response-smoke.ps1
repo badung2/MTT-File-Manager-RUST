@@ -459,13 +459,38 @@ function Wait-SettledRow([IntPtr]$h,[double]$anchor,[double]$stride,[int]$previo
     }while([DateTime]::UtcNow -lt $deadline)
     throw 'No settled filename aligned with the real initial row anchor; inspect screenshots.'
 }
+# Native Explorer may apply live wheel settings differently and can settle
+# at fractional row positions. Measure the same real file's vertical movement
+# at the normal 3-line setting, not its ability to align a row after SPI=0.
+function Wait-ExplorerDisplacement([IntPtr]$h,[int]$index,[double]$previousTop,[double]$stride){
+    Start-Sleep -Milliseconds 1800
+    $deadline=[DateTime]::UtcNow.AddSeconds(8);$last=$null;$stable=0
+    do {
+        if([MttResponseProbe]::GetForegroundWindow() -ne $h){throw 'Explorer lost verified foreground'}
+        $current=@(Read-FileRows $h | Where-Object {$_.Index -eq $index} | Sort-Object Top -Unique)
+        if($current.Count -eq 1){
+            $delta=$previousTop-$current[0].Top
+            if([Math]::Abs($delta) -gt 1){
+                if($null -ne $last -and [Math]::Abs($delta-$last) -lt 1){$stable++}else{$last=$delta;$stable=1}
+                if($stable -ge 3){return [pscustomobject]@{MovedPixels=$delta;MovedRows=$delta/$stride;AnchorFile=$current[0].Name;AfterTop=$current[0].Top}}
+            }
+        }else{$stable=0}
+        Start-Sleep -Milliseconds 200
+    }while([DateTime]::UtcNow -lt $deadline)
+    throw 'No settled native Explorer displacement on the same visible fixture row.'
+}
 function Verify-WheelDistance {
     $old=[MttResponseProbe]::WheelLines()
-    $proof=[ordered]@{CandidateSHA256=(Get-FileHash -LiteralPath $exe).Hash;OriginalWheelLines=$old;Restored=$false;Cases=[Collections.Generic.List[object]]::new();Errors=[Collections.Generic.List[string]]::new();Method='Real Win32 mouse_event and live Windows SPI preferences on disposable Windows runner. Actual row names and aligned UIA coordinates, saved desktop screenshots; no fixed-pixel distance approximation.'}
+    $proof=[ordered]@{CandidateSHA256=(Get-FileHash -LiteralPath $exe).Hash;OriginalWheelLines=$old;Restored=$false;Cases=[Collections.Generic.List[object]]::new();Errors=[Collections.Generic.List[string]]::new();Method='Real Win32 mouse_event, native SPI preferences, actual UIA row names/coordinates, saved screenshots. BD Explorer checks six configured cases. Native Explorer compares the normal three-line setting using the same visible file displacement.'}
     try{
         foreach($app in @('MTT','Explorer')){
             $instance=$null
             try{
+                if($app -eq 'Explorer'){
+                    [MttResponseProbe]::WheelLines([uint32]3)
+                    Start-Sleep -Milliseconds 1000
+                    if([MttResponseProbe]::WheelLines() -ne 3){throw 'Could not establish normal three-line setting before opening Explorer'}
+                }
                 $instance=if($app -eq 'MTT'){Open-Mtt $wheelPath}else{Open-Explorer $wheelPath}
                 $h=$instance.Handle
                 $null=[MttResponseProbe]::ShowWindowAsync($h,3);Start-Sleep -Seconds 2
@@ -485,6 +510,20 @@ function Verify-WheelDistance {
                 $x=[int]($r.Left+$r.Width*.78);$y=[int]($r.Top+$r.Height*.55)
                 [MttResponseProbe]::Move($h,$x,$y);Start-Sleep -Milliseconds 700
                 Shot $h "$app-wheel-distance-initial"
+                if($app -eq 'Explorer'){
+                    # The same interior file remains fully visible after a
+                    # normal notch. Use its measured top, not row quantization.
+                    $control=@(Read-FileRows $h | Where-Object {$_.Index -eq 8} | Sort-Object Top -Unique)
+                    if($control.Count -ne 1){throw 'Expected a unique visible Explorer interior row Item-0008'}
+                    Shot $h 'Explorer-three-before'
+                    [MttResponseProbe]::Wheel($h,$x,$y,-120)
+                    try{$motion=Wait-ExplorerDisplacement $h 8 $control[0].Top $stride}finally{Shot $h 'Explorer-three-after'}
+                    $pass=[Math]::Abs($motion.MovedRows-3) -le 0.15
+                    $proof.Cases.Add([pscustomobject]@{App=$app;Case='three';WheelLines=3;MovedRows=$motion.MovedRows;MovedPixels=$motion.MovedPixels;Expected=3;RowStride=$stride;AnchorFile=$motion.AnchorFile;BeforeTop=$control[0].Top;AfterTop=$motion.AfterTop;Passed=$pass})
+                    Write-Host "Native Explorer normal notch measured $($motion.MovedPixels) pixels / $($motion.MovedRows) rows, expected 3; passed=$pass"
+                    if(-not $pass){$proof.Errors.Add("Explorer normal three-line setting measured $($motion.MovedRows) rows; preserve the actual difference.")}
+                    continue
+                }
                 foreach($case in @(@{Name='disabled';Lines=[uint32]0;Parts=@(-120);Expected=0}, @{Name='one';Lines=[uint32]1;Parts=@(-120);Expected=1}, @{Name='three';Lines=[uint32]3;Parts=@(-120);Expected=3}, @{Name='five';Lines=[uint32]5;Parts=@(-120);Expected=5}, @{Name='four-quarter-detents';Lines=[uint32]3;Parts=@(-30,-30,-30,-30);Expected=3}, @{Name='page';Lines=[uint32]::MaxValue;Parts=@(-120);Expected=$null})){
                     [MttResponseProbe]::WheelLines($case.Lines);Start-Sleep -Milliseconds 850
                     if([MttResponseProbe]::WheelLines() -ne $case.Lines){throw 'Live wheel setting did not match'}
@@ -512,8 +551,8 @@ function Verify-WheelDistance {
         try{[MttResponseProbe]::WheelLines($old);$proof.Restored=([MttResponseProbe]::WheelLines() -eq $old)}catch{$proof.Errors.Add('Could not restore original wheel setting: '+$_.Exception.Message)}
         $proof | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $out.FullName 'wheel-distance.json')
     }
-    if(-not $proof.Restored -or $proof.Errors.Count -gt 0 -or $proof.Cases.Count -ne 12){throw 'Native wheel-distance proof incomplete. Inspect wheel-distance.json and screenshots.'}
-    Write-Host 'PASS both native Details views honor live 0/1/3/5/page settings and four fractional detents; original wheel setting restored.'
+    if(-not $proof.Restored -or $proof.Errors.Count -gt 0 -or $proof.Cases.Count -ne 7){throw 'Native wheel-distance proof incomplete. Inspect wheel-distance.json and screenshots.'}
+    Write-Host 'PASS BD Explorer honors live 0/1/3/5/page and fractional-detent settings; normal three-line wheel matches Explorer; original wheel setting restored.'
 }
 if($VerifyWheelDistance){Verify-WheelDistance;exit 0}
 $os=Get-CimInstance Win32_OperatingSystem

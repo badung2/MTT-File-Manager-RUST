@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory=$true)][string]$Candidate,
     [ValidateSet('picker','preselected','installed')][string]$Mode='picker',
-    [string]$BaselineCandidate
+    [string]$BaselineCandidate,
+    [switch]$CloseTimingDiagnostic
 )
 $ErrorActionPreference='Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'This proof is only for a disposable GitHub Actions runner.' }
@@ -123,6 +124,83 @@ public static class ArgusDesktopProbe {
     public static bool Responds(IntPtr hwnd) {
         IntPtr result;
         return SendMessageTimeout(hwnd,0,IntPtr.Zero,IntPtr.Zero,2,120,out result)!=IntPtr.Zero;
+    }
+    [DllImport("user32.dll",EntryPoint="PostMessageW",SetLastError=true)] private static extern bool PostMessage(IntPtr hwnd,uint msg,IntPtr wparam,IntPtr lparam);
+    public static long PostNativeClose(IntPtr hwnd,uint expectedPid) {
+        if(Pid(hwnd)!=expectedPid || !IsWindowVisible(hwnd)) throw new InvalidOperationException("Native close must target the verified visible app.");
+        long tick=Stopwatch.GetTimestamp();
+        if(!PostMessage(hwnd,0x0112,new IntPtr(0xF060),IntPtr.Zero)) throw new System.ComponentModel.Win32Exception();
+        return tick;
+    }
+    public class CloseSample {
+        public long StartTicks {get;set;}
+        public bool RootRawVisible {get;set;}
+        public bool RootVisual {get;set;}
+        public long RootTicks {get;set;}
+        public bool ChildRawVisible {get;set;}
+        public bool ChildVisual {get;set;}
+        public long ChildTicks {get;set;}
+        public string[] RootTop {get;set;}
+        public string[] ChildTop {get;set;}
+        public long TopTicks {get;set;}
+        public bool ProcessExited {get;set;}
+        public long ExitTicks {get;set;}
+    }
+    public class CloseSampler : IDisposable {
+        readonly IntPtr root,child;
+        readonly uint rootPid,childPid;
+        readonly Process process;
+        readonly System.Threading.Thread worker;
+        readonly System.Threading.ManualResetEventSlim ready=new System.Threading.ManualResetEventSlim(false);
+        readonly List<CloseSample> samples=new List<CloseSample>();
+        volatile bool stop;
+        Exception failure;
+        public CloseSampler(IntPtr root,IntPtr child,uint rootPid,uint childPid) {
+            if(Pid(root)!=rootPid || Pid(child)!=childPid || GetAncestor(child,2)!=root)
+                throw new InvalidOperationException("Close sampler may only observe the exact owned root and embedded child.");
+            this.root=root; this.child=child; this.rootPid=rootPid; this.childPid=childPid;
+            process=Process.GetProcessById((int)rootPid);
+            worker=new System.Threading.Thread(Collect); worker.IsBackground=true; worker.Start();
+            if(!ready.Wait(2000)) { stop=true; throw new InvalidOperationException("Native visibility observer did not initialize."); }
+            if(failure!=null) throw new InvalidOperationException("Visibility observation failed",failure);
+        }
+        static bool Visual(IntPtr win,uint expectedPid,out bool raw) {
+            raw=Pid(win)==expectedPid && IsWindowVisible(win);
+            if(!raw) return false;
+            uint cloak;
+            return !(DwmGetWindowAttribute(win,14,out cloak,4)==0 && cloak!=0);
+        }
+        void Collect() {
+            try {
+                // Separate the precise native visibility samples from the more
+                // expensive PowerShell process enumeration and DWM queries.
+                while(!stop) {
+                    var r=new CloseSample {StartTicks=Stopwatch.GetTimestamp()}; bool raw;
+                    r.RootVisual=Visual(root,rootPid,out raw); r.RootRawVisible=raw; r.RootTicks=Stopwatch.GetTimestamp();
+                    r.ChildVisual=Visual(child,childPid,out raw); r.ChildRawVisible=raw; r.ChildTicks=Stopwatch.GetTimestamp();
+                    var a=new List<string>(); var b=new List<string>();
+                    EnumWindows((hwnd,_)=> {
+                        uint owner=Pid(hwnd); bool v;
+                        if((owner==rootPid || owner==childPid) && Visual(hwnd,owner,out v)) {
+                            var cls=new StringBuilder(128); GetClassName(hwnd,cls,128);
+                            (owner==rootPid?a:b).Add(cls.ToString()+"@0x"+hwnd.ToInt64().ToString("X"));
+                        }
+                        return true;
+                    },IntPtr.Zero);
+                    r.RootTop=a.ToArray(); r.ChildTop=b.ToArray(); r.TopTicks=Stopwatch.GetTimestamp();
+                    r.ProcessExited=process.HasExited; r.ExitTicks=Stopwatch.GetTimestamp();
+                    lock(samples) samples.Add(r); ready.Set();
+                    System.Threading.Thread.Sleep(10);
+                }
+            } catch(Exception e) { failure=e; ready.Set(); }
+        }
+        public CloseSample[] Finish() {
+            stop=true;
+            if(!worker.Join(2000)) throw new InvalidOperationException("Visibility observation thread did not finish.");
+            if(failure!=null) throw new InvalidOperationException("Visibility observation failed",failure);
+            lock(samples) return samples.ToArray();
+        }
+        public void Dispose() { stop=true; if(worker.Join(2000)) { ready.Dispose(); process.Dispose(); } }
     }
     public static void ClickMainClose(IntPtr hwnd) { ClickMainClose(hwnd,false); }
     public static long ClickMainClose(IntPtr hwnd,bool fast) {
@@ -706,6 +784,43 @@ function Invoke-ExactMttTrayExit {
     [ArgusDesktopProbe]::Click($x,$y)
     $null=Wait-Until { -not [ArgusDesktopProbe]::IsWindowVisible($menu) } 'tray instance close command consumed' 5
 }
+$script:closeTimingFailures=@()
+$script:closeSampler=$null
+function Start-CloseSampler([IntPtr]$Child,[uint32]$ChildPid) {
+    $script:closeSampler=[ArgusDesktopProbe+CloseSampler]::new($hwnd,$Child,[uint32]$app.Id,$ChildPid)
+}
+function Report-CloseSampler([string]$Path,[long]$TriggerTicks) {
+    if (-not $script:closeSampler) { return }
+    try {
+        Start-Sleep -Milliseconds 100
+        $samples=@($script:closeSampler.Finish())
+        $frequency=[Diagnostics.Stopwatch]::Frequency
+        if ($samples.Count -lt 2 -or $samples[0].StartTicks -ge $TriggerTicks) { throw 'No native visibility baseline before close input.' }
+        $firstRoot=@($samples | Where-Object { $_.RootTicks -ge $TriggerTicks -and -not $_.RootVisual }) | Select-Object -First 1
+        $firstRootRaw=@($samples | Where-Object { $_.RootTicks -ge $TriggerTicks -and -not $_.RootRawVisible }) | Select-Object -First 1
+        $firstChild=@($samples | Where-Object { $_.ChildTicks -ge $TriggerTicks -and -not $_.ChildVisual }) | Select-Object -First 1
+        $firstTop=@($samples | Where-Object { $_.TopTicks -ge $TriggerTicks -and $_.RootTop.Count -eq 0 -and $_.ChildTop.Count -eq 0 }) | Select-Object -First 1
+        $firstExit=@($samples | Where-Object { $_.ExitTicks -ge $TriggerTicks -and $_.ProcessExited }) | Select-Object -First 1
+        $lastTop=@($samples | Where-Object { $_.TopTicks -ge $TriggerTicks -and ($_.RootTop.Count -or $_.ChildTop.Count) }) | Select-Object -Last 1
+        $maxGap=0.0
+        for ($i=1;$i -lt $samples.Count;$i++) { $maxGap=[Math]::Max($maxGap,($samples[$i].RootTicks-$samples[$i-1].RootTicks)*1000.0/$frequency) }
+        $summary=[ordered]@{
+            path=$Path; triggerTicks=$TriggerTicks; qpcFrequency=$frequency; samples=$samples.Count
+            rootVisualGone_ms=if($firstRoot){[Math]::Round(($firstRoot.RootTicks-$TriggerTicks)*1000.0/$frequency,1)}else{$null}
+            rootRawVisibilityGone_ms=if($firstRootRaw){[Math]::Round(($firstRootRaw.RootTicks-$TriggerTicks)*1000.0/$frequency,1)}else{$null}
+            childVisualGone_ms=if($firstChild){[Math]::Round(($firstChild.ChildTicks-$TriggerTicks)*1000.0/$frequency,1)}else{$null}
+            topLevelAllGone_ms=if($firstTop){[Math]::Round(($firstTop.TopTicks-$TriggerTicks)*1000.0/$frequency,1)}else{$null}
+            mainExitObserved_ms=if($firstExit){[Math]::Round(($firstExit.ExitTicks-$TriggerTicks)*1000.0/$frequency,1)}else{$null}
+            lastVisibleTopLevel=$lastTop
+            maximumRootSampleGap_ms=[Math]::Round($maxGap,1)
+            maximumSampleCallDuration_ms=[Math]::Round((@($samples | ForEach-Object { ($_.ExitTicks-$_.StartTicks)*1000.0/$frequency }) | Measure-Object -Maximum).Maximum,1)
+            note='Native independent 10ms polling; root and child visual means WS_VISIBLE through parents and not DWM-cloaked; each top-level list includes exact owned PID classes and handles. Individual observations are upper bounds.'
+        }
+        [ordered]@{summary=$summary; trace=$samples} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $shots ("close-timing-$Path.json")) -Encoding UTF8
+        Write-Host ("Native split observation " + ($summary | ConvertTo-Json -Depth 6 -Compress))
+        if ($null -eq $summary.rootVisualGone_ms -or $summary.rootVisualGone_ms -gt 500) { $script:closeTimingFailures+= "${Path}: root visual concealment $($summary.rootVisualGone_ms) ms" }
+    } finally { $script:closeSampler.Dispose(); $script:closeSampler=$null }
+}
 function Observe-Close([string]$Path,[long]$ReleaseTicks,[IntPtr]$OwnedWindow,[uint32]$OwnedPid) {
     $timer=[Diagnostics.Stopwatch]::StartNew()
     $hiddenTicks=0L
@@ -720,9 +835,11 @@ function Observe-Close([string]$Path,[long]$ReleaseTicks,[IntPtr]$OwnedWindow,[u
         if ($hiddenTicks -and $app.HasExited) { break }
         Start-Sleep -Milliseconds 15
     }
-    if (-not $hiddenTicks) { throw "$Path did not conceal the actual main/owned windows." }
-    if (-not $app.HasExited) { throw "$Path did not exit within 12 seconds." }
+    $exitObserved=$app.HasExited
     $exitedTicks=[Diagnostics.Stopwatch]::GetTimestamp()
+    if ($CloseTimingDiagnostic) { Report-CloseSampler $Path $ReleaseTicks }
+    if (-not $hiddenTicks) { throw "$Path did not conceal the actual main/owned windows." }
+    if (-not $exitObserved) { throw "$Path did not exit within 12 seconds." }
     $hideMs=[Math]::Round(($hiddenTicks-$ReleaseTicks)*1000.0/[Diagnostics.Stopwatch]::Frequency,1)
     $exitMs=[Math]::Round(($exitedTicks-$ReleaseTicks)*1000.0/[Diagnostics.Stopwatch]::Frequency,1)
     $telemetry.close_proof+= [ordered]@{
@@ -731,7 +848,10 @@ function Observe-Close([string]$Path,[long]$ReleaseTicks,[IntPtr]$OwnedWindow,[u
     }
     Write-Telemetry
     Write-Host "$Path native windows hidden $hideMs ms; MTT exit observed $exitMs ms."
-    if ($hideMs -gt 500) { throw "$Path visual close exceeded the 500 ms bound ($hideMs ms)." }
+    if ($hideMs -gt 500) {
+        if ($CloseTimingDiagnostic) { $script:closeTimingFailures+= "${Path}: original all-window 500 ms bound failed ($hideMs ms)" }
+        else { throw "$Path visual close exceeded the 500 ms bound ($hideMs ms)." }
+    }
 }
 function Assert-ResidentHide([long]$ReleaseTicks,[IntPtr]$Child,[uint32]$ChildPid) {
     $timer=[Diagnostics.Stopwatch]::StartNew()
@@ -1050,6 +1170,7 @@ try {
         Ensure-Foreground
         Capture '08-mtt-before-main-X'
         $owned=Get-Process -Id $id3
+        if ($CloseTimingDiagnostic) { Start-CloseSampler $child $id3 }
         $release=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
         Observe-Close 'actual-main-X-visible-Argus' $release $child $id3
         if (-not $owned.WaitForExit(10000)) { throw 'Owned Argus survived actual MTT top-right X.' }
@@ -1058,6 +1179,32 @@ try {
         $telemetry.close_proof+= [ordered]@{ path='actual-main-X-visible-Argus'; ownedExited=$true; externalAlive=$true }
         Write-Telemetry
 
+        if ($CloseTimingDiagnostic) {
+            # Compare native SC_CLOSE on a fresh same-version OFF instance.
+            # No substitute for a real X: distinguish message delivery from
+            # custom tab-bar click handling and the separate exit cleanup.
+            if ((Read-ResidentPreference) -ne 'false') { throw 'Native close comparison requires the explicit OFF fixture.' }
+            $app=Start-Process -FilePath $Candidate -ArgumentList @('--open-folder',('"' + $fixture.FullName + '"')) -WorkingDirectory (Split-Path $Candidate) -PassThru
+            $hwnd=Wait-Until { $h=[ArgusDesktopProbe]::FindMtt([uint32]$app.Id); if ($h -and [ArgusDesktopProbe]::Responds($h)) { $h } } 'native close instance ready' 55
+            $null=Wait-Until { [ArgusDesktopProbe]::EmbeddedArgus($hwnd) } 'native close instance prewarmed' 20
+            [ArgusDesktopProbe]::ShowWindowAsync($hwnd,3) | Out-Null
+            Start-Sleep -Milliseconds 700
+            Ensure-Foreground
+            Open-Argus
+            $child=Wait-Until { Probe-Child } 'native close comparison visible embedded Argus' 12
+            $owned=Get-Process -Id ([ArgusDesktopProbe]::Pid($child))
+            $ownedGuid=Get-OwnedArgusGuid $owned.Id
+            Capture '08n-before-native-SC_CLOSE'
+            Start-CloseSampler $child $owned.Id
+            $release=[ArgusDesktopProbe]::PostNativeClose($hwnd,[uint32]$app.Id)
+            Observe-Close 'native-SC_CLOSE-visible-Argus' $release $child $owned.Id
+            if (-not $owned.WaitForExit(10000) -or $externalFixture.Process.HasExited) { throw 'Native SC_CLOSE did not clean only the owned Argus.' }
+            Assert-NoOwnedTray 'native-SC_CLOSE-after-exit' $ownedGuid
+            Write-Telemetry
+            if ($script:closeTimingFailures.Count) { throw ('Native close diagnostic retained failures: ' + ($script:closeTimingFailures -join '; ')) }
+            Write-Host 'PASS physical X and native SC_CLOSE independent visibility/exit bounds on exact artifact.'
+            return
+        }
         # Exercise the other shutdown path too: prewarm hidden, do not open
         # Task Manager, close the actual MTT window with its own X button.
         $app=Start-Process -FilePath $Candidate -ArgumentList @('--open-folder',('"' + $fixture.FullName + '"')) -WorkingDirectory (Split-Path $Candidate) -PassThru
@@ -1353,6 +1500,7 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
     if ($hwnd) { try { Capture 'failed-stage' } catch {} }
     throw
 } finally {
+    if ($script:closeSampler) { $script:closeSampler.Dispose(); $script:closeSampler=$null }
     if (-not $app.HasExited) {
         $null=$app.CloseMainWindow()
         if (-not $app.WaitForExit(3500)) { $app.Kill() }
