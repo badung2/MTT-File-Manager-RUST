@@ -35,7 +35,7 @@ impl TabTarget {
 
     pub fn resolve(self, manager: &TabManager) -> Option<(usize, Option<(ActivePanel, usize)>)> {
         let index = manager
-            .tabs
+            .visible_tabs()
             .iter()
             .position(|tab| tab.id == self.workspace)?;
         let tab = &manager.tabs[index];
@@ -56,6 +56,9 @@ impl TabManager {
     /// Call after syncing the live locations. Only the requested strip owns
     /// the new tab; a matching folder on the other side is independent.
     pub(crate) fn matching_tab(&self, panel: Option<ActivePanel>, path: &str) -> Option<usize> {
+        if !self.has_explorer_tabs() {
+            return None;
+        }
         let matches = |candidate: &str| same_location(candidate, path);
         if let Some(panel) = panel {
             let set = self.active().dual_panel_tabs.as_ref()?.panel(panel);

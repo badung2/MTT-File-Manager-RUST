@@ -105,7 +105,7 @@ pub fn render_tab_bar(
         crate::ui::theme::palette::secondary(ui.ctx(), Color32::from_rgb(100, 100, 100))
     };
 
-    let num_tabs = tab_manager.tabs.len();
+    let num_tabs = tab_manager.visible_tabs().len();
     let (bar_rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), tab_height),
         egui::Sense::hover(),
@@ -135,43 +135,45 @@ pub fn render_tab_bar(
         }
     }
 
-    let tabs_action = strip::show(
-        ui,
-        &layout,
-        tab_manager.active().id,
-        tab_manager.active_tab,
-        num_tabs,
-        |ui, reveal_active| {
-            tabs_renderer::render_tabs(
-                ui,
-                tab_manager,
-                tag_definitions,
-                pinned_folders,
-                live_path,
-                tree_state,
-                auto_expand_tree,
-                svg_icons,
-                computer_icon,
-                icon_loader,
-                media_owner_id,
-                is_playing,
-                is_muted,
-                is_item_dragging,
-                argus.1,
-                layout.tab_width,
-                reveal_active,
-                tab_height,
-                tab_padding,
-                close_btn_size,
-                &backgrounds,
-                text_color,
-                inactive_text,
-                is_dark,
-            )
-        },
-    );
-    if !matches!(tabs_action, TabBarAction::None) {
-        action = tabs_action;
+    if num_tabs > 0 {
+        let tabs_action = strip::show(
+            ui,
+            &layout,
+            tab_manager.active().id,
+            tab_manager.active_tab,
+            num_tabs,
+            |ui, reveal_active| {
+                tabs_renderer::render_tabs(
+                    ui,
+                    tab_manager,
+                    tag_definitions,
+                    pinned_folders,
+                    live_path,
+                    tree_state,
+                    auto_expand_tree,
+                    svg_icons,
+                    computer_icon,
+                    icon_loader,
+                    media_owner_id,
+                    is_playing,
+                    is_muted,
+                    is_item_dragging,
+                    argus.1,
+                    layout.tab_width,
+                    reveal_active,
+                    tab_height,
+                    tab_padding,
+                    close_btn_size,
+                    &backgrounds,
+                    text_color,
+                    inactive_text,
+                    is_dark,
+                )
+            },
+        );
+        if !matches!(tabs_action, TabBarAction::None) {
+            action = tabs_action;
+        }
     }
 
     if is_item_dragging {

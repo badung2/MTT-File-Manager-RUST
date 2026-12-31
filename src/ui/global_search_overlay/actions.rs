@@ -33,6 +33,22 @@ pub(super) fn normalize_path_for_compare(path: &str) -> String {
 pub(crate) fn activate_search_result(app: &mut ImageViewerApp, full_path: &str, is_dir: bool) {
     app.close_global_search();
 
+    // An external reveal can arrive while only the Task Manager tab is
+    // visible. Create a real browser before navigating or selecting files.
+    if !app.tab_manager.has_explorer_tabs() {
+        let path = if is_dir {
+            full_path
+        } else {
+            std::path::Path::new(full_path).parent()
+                .and_then(std::path::Path::to_str)
+                .unwrap_or(full_path)
+        };
+        if !app.open_integrated_folder_in_new_context(path) {
+            return;
+        }
+    }
+    app.select_explorer_tab();
+
     if is_dir {
         app.navigate_to(full_path);
         return;

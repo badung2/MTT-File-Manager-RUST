@@ -78,6 +78,9 @@ fn toggle_pin<T>(
 
 impl TabManager {
     pub(crate) fn toggle_pin(&mut self, index: usize) -> bool {
+        if !self.has_explorer_tabs() {
+            return false;
+        }
         toggle_pin(
             &mut self.tabs,
             &mut self.active_tab,
@@ -88,7 +91,7 @@ impl TabManager {
     }
 
     pub(crate) fn duplicate_at(&mut self, index: usize) -> bool {
-        if !self.can_add_tab() || index >= self.tabs.len() {
+        if !self.can_add_tab() || index >= self.visible_tabs().len() {
             return false;
         }
         let mut tab = self.tabs[index].clone();

@@ -101,6 +101,7 @@ impl ImageViewerApp {
         if paths.is_empty() {
             return false;
         }
+        let first_explorer = !self.tab_manager.has_explorer_tabs();
         self.sync_to_tab();
         let (first, full) = open_batch(paths, reuse, |path| {
             let destination = self.resolve_network_location_path(Path::new(path));
@@ -128,7 +129,7 @@ impl ImageViewerApp {
                 .warning(rust_i18n::t!("tabs.max_reached", max = max).to_string());
         }
         let Some(index) = first else { return false };
-        if self.tab_preferences.should_activate_new_tab(ctrl) {
+        if first_explorer || self.tab_preferences.should_activate_new_tab(ctrl) {
             if let Some(panel) = panel {
                 let selected = self
                     .tab_manager
@@ -142,10 +143,14 @@ impl ImageViewerApp {
                 if self.dual_panel_active != panel {
                     self.dual_panel_switch_active();
                 }
-            } else if self.tab_manager.active_tab != index {
+            } else if first_explorer || self.tab_manager.active_tab != index {
+                self.select_explorer_tab();
                 self.tab_manager.switch_to(index);
                 self.sync_from_tab();
                 self.sync_to_tab();
+                self.update_video_visibility();
+            } else if panel.is_none() {
+                self.select_explorer_tab();
                 self.update_video_visibility();
             }
         }

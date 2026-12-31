@@ -125,7 +125,7 @@ public static class ArgusDesktopProbe {
         return SendMessageTimeout(hwnd,0,IntPtr.Zero,IntPtr.Zero,2,120,out result)!=IntPtr.Zero;
     }
     public static void ClickMainClose(IntPtr hwnd) { ClickMainClose(hwnd,false); }
-    public static void ClickMainClose(IntPtr hwnd,bool fast) {
+    public static long ClickMainClose(IntPtr hwnd,bool fast) {
         R client; P origin=new P();
         if(!GetClientRect(hwnd,out client) || !ClientToScreen(hwnd,ref origin))
             throw new InvalidOperationException("No MTT client rectangle.");
@@ -134,8 +134,16 @@ public static class ArgusDesktopProbe {
         IntPtr target=At(x,y);
         if(GetAncestor(target,2)!=hwnd || Pid(target)!=Pid(hwnd))
             throw new InvalidOperationException("Refusing to click a close button outside the verified MTT root.");
-        if(fast) Click(x,y,0,30,0);
-        else Click(x,y);
+        if(!fast) { Click(x,y); return 0; }
+        // A real early click still settles the cursor and holds the mouse
+        // long enough for the UI frame to observe it. Report the real release.
+        SetCursorPos(x,y);
+        System.Threading.Thread.Sleep(100);
+        mouse_event(2,0,0,0,UIntPtr.Zero);
+        System.Threading.Thread.Sleep(100);
+        long release=Stopwatch.GetTimestamp();
+        mouse_event(4,0,0,0,UIntPtr.Zero);
+        return release;
     }
     // The exact Argus v0.10.1 tray identity format is pinned by its upstream
     // tray_identity.rs golden test. GUID lookup is independent of tooltip and
@@ -163,6 +171,13 @@ public static class ArgusDesktopProbe {
         R rect;
         return Shell_NotifyIconGetRect(ref identity,out rect);
     }
+    public static R TrayRect(Guid guid) {
+        var identity=new TrayIdentifier {size=(uint)Marshal.SizeOf(typeof(TrayIdentifier)),guid=guid};
+        R rect;
+        if(Shell_NotifyIconGetRect(ref identity,out rect)!=0)
+            throw new InvalidOperationException("Exact tray GUID has no rectangle.");
+        return rect;
+    }
 
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
@@ -182,6 +197,18 @@ public static class ArgusDesktopProbe {
         SetCursorPos(x,y); System.Threading.Thread.Sleep(before);
         mouse_event(2,0,0,0,UIntPtr.Zero); System.Threading.Thread.Sleep(down);
         mouse_event(4,0,0,0,UIntPtr.Zero); System.Threading.Thread.Sleep(after);
+    }
+    // Match the previously proven desktop input cadence. Egui needs time
+    // to observe the moved pointer and hit target before the button down.
+    // Measure from real mouse release, not the hover/hold setup time.
+    public static long ClickWithReleaseTimestamp(int x,int y) {
+        SetCursorPos(x,y);
+        System.Threading.Thread.Sleep(150);
+        mouse_event(2,0,0,0,UIntPtr.Zero);
+        System.Threading.Thread.Sleep(110);
+        long released=Stopwatch.GetTimestamp();
+        mouse_event(4,0,0,0,UIntPtr.Zero);
+        return released;
     }
     public static void Drag(int x,int y,int end) {
         SetCursorPos(x,y);
@@ -214,6 +241,16 @@ public static class ArgusDesktopProbe {
             found=hwnd; return false;
         },IntPtr.Zero);
         return found;
+    }
+    public static int VisibleTopLevelCount(uint target) {
+        int count=0;
+        EnumWindows((hwnd,_) => {
+            uint cloak;
+            if(Pid(hwnd)==target && IsWindowVisible(hwnd) &&
+                !(DwmGetWindowAttribute(hwnd,14,out cloak,4)==0 && cloak!=0)) count++;
+            return true;
+        },IntPtr.Zero);
+        return count;
     }
     public static uint Pid(IntPtr hwnd) { uint id; GetWindowThreadProcessId(hwnd,out id); return id; }
     public static IntPtr FindPicker(uint wanted) {
@@ -266,6 +303,7 @@ with sqlite3.connect(p) as db:
     db.execute("CREATE TABLE IF NOT EXISTS user_preferences (key TEXT PRIMARY KEY, value TEXT)")
     db.executemany("INSERT OR REPLACE INTO user_preferences VALUES (?,?)",[
         ("language","en"),("theme_mode","dark"),("interface_scale","1"),("dual_panel_enabled","false"),
+        ("view_mode","list"),("show_preview_panel","false"),("new_tab_location","current"),
         ("minimize_to_tray","false"),("window_is_maximized","false"),("window_width","900"),("window_height","660")])
     if os.environ["MTT_ARGUS_TEST_MODE"]=="preselected":
         db.execute("INSERT INTO user_preferences VALUES (?,?)",("argus_portable_executable",os.environ["MTT_ARGUS_TEST_SOURCE"]))
@@ -284,6 +322,8 @@ $telemetry=[ordered]@{
     phases=@()
     tray_proof=@()
     close_proof=@()
+    argus_only_proof=@()
+    file_operation_close_proof=@()
 }
 function Write-Telemetry {
     $telemetry | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $telemetryPath -Encoding UTF8
@@ -461,14 +501,15 @@ function Find-Name([string]$Name) {
         if ($element -and -not $element.Current.IsOffscreen) { $element }
     } catch { }
 }
-function Click-Client([int]$X,[int]$Y,[switch]$Fast) {
+function Click-Client([int]$X,[int]$Y,[switch]$Fast,[switch]$MeasureRelease) {
     $r=Rect $hwnd
     $sx=$r.L+$X; $sy=$r.T+$Y
     $at=[ArgusDesktopProbe]::At($sx,$sy)
     if ([ArgusDesktopProbe]::GetAncestor($at,2) -ne $hwnd) {
         throw "Refuse to click outside visible MTT at relative $X,$Y"
     }
-    if ($Fast) { [ArgusDesktopProbe]::Click($sx,$sy,0,30,0) }
+    if ($MeasureRelease) { $script:argusClickReleaseTicks=[ArgusDesktopProbe]::ClickWithReleaseTimestamp($sx,$sy) }
+    elseif ($Fast) { [ArgusDesktopProbe]::Click($sx,$sy,0,30,0) }
     else { [ArgusDesktopProbe]::Click($sx,$sy) }
 }
 function Ensure-Foreground {
@@ -485,13 +526,13 @@ function Ensure-Foreground {
         throw 'Verified MTT window did not gain foreground focus'
     }
 }
-function Click-Name([string]$Name,[int]$X=-1,[int]$Y=-1,[switch]$Fast) {
+function Click-Name([string]$Name,[int]$X=-1,[int]$Y=-1,[switch]$Fast,[switch]$MeasureRelease) {
     try {
         $control=Wait-Until { Find-Name $Name } "UI element $Name" 3
     } catch {
         if ($X -ge 0 -and $Y -ge 0) {
             Write-Host "UIA did not expose $Name; using calibrated relative click $X,$Y"
-            Click-Client $X $Y -Fast:$Fast
+            Click-Client $X $Y -Fast:$Fast -MeasureRelease:$MeasureRelease
             return
         }
         throw
@@ -499,7 +540,7 @@ function Click-Name([string]$Name,[int]$X=-1,[int]$Y=-1,[switch]$Fast) {
     $r=$control.Current.BoundingRectangle
     if ($r.Width -lt 2 -or $r.Height -lt 2) { throw "No click bounds for $Name" }
     $frame=Rect $hwnd
-    Click-Client ([int]($r.Left+$r.Width/2-$frame.L)) ([int]($r.Top+$r.Height/2-$frame.T)) -Fast:$Fast
+    Click-Client ([int]($r.Left+$r.Width/2-$frame.L)) ([int]($r.Top+$r.Height/2-$frame.T)) -Fast:$Fast -MeasureRelease:$MeasureRelease
 }
 function Probe-Child {
     $r=Rect $hwnd
@@ -509,12 +550,150 @@ function Probe-Child {
     $process=Get-Process -Id $id -ErrorAction SilentlyContinue
     if ($process.ProcessName -eq 'argus') { $p }
 }
+function Explorer-Closes {
+    $root=[Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    $condition=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'Close tab')
+    $mttRect=Rect $hwnd
+    $maxY=$mttRect.T+50*[ArgusDesktopProbe]::GetDpiForWindow($hwnd)/96
+    foreach ($control in $root.FindAll([Windows.Automation.TreeScope]::Descendants,$condition)) {
+        if (-not $control.Current.IsOffscreen -and $control.Current.IsEnabled -and
+            $control.Current.BoundingRectangle.Top -lt $maxY) { $control }
+    }
+}
+function Close-ExplorerTabs([uint32]$ExpectedArgusId) {
+    if (@(Explorer-Closes).Count -eq 0) { throw 'Expected actual Explorer tabs before closing them.' }
+    for ($i=0;$i -lt 30;$i++) {
+        $controls=@(Explorer-Closes)
+        if ($controls.Count -eq 0) { break }
+        $r=$controls[0].Current.BoundingRectangle
+        $frame=Rect $hwnd
+        Click-Client ([int]($r.Left+$r.Width/2-$frame.L)) ([int]($r.Top+$r.Height/2-$frame.T))
+        $null=Wait-Until { $app.HasExited -or @(Explorer-Closes).Count -lt $controls.Count } 'Explorer tab actually removed' 5
+        if ($app.HasExited) { throw 'Closing the last Explorer tab exited while Task Manager remained open.' }
+    }
+    if (@(Explorer-Closes).Count -ne 0) { throw 'Explorer tabs remain.' }
+    $visible=Wait-Until {
+        $h=Probe-Child
+        if ($h -and [ArgusDesktopProbe]::Pid($h) -eq $ExpectedArgusId) { $h }
+    } 'sole Task Manager remains visible in the same MTT process' 5
+    $close=(Find-Name 'Close Task Manager').Current.BoundingRectangle
+    $plus=(Find-Name 'New tab').Current.BoundingRectangle
+    $gap=$plus.Left-$close.Right
+    if ($gap -lt -3 -or $gap -gt (36*[ArgusDesktopProbe]::GetDpiForWindow($hwnd)/96)) {
+        throw "An invisible Explorer tab still occupies space before the plus button: $gap pixels."
+    }
+    $visible
+}
+function Open-FirstExplorer {
+    Click-Name 'New tab'
+    $null=Wait-Until { Find-Name 'Explorer' } 'actual Explorer option in the plus popup'
+    Click-Name 'Explorer'
+    $null=Wait-Until { @(Explorer-Closes).Count -eq 1 -and -not (Probe-Child) } 'one real Explorer tab reopened and selected' 8
+}
+function Assert-ReopenedExplorer([string]$ExpectedPath) {
+    Ensure-Foreground
+    $matched=$false
+    for ($attempt=0;$attempt -lt 6;$attempt++) {
+        [Windows.Forms.SendKeys]::SendWait('^l')
+        Start-Sleep -Milliseconds 350
+        [Windows.Forms.Clipboard]::SetText('MTT proof sentinel')
+        [Windows.Forms.SendKeys]::SendWait('^c')
+        Start-Sleep -Milliseconds 500
+        if ([ArgusDesktopProbe]::GetForegroundWindow() -ne $hwnd) { throw 'Explorer address lost verified focus.' }
+        $address=[string]([Windows.Forms.Clipboard]::GetText())
+        if ($address.TrimEnd('\') -eq $ExpectedPath.TrimEnd('\')) { $matched=$true; break }
+    }
+    if (-not $matched) { throw "Current-location Explorer tab did not restore prior actual path. '$address' vs '$ExpectedPath'." }
+    [Windows.Forms.SendKeys]::SendWait('{ESC}')
+    # Wait for the ordinary asynchronous preference writer, then check the
+    # actual active view (not only the seeded global default) and preview flag.
+    Start-Sleep -Milliseconds 1600
+    @'
+import os, sqlite3
+with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
+    prefs=dict(db.execute("SELECT key,value FROM user_preferences WHERE key IN ('dual_panel_active_view_mode','show_preview_panel')"))
+assert prefs.get('dual_panel_active_view_mode')=='list', prefs
+assert prefs.get('show_preview_panel')=='false', prefs
+print("Actual reopened active view list, preview panel off:",prefs)
+'@ | python -
+    if ($LASTEXITCODE) { throw 'The reopened Explorer did not preserve its actual list view and preview-off preference.' }
+}
+function Invoke-ExactMttTrayExit {
+    # The public product defines one stable notification GUID. Use the live
+    # Shell rectangle, not a global icon-name search or synthetic IPC exit.
+    $mttTrayGuid=[Guid]'664bb25c-9eef-47ef-9459-15ad93815cd8'
+    $null=Wait-Until { [ArgusDesktopProbe]::TrayResult($mttTrayGuid) -eq 0 } 'exact BD Explorer tray GUID registered' 10
+    for ($attempt=0;$attempt -lt 2;$attempt++) {
+        $r=[ArgusDesktopProbe]::TrayRect($mttTrayGuid)
+        $x=[int](($r.L+$r.Rt)/2); $y=[int](($r.T+$r.B)/2)
+        $hit=[ArgusDesktopProbe]::At($x,$y)
+        $root=[ArgusDesktopProbe]::GetAncestor($hit,2)
+        $bar=[ArgusDesktopProbe]::FindWindow('Shell_TrayWnd',$null)
+        $overflow=Find-VisibleTrayOverflow
+        if ($root -eq $bar -or ($overflow -and $root -eq $overflow)) { break }
+        if ($attempt -ne 0) { throw 'Exact BD Explorer tray rectangle is not visibly inside the tray or overflow.' }
+        $button=Find-TrayOverflowButton
+        if (-not $button) { throw 'Cannot expose the notification overflow containing BD Explorer.' }
+        $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+        $null=Wait-Until { Find-VisibleTrayOverflow } 'actual tray overflow visible' 5
+    }
+    [ArgusDesktopProbe]::SetCursorPos($x,$y) | Out-Null
+    Start-Sleep -Milliseconds 150
+    [ArgusDesktopProbe]::mouse_event(8,0,0,0,[UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 110
+    [ArgusDesktopProbe]::mouse_event(16,0,0,0,[UIntPtr]::Zero)
+    $menu=Wait-Until {
+        $h=[ArgusDesktopProbe]::FindWindow('MTT.FileManager.TrayPopup',$null)
+        if ($h -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::Pid($h) -eq $app.Id -and [ArgusDesktopProbe]::IsWindowVisible($h)) { $h }
+    } 'actual tray instance menu for the verified MTT PID' 8
+    # One disposable MTT instance: its row begins at the source layout's
+    # 52 logical pixel header, is 52 pixels high, and has a 36-pixel close
+    # area at the right. Confirm actual popup hit/ownership before clicking.
+    $rect=Rect $menu
+    $scale=[ArgusDesktopProbe]::GetDpiForWindow($menu)/96.0
+    $x=[int]($rect.Rt-18*$scale); $y=[int]($rect.T+78*$scale)
+    $at=[ArgusDesktopProbe]::At($x,$y)
+    if ([ArgusDesktopProbe]::GetAncestor($at,2) -ne $menu -or [ArgusDesktopProbe]::Pid($at) -ne $app.Id) {
+        throw 'Refusing to click tray instance Exit outside the exact MTT menu.'
+    }
+    [ArgusDesktopProbe]::Click($x,$y)
+    $null=Wait-Until { -not [ArgusDesktopProbe]::IsWindowVisible($menu) } 'tray instance close command consumed' 5
+}
+function Observe-Close([string]$Path,[long]$ReleaseTicks,[IntPtr]$OwnedWindow,[uint32]$OwnedPid) {
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    $hiddenTicks=0L
+    while ($timer.Elapsed.TotalSeconds -lt 12) {
+        $rootVisible=[ArgusDesktopProbe]::IsWindowVisible($hwnd)
+        $ownedVisible=$OwnedWindow -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::IsWindowVisible($OwnedWindow)
+        $ownedPopupCount=if ($OwnedPid) { [ArgusDesktopProbe]::VisibleTopLevelCount($OwnedPid) } else { 0 }
+        if (-not $hiddenTicks -and -not $rootVisible -and -not $ownedVisible -and
+            [ArgusDesktopProbe]::VisibleTopLevelCount([uint32]$app.Id) -eq 0 -and $ownedPopupCount -eq 0) {
+            $hiddenTicks=[Diagnostics.Stopwatch]::GetTimestamp()
+        }
+        if ($hiddenTicks -and $app.HasExited) { break }
+        Start-Sleep -Milliseconds 15
+    }
+    if (-not $hiddenTicks) { throw "$Path did not conceal the actual main/owned windows." }
+    if (-not $app.HasExited) { throw "$Path did not exit within 12 seconds." }
+    $exitedTicks=[Diagnostics.Stopwatch]::GetTimestamp()
+    $hideMs=[Math]::Round(($hiddenTicks-$ReleaseTicks)*1000.0/[Diagnostics.Stopwatch]::Frequency,1)
+    $exitMs=[Math]::Round(($exitedTicks-$ReleaseTicks)*1000.0/[Diagnostics.Stopwatch]::Frequency,1)
+    $telemetry.close_proof+= [ordered]@{
+        path=$Path; mouseReleaseToAllWindowsHidden_ms=$hideMs; mouseReleaseToMttExit_ms=$exitMs
+        note='Observed upper bounds from real mouse release, 15 ms polling; windows hidden or destroyed; only exact owned PIDs counted.'
+    }
+    Write-Telemetry
+    Write-Host "$Path native windows hidden $hideMs ms; MTT exit observed $exitMs ms."
+    if ($hideMs -gt 500) { throw "$Path visual close exceeded the 500 ms bound ($hideMs ms)." }
+}
 function Open-Argus {
     Click-Name 'New tab' 418 18
     Start-Sleep -Milliseconds 700
     Capture '01-plus-menu'
-    $script:argusClickWatch=[Diagnostics.Stopwatch]::StartNew()
-    Click-Name 'Task Manager' 460 70 -Fast
+    # Require the actual menu element, not a fixed coordinate that may
+    # change with the number of Explorer tabs. A single human-like click
+    # must consume the popup and open the tab.
+    Click-Name 'Task Manager' -MeasureRelease
 }
 if ($Mode -eq 'installed') {
     if (-not $BaselineCandidate) { throw 'Installed resource comparison requires the exact unbundled release executable.' }
@@ -638,9 +817,24 @@ try {
         [Windows.Forms.SendKeys]::SendWait('{ENTER}')
         Write-Host 'PASS actual native picker accepted the explicitly supplied Argus path'
     }
-    $child=Wait-Until { Probe-Child } 'Argus is visible and parented under MTT' 25
+    try {
+        $child=Wait-Until { Probe-Child } 'Argus is visible and parented under MTT' 25
+        $clickMs=[Math]::Round(([Diagnostics.Stopwatch]::GetTimestamp()-$argusClickReleaseTicks)*1000.0/[Diagnostics.Stopwatch]::Frequency,1)
+    } catch {
+        if ($Mode -eq 'installed') {
+            if (Find-Name 'Close Task Manager') {
+                Write-Host 'Task manager tab was created; embedded visibility or pointer hit test failed.'
+            } else {
+                Write-Host 'Single physical menu click did not create a task manager tab.'
+            }
+        }
+        throw
+    }
+    if ($Mode -eq 'installed') {
+        $null=Wait-Until { Find-Name 'Close Task Manager' } 'single click opened actual task manager tab' 5
+        Write-Host 'PASS single physical menu click opened task manager tab.'
+    }
     Write-Host "PASS real Argus HWND ancestry and owner; child DPI $([ArgusDesktopProbe]::GetDpiForWindow($child))"
-    $clickMs=$argusClickWatch.ElapsedMilliseconds
     Capture '02-mtt-first-argus'
     $argusId=[ArgusDesktopProbe]::Pid($child)
     if ($Mode -eq 'installed') {
@@ -649,7 +843,7 @@ try {
         if ([ArgusDesktopProbe]::FindPicker([uint32]$app.Id) -ne [IntPtr]::Zero) { throw 'Installed MTT opened a file picker.' }
         $telemetry.timings_ms.argus_tab_selected_visible=$clickMs
         Write-Telemetry
-        Write-Host "Menu select to embedded child visible: $clickMs ms"
+        Write-Host "Mouse release on Task Manager menu to observed embedded child visible: $clickMs ms (includes UIA/poll granularity)"
         $bounds=(Find-Name 'Close Task Manager').Current.BoundingRectangle
         $position=Rect $hwnd
         if (-not $bounds -or $bounds.Right -gt ($position.L+126*[ArgusDesktopProbe]::GetDpiForWindow($hwnd)/96+3) -or
@@ -727,6 +921,24 @@ try {
     Capture '07-mtt-argus-shortcut'
     $id3=[ArgusDesktopProbe]::Pid($child)
     if ($Mode -eq 'installed') {
+        # Real outer-tab transitions. The close controls have their actual
+        # accessibility names; neither coordinates nor screenshots alone
+        # establish that the closed Explorer tab disappeared.
+        $child=Close-ExplorerTabs $id3
+        Capture '07a-argus-only'
+        $telemetry.argus_only_proof+= [ordered]@{stage='all-explorer-tabs-closed'; explorerTabs=0; sameArgusPid=$id3; visible=$true}
+        Open-FirstExplorer
+        Assert-ReopenedExplorer $fixture.FullName
+        Capture '07b-explorer-restored'
+        if (-not (Get-Process -Id $id3 -ErrorAction SilentlyContinue)) { throw 'Reopening Explorer stopped the hidden Argus.' }
+        $telemetry.argus_only_proof+= [ordered]@{stage='plus-explorer-restored'; explorerTabs=1; sameArgusPid=$id3; argusHidden=$true; currentPathRestored=$true; actualSavedView='list'; actualSavedPreview=$false}
+        Click-Name 'Close Task Manager'
+        $null=Wait-Until { -not (Find-Name 'Close Task Manager') -and @(Explorer-Closes).Count -eq 1 -and -not (Probe-Child) } 'closing Argus preserves the reopened Explorer' 5
+        Open-Argus
+        $child=Wait-Until { Probe-Child } 'Argus reopens after Explorer-only state' 12
+        if ([ArgusDesktopProbe]::Pid($child) -ne $id3) { throw 'Argus reopened as a different process.' }
+        $telemetry.argus_only_proof+= [ordered]@{stage='argus-close-with-explorer'; explorerTabs=1; reopenedSameArgusPid=$id3}
+        Write-Telemetry
         # Introduce the independent instance only AFTER the matched resource
         # comparisons. It uses another identifier and another profile.
         $externalFixture=Start-ExternalArgusFixture
@@ -738,8 +950,8 @@ try {
         Ensure-Foreground
         Capture '08-mtt-before-main-X'
         $owned=Get-Process -Id $id3
-        [ArgusDesktopProbe]::ClickMainClose($hwnd)
-        if (-not $app.WaitForExit(12000)) { throw 'Actual MTT top-right X did not exit the application.' }
+        $release=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
+        Observe-Close 'actual-main-X-visible-Argus' $release $child $id3
         if (-not $owned.WaitForExit(10000)) { throw 'Owned Argus survived actual MTT top-right X.' }
         if ($externalFixture.Process.HasExited) { throw 'MTT X also stopped unrelated standalone Argus.' }
         Verify-TrayWithControl 'visible-tab-after-X' $ownedGuid $externalFixture.Guid
@@ -760,24 +972,74 @@ try {
         Verify-TrayWithControl 'hidden-before-X' $ownedGuid $externalFixture.Guid
         Ensure-Foreground
         Capture '09-mtt-hidden-before-main-X'
-        [ArgusDesktopProbe]::ClickMainClose($hwnd)
-        if (-not $app.WaitForExit(12000)) { throw 'Second actual MTT X did not exit.' }
+        $release=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
+        Observe-Close 'actual-main-X-hidden-Argus' $release $hidden $owned.Id
         if (-not $owned.WaitForExit(10000)) { throw 'Hidden prewarmed Argus survived MTT X.' }
         if ($externalFixture.Process.HasExited) { throw 'Second MTT X killed unrelated standalone Argus.' }
         Verify-TrayWithControl 'hidden-after-X' $ownedGuid $externalFixture.Guid
         $telemetry.close_proof+= [ordered]@{ path='actual-main-X-hidden-Argus'; ownedExited=$true; externalAlive=$true }
         Write-Telemetry
+
+        # Closing a sole open Task Manager tab is a normal actual exit, not
+        # a return to a ghost Explorer backing slot.
+        $app=Start-Process -FilePath $Candidate -ArgumentList @('--open-folder',('"' + $fixture.FullName + '"')) -WorkingDirectory (Split-Path $Candidate) -PassThru
+        $hwnd=Wait-Until {
+            $h=[ArgusDesktopProbe]::FindMtt([uint32]$app.Id)
+            if ($h -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::Responds($h)) { $h }
+        } 'last-Argus-close instance ready' 55
+        Ensure-Foreground
+        Open-Argus
+        $child=Wait-Until { Probe-Child } 'Task Manager ready before last-tab test' 25
+        $owned=Get-Process -Id ([ArgusDesktopProbe]::Pid($child))
+        $ownedGuid=Get-OwnedArgusGuid $owned.Id
+        $child=Close-ExplorerTabs $owned.Id
+        Capture '09a-last-argus-tab-only'
+        Verify-TrayWithControl 'last-argus-tab-before-close' $ownedGuid $externalFixture.Guid
+        Ensure-Foreground
+        Click-Name 'Close Task Manager' -MeasureRelease
+        Observe-Close 'actual-last-Argus-tab-X' $script:argusClickReleaseTicks $child $owned.Id
+        if (-not $owned.WaitForExit(10000) -or $externalFixture.Process.HasExited) { throw 'Last Argus tab close did not clean only the owned process.' }
+        Verify-TrayWithControl 'last-argus-tab-after-close' $ownedGuid $externalFixture.Guid
+        $telemetry.argus_only_proof+= [ordered]@{stage='last-argus-tab-closed'; ownedExited=$true; externalAlive=$true}
+        Write-Telemetry
+
+        # A hidden prewarm is not an open tab. Closing the last real Explorer
+        # must retain the original normal-exit rule.
+        $app=Start-Process -FilePath $Candidate -ArgumentList @('--open-folder',('"' + $fixture.FullName + '"')) -WorkingDirectory (Split-Path $Candidate) -PassThru
+        $hwnd=Wait-Until {
+            $h=[ArgusDesktopProbe]::FindMtt([uint32]$app.Id)
+            if ($h -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::Responds($h)) { $h }
+        } 'last-Explorer-close instance ready' 55
+        $hidden=Wait-Until { [ArgusDesktopProbe]::EmbeddedArgus($hwnd) } 'hidden prewarm before closing Explorer' 20
+        $owned=Get-Process -Id ([ArgusDesktopProbe]::Pid($hidden))
+        $ownedGuid=Get-OwnedArgusGuid $owned.Id
+        Ensure-Foreground
+        if ((Find-Name 'Close Task Manager') -or [ArgusDesktopProbe]::IsWindowVisible($hidden)) {
+            throw 'Prewarm incorrectly created a visible Task Manager tab.'
+        }
+        while (@(Explorer-Closes).Count -gt 1) {
+            $count=@(Explorer-Closes).Count
+            Click-Name 'Close tab'
+            $null=Wait-Until { @(Explorer-Closes).Count -lt $count } 'extra Explorer tab removed' 5
+        }
+        if (@(Explorer-Closes).Count -ne 1) { throw 'Expected exactly one final Explorer tab.' }
+        Click-Name 'Close tab' -MeasureRelease
+        Observe-Close 'actual-last-Explorer-tab-X-with-hidden-prewarm' $script:argusClickReleaseTicks $hidden $owned.Id
+        if (-not $owned.WaitForExit(10000) -or $externalFixture.Process.HasExited) { throw 'Final Explorer tab close did not clean only the owned hidden process.' }
+        Verify-TrayWithControl 'last-explorer-tab-after-close' $ownedGuid $externalFixture.Guid
+        $telemetry.argus_only_proof+= [ordered]@{stage='last-explorer-tab-closed-hidden-prewarm'; ownedExited=$true; externalAlive=$true}
+        Write-Telemetry
+
         # Immediate X during launch scheduling: no delay, no Argus tab click.
         # A second near-deadline close exercises the pending-spawn boundary.
         # Neither assumes the worker was actually in CreateProcess when clicked.
         foreach ($extraDelay in @(0,400)) {
-            $earlyLaunch=[Diagnostics.Stopwatch]::StartNew()
             $app=Start-Process -FilePath $Candidate -ArgumentList @('--open-folder',('"' + $fixture.FullName + '"')) -WorkingDirectory (Split-Path $Candidate) -PassThru
             $hwnd=Wait-Until {
                 $h=[ArgusDesktopProbe]::FindMtt([uint32]$app.Id)
                 if ($h -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::Responds($h)) { $h }
             } 'early-close MTT visible and responsive' 55
-            $earlyVisibleMs=$earlyLaunch.ElapsedMilliseconds
+            $earlyVisibleTicks=[Diagnostics.Stopwatch]::GetTimestamp()
             if ([ArgusDesktopProbe]::GetForegroundWindow() -ne $hwnd) {
                 [ArgusDesktopProbe]::SetForegroundWindow($hwnd) | Out-Null
             }
@@ -788,9 +1050,11 @@ try {
             $rootPid=$app.Id
             $beforeX=@([MttOwnedMetrics]::Capture([uint32]$rootPid) | Where-Object { $_.Name -eq 'argus.exe' })
             $earlyTrayGuids=@($beforeX | ForEach-Object { Get-OwnedArgusGuid $_.Pid })
-            $earlyClickMs=$earlyLaunch.ElapsedMilliseconds
-            [ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
-            if (-not $app.WaitForExit(12000)) { throw 'Early actual main-window X did not exit MTT.' }
+            $earlyReleaseTicks=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
+            $earlyClickMs=[Math]::Round(($earlyReleaseTicks-$earlyVisibleTicks)*1000.0/[Diagnostics.Stopwatch]::Frequency,1)
+            $earlyOwnedPid=if ($beforeX.Count -eq 1) { [uint32]$beforeX[0].Pid } else { [uint32]0 }
+            $earlyHwnd=[ArgusDesktopProbe]::EmbeddedArgus($hwnd)
+            Observe-Close 'actual-main-X-early' $earlyReleaseTicks $earlyHwnd $earlyOwnedPid
             Start-Sleep -Milliseconds 1000
             $remaining=@(Get-CimInstance Win32_Process -Filter "Name='argus.exe' AND ParentProcessId=$rootPid")
             if ($remaining.Count) { throw "Early actual MTT X orphaned owned Argus PID(s): $($remaining.ProcessId -join ', ')." }
@@ -800,7 +1064,7 @@ try {
             }
             $telemetry.close_proof+= [ordered]@{
                 path=if($extraDelay -eq 0){'actual-main-X-immediate'}else{'actual-main-X-near-prewarm-deadline'}
-                visibleToClick_ms=($earlyClickMs-$earlyVisibleMs)
+                visibleToMouseRelease_ms=$earlyClickMs
                 requestedExtraDelay_ms=$extraDelay
                 observedArgusChildrenBeforeX=$beforeX.Count
                 remainingOwnedArgusProcesses=$remaining.Count
@@ -810,6 +1074,84 @@ try {
             Write-Telemetry
         }
         Write-Host 'PASS actual main-window X cleaned visible and hidden owned Argus, and no direct Argus child survived either early-X check; external Argus and its tray icon survived.'
+
+        # Deterministic pending file work without a giant file: real
+        # CF_HDROP paste to a same-name destination, then actual conflict
+        # controls. Test both an Argus-only window's X and explicit tray Exit
+        # from a normally hidden root that must restore its conflict UI.
+        foreach ($closeMode in @('argus-only','tray')) {
+            $env:MTT_TEST_TRAY_CLOSE=if ($closeMode -eq 'tray') { 'true' } else { 'false' }
+            @'
+import os, sqlite3
+with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
+    db.execute("INSERT OR REPLACE INTO user_preferences(key,value) VALUES ('minimize_to_tray',?)",(os.environ["MTT_TEST_TRAY_CLOSE"],))
+'@ | python -
+            if ($LASTEXITCODE) { throw 'Cannot seed disposable tray preference.' }
+            $copySource=New-Item -ItemType Directory -Path (Join-Path $fixture.FullName "close-copy-source-$closeMode") -Force
+            $copyTarget=New-Item -ItemType Directory -Path (Join-Path $fixture.FullName "close-copy-destination-$closeMode") -Force
+            $sourceFile=Join-Path $copySource.FullName 'close-copy-conflict.txt'
+            $targetFile=Join-Path $copyTarget.FullName 'close-copy-conflict.txt'
+            Set-Content -LiteralPath $sourceFile -Value 'synthetic source for close conflict'
+            Set-Content -LiteralPath $targetFile -Value 'destination must survive skipped or cancelled copy'
+            $sourceHash=(Get-FileHash -LiteralPath $sourceFile).Hash
+            $targetHash=(Get-FileHash -LiteralPath $targetFile).Hash
+            $app=Start-Process -FilePath $Candidate -ArgumentList @('--open-folder',('"' + $copyTarget.FullName + '"')) -WorkingDirectory (Split-Path $Candidate) -PassThru
+            $hwnd=Wait-Until {
+                $h=[ArgusDesktopProbe]::FindMtt([uint32]$app.Id)
+                if ($h -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::Responds($h)) { $h }
+            } 'file-conflict close instance ready' 55
+            $hidden=Wait-Until { [ArgusDesktopProbe]::EmbeddedArgus($hwnd) } 'prewarm before copy-conflict close' 20
+            $owned=Get-Process -Id ([ArgusDesktopProbe]::Pid($hidden))
+            $ownedGuid=Get-OwnedArgusGuid $owned.Id
+            Ensure-Foreground
+            $sources=[Collections.Specialized.StringCollection]::new()
+            $null=$sources.Add($sourceFile)
+            $data=[Windows.Forms.DataObject]::new()
+            $data.SetFileDropList($sources)
+            $data.SetData('Preferred DropEffect',[IO.MemoryStream]::new([BitConverter]::GetBytes([int]1)))
+            [Windows.Forms.Clipboard]::SetDataObject($data,$true)
+            [Windows.Forms.SendKeys]::SendWait('^v')
+            $null=Wait-Until { Find-Name 'Skip' } 'real same-name copy conflict awaits input' 20
+            Capture "10-copy-conflict-before-close-$closeMode"
+            if ($closeMode -eq 'argus-only') {
+                Open-Argus
+                $child=Wait-Until { Probe-Child } 'Argus visible during the pending file operation' 20
+                if ([ArgusDesktopProbe]::Pid($child) -ne $owned.Id) { throw 'Filework test unexpectedly started another Argus.' }
+                $child=Close-ExplorerTabs $owned.Id
+                Capture '10a-argus-only-with-pending-copy'
+                $null=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
+                $null=Wait-Until { -not $app.HasExited -and [ArgusDesktopProbe]::IsWindowVisible($hwnd) -and
+                    -not [ArgusDesktopProbe]::IsWindowVisible($child) -and (Find-Name 'Skip') } 'Argus-only X deferred without covering conflict' 8
+                $resolution='Skip'
+            } else {
+                $null=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
+                $null=Wait-Until { -not $app.HasExited -and -not [ArgusDesktopProbe]::IsWindowVisible($hwnd) } 'ordinary close-to-tray hides a live copy' 8
+                if ($owned.HasExited) { throw 'Ordinary close-to-tray incorrectly exited owned Argus.' }
+                Invoke-ExactMttTrayExit
+                $null=Wait-Until { -not $app.HasExited -and [ArgusDesktopProbe]::IsWindowVisible($hwnd) -and (Find-Name 'Skip') } 'explicit tray Exit reveals the still-pending copy conflict' 8
+                $resolution='Cancel'
+            }
+            Capture "11-copy-conflict-close-deferred-$closeMode"
+            Ensure-Foreground
+            Click-Name $resolution
+            if (-not $app.WaitForExit(12000) -or -not $owned.WaitForExit(10000)) {
+                throw "Deferred $closeMode close did not complete after the real file conflict was resolved."
+            }
+            if ((Get-FileHash -LiteralPath $sourceFile).Hash -ne $sourceHash -or
+                (Get-FileHash -LiteralPath $targetFile).Hash -ne $targetHash) {
+                throw "Closing during $resolution changed source or destination data."
+            }
+            if ($externalFixture.Process.HasExited) { throw 'Deferred close stopped independent Argus.' }
+            Verify-TrayWithControl "file-conflict-after-deferred-exit-$closeMode" $ownedGuid $externalFixture.Guid
+            $telemetry.file_operation_close_proof+= [ordered]@{
+                input=$closeMode; windowAndConflictVisibleDuringDeferral=$true
+                resolvedWith=$resolution; mttExited=$true; ownedArgusExited=$true
+                sourceUnchanged=$true; destinationUnchanged=$true; externalArgusAlive=$true
+            }
+            Write-Telemetry
+            Write-Host "PASS $closeMode actual close preserved accessible filework; $resolution led to exit with both file hashes unchanged."
+        }
+
     } else {
         $null=$app.CloseMainWindow()
         $null=Wait-Until { -not (Get-Process -Id $id3 -ErrorAction SilentlyContinue) } 'WM_CLOSE also closes the only owned child'

@@ -434,6 +434,23 @@ impl TabState {
         }
     }
 
+    /// Inherit non-location presentation preferences without reviving a
+    /// closed folder, selected item, panel layout, title, or listing cache.
+    fn inherit_visual_preferences(&mut self, source: &Self) {
+        self.view_mode = source.view_mode;
+        self.sort_mode = source.sort_mode;
+        self.sort_descending = source.sort_descending;
+        self.folders_position = source.folders_position;
+        self.group_mode = source.group_mode;
+        self.group_descending = source.group_descending;
+        self.show_preview_panel = source.show_preview_panel;
+        self.collapse_quick_access = source.collapse_quick_access;
+        self.collapse_cloud_drives = source.collapse_cloud_drives;
+        self.collapse_local_disks = source.collapse_local_disks;
+        self.collapse_network_locations = source.collapse_network_locations;
+        self.collapse_tags = source.collapse_tags;
+    }
+
     /// Keep only lightweight state for closed-tab history to avoid retaining heavy caches.
     fn into_lightweight_closed_snapshot(mut self) -> Self {
         self.items = Arc::new(Vec::new());
@@ -483,6 +500,9 @@ pub struct TabManager {
     next_id: usize,
     /// Recently closed tabs (for reopening)
     closed_tabs: Vec<TabState>,
+    /// Argus can be the sole user-visible tab. The live browser requires
+    /// one backing slot even then; that slot is not an open Explorer tab.
+    explorer_placeholder: bool,
 }
 
 impl Default for TabManager {
@@ -500,6 +520,7 @@ impl TabManager {
             active_tab: 0,
             next_id: 1,
             closed_tabs: Vec::new(),
+            explorer_placeholder: false,
         }
     }
 
@@ -511,6 +532,7 @@ impl TabManager {
             active_tab: 0,
             next_id: 1,
             closed_tabs: Vec::new(),
+            explorer_placeholder: false,
         }
     }
 
@@ -546,9 +568,64 @@ impl TabManager {
         }
     }
 
+    pub(crate) fn visible_tabs(&self) -> &[TabState] {
+        if self.explorer_placeholder {
+            &[]
+        } else {
+            &self.tabs
+        }
+    }
+
+    pub(crate) fn has_explorer_tabs(&self) -> bool {
+        !self.explorer_placeholder
+    }
+
+    /// A Current-location new tab can reuse the last closed browser's
+    /// location without identifying the private backing slot as a live tab.
+    pub(crate) fn last_closed_path(&self) -> Option<&str> {
+        self.closed_tabs.last().map(|tab| tab.path.as_str())
+    }
+
+    /// Keep the nonempty backing invariant without preserving a closed
+    /// browser as a live tab. Its lightweight history remains reopenable.
+    pub(crate) fn close_last_for_non_explorer(&mut self, index: usize) -> bool {
+        if self.explorer_placeholder || self.tabs.len() != 1 || index != 0 || self.tabs[0].pinned {
+            return false;
+        }
+        let mut placeholder = TabState::new_at_computer(self.next_id);
+        placeholder.inherit_visual_preferences(&self.tabs[0]);
+        self.next_id += 1;
+        let closed = std::mem::replace(&mut self.tabs[0], placeholder)
+            .into_lightweight_closed_snapshot();
+        self.remember_closed_tab(closed);
+        self.active_tab = 0;
+        self.explorer_placeholder = true;
+        true
+    }
+
+    fn remember_closed_tab(&mut self, closed: TabState) {
+        self.closed_tabs.push(closed);
+        // Keep max 10 closed tabs.
+        if self.closed_tabs.len() > 10 {
+            self.closed_tabs.remove(0);
+        }
+    }
+
+    fn insert_explorer_tab(&mut self, tab: TabState, index: usize) -> usize {
+        if self.explorer_placeholder {
+            self.tabs[0] = tab;
+            self.explorer_placeholder = false;
+            self.active_tab = 0;
+            0
+        } else {
+            self.tabs.insert(index, tab);
+            index
+        }
+    }
+
     /// PERF-05: whether another tab can be created without exceeding MAX_TABS.
     pub fn can_add_tab(&self) -> bool {
-        self.tabs.len() < MAX_TABS
+        self.visible_tabs().len() < MAX_TABS
     }
 
     /// Add a new tab at "Este Computador" and switch to it.
@@ -564,8 +641,7 @@ impl TabManager {
         tab.group_mode = current.group_mode;
         tab.group_descending = current.group_descending;
         self.next_id += 1;
-        self.tabs.push(tab);
-        self.active_tab = self.tabs.len() - 1;
+        self.active_tab = self.insert_explorer_tab(tab, self.tabs.len());
         true
     }
 
@@ -577,7 +653,7 @@ impl TabManager {
     /// Close the tab at the given index
     /// Returns true if the app should close (no tabs left)
     pub fn close_tab(&mut self, index: usize) -> bool {
-        if self.tabs.get(index).is_none_or(|tab| tab.pinned) {
+        if self.visible_tabs().get(index).is_none_or(|tab| tab.pinned) {
             return false;
         }
         if self.tabs.len() <= 1 {
@@ -587,12 +663,7 @@ impl TabManager {
 
         // Save to closed tabs for potential reopening
         let closed = self.tabs.remove(index).into_lightweight_closed_snapshot();
-        self.closed_tabs.push(closed);
-
-        // Keep max 10 closed tabs
-        if self.closed_tabs.len() > 10 {
-            self.closed_tabs.remove(0);
-        }
+        self.remember_closed_tab(closed);
 
         // Adjust active tab index
         if self.active_tab >= self.tabs.len() {
@@ -655,7 +726,7 @@ impl TabManager {
 
     /// Get number of open tabs
     pub fn count(&self) -> usize {
-        self.tabs.len()
+        self.visible_tabs().len()
     }
 }
 
@@ -665,6 +736,69 @@ mod new_location_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argus_only_keeps_a_private_slot_and_reopens_the_closed_browser() {
+        let mut manager = TabManager::new_at_path(r"C:\FolderA");
+        manager.active_mut().scroll_offset_y = 85.0;
+        manager.active_mut().view_mode = ViewMode::List;
+        manager.active_mut().show_preview_panel = false;
+        manager.active_mut().sort_mode = SortMode::Date;
+        manager.active_mut().sort_descending = true;
+        manager.active_mut().folders_position = FoldersPosition::Last;
+        manager.active_mut().group_mode = GroupMode::Type;
+        manager.active_mut().group_descending = true;
+        assert!(manager.close_last_for_non_explorer(0));
+        assert!(manager.visible_tabs().is_empty());
+        assert_eq!(manager.tabs.len(), 1);
+        assert_eq!(manager.active_tab, 0);
+        assert!(manager.active().is_computer_view);
+        assert_eq!(manager.last_closed_path(), Some(r"C:\FolderA"));
+        assert_eq!(manager.active().view_mode, ViewMode::List);
+        assert!(!manager.active().show_preview_panel);
+        assert_eq!(manager.active().sort_mode, SortMode::Date);
+        assert!(manager.active().sort_descending);
+        assert_eq!(manager.active().folders_position, FoldersPosition::Last);
+        assert_eq!(manager.active().group_mode, GroupMode::Type);
+        assert!(manager.active().group_descending);
+        assert!(!manager.close_tab(0));
+        assert!(manager.reopen_closed_tab());
+        assert_eq!(manager.visible_tabs().len(), 1);
+        assert_eq!(manager.active().path, r"C:\FolderA");
+        assert_eq!(manager.active().scroll_offset_y, 0.0); // existing lightweight history policy
+        assert!(manager.close_tab(0)); // ordinary last Explorer behavior
+    }
+
+    #[test]
+    fn argus_only_new_tab_replaces_private_slot_and_preserves_index() {
+        let mut manager = TabManager::new_at_path(r"C:\FolderA");
+        assert!(manager.close_last_for_non_explorer(0));
+        assert_eq!(manager.new_background_tab_at(r"D:\FolderB"), Some(0));
+        assert_eq!(manager.visible_tabs().len(), 1);
+        assert_eq!(manager.active_tab, 0);
+        assert_eq!(manager.active().path, r"D:\FolderB");
+        assert!(manager.new_tab_at(r"E:\FolderC"));
+        assert_eq!(manager.active_tab, 1);
+        assert_eq!(manager.visible_tabs().len(), 2);
+    }
+
+    #[test]
+    fn argus_only_never_matches_or_duplicates_a_placeholder() {
+        let mut manager = TabManager::new();
+        manager.active_mut().pinned = true;
+        assert!(!manager.close_last_for_non_explorer(0));
+        manager.active_mut().pinned = false;
+        assert!(manager.close_last_for_non_explorer(0));
+        assert_eq!(manager.count(), 0);
+        assert_eq!(manager.matching_tab(None, &manager.active().path), None);
+        assert!(!manager.duplicate_at(0));
+        assert!(!manager.toggle_pin(0));
+        let prepared = vec![TabState::new_at_path(0, r"C:\One"), TabState::new_at_path(0, r"D:\Two")];
+        assert_eq!(manager.append_tabs_with_states(prepared), Some(0));
+        assert_eq!(manager.count(), 2);
+        assert_eq!(manager.active_tab, 0);
+        assert_eq!(manager.active().path, r"C:\One");
+    }
 
     #[test]
     fn tab_cap_blocks_creation_at_max_tabs() {

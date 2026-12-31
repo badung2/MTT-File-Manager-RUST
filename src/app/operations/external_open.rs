@@ -163,6 +163,7 @@ impl ImageViewerApp {
             active.sort_descending = sort_descending;
             active.folders_position = folders_position;
         }
+        self.select_explorer_tab();
         self.sync_from_tab();
         self.sync_to_tab();
         self.update_video_visibility();

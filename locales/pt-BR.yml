@@ -1939,6 +1939,7 @@ organizer:
   status_recovering: "Recuperando monitoramento"
 
 notifications:
+  exit_waiting_for_file_operations: "A janela fechará quando as operações de arquivo terminarem. Você pode cancelá-las no painel de progresso."
   close: "Fechar notificação"
   initial_indexing_preparing: "Preparando a indexação inicial de arquivos e pastas..."
   initial_indexing_progress: "Indexação inicial em andamento: %{count} itens indexados."

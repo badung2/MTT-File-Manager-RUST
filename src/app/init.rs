@@ -757,6 +757,8 @@ impl ImageViewerApp {
             // Shell op proxy HWND (created alongside native_hwnd)
             shell_op_proxy_hwnd: None,
             tray_exit_requested: false,
+            exit_after_file_operations: false,
+            window_exit_committed: false,
 
             // 3-stage startup counter
             startup_tick: 0,

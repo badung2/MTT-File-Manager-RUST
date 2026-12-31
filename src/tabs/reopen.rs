@@ -26,8 +26,7 @@ impl TabManager {
 
         let boundary = self.tabs.iter().take_while(|tab| tab.pinned).count();
         let insert_pos = (self.active_tab + 1).max(boundary);
-        self.tabs.insert(insert_pos, tab);
-        self.active_tab = insert_pos;
+        self.active_tab = self.insert_explorer_tab(tab, insert_pos);
         true
     }
 }

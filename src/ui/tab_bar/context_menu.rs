@@ -124,6 +124,13 @@ pub(crate) fn close_control(
     inactive: egui::Color32,
 ) -> egui::Response {
     let response = ui.interact(rect, id, egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            if pinned { t!("tabs.unpin") } else { t!("tabs.close") },
+        )
+    });
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }

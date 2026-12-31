@@ -210,6 +210,18 @@ fn explicit_exit_takes_priority_over_queued_open_and_activation() {
 }
 
 #[test]
+fn early_close_recognizes_only_the_priority_explicit_exit() {
+    while take_action().is_some() {}
+    queue_action(TrayAction::Open);
+    assert!(!take_explicit_exit());
+    assert_eq!(take_action(), Some(TrayAction::Open));
+    queue_action(TrayAction::Exit);
+    assert!(take_explicit_exit());
+    assert!(!take_explicit_exit());
+    assert_eq!(take_action(), None);
+}
+
+#[test]
 fn visible_window_clears_hidden_timestamp_but_snapshot_updates_preserve_it() {
     coordinator::mark_hidden();
     coordinator::publish(Snapshot::default());

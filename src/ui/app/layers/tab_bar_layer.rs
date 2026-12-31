@@ -72,11 +72,6 @@ pub(crate) fn render_tab_bar_layer(
                     }
                 }
                 TabBarAction::NewTab => {
-                    #[cfg(all(windows, feature = "argus-experiment"))]
-                    {
-                        app.argus_tab.selected = false;
-                        app.argus_tab.hide();
-                    }
                     app.create_default_main_tab();
                     app.update_video_visibility();
                 }
@@ -89,11 +84,20 @@ pub(crate) fn render_tab_bar_layer(
                 }
                 #[cfg(all(windows, feature = "argus-experiment"))]
                 TabBarAction::ArgusClose => {
-                    app.argus_tab.close();
-                    app.update_video_visibility();
+                    if app.tab_manager.has_explorer_tabs() {
+                        app.argus_tab.close();
+                        app.update_video_visibility();
+                    } else {
+                        // Match the ordinary last-tab behavior, including
+                        // optional minimize to tray and safe in-flight file work.
+                        app.request_window_close(&ctx);
+                    }
                 }
 
-                TabBarAction::FindTab => crate::ui::tab_bar::dialogs::open_finder(app),
+                TabBarAction::FindTab if app.tab_manager.has_explorer_tabs() => {
+                    crate::ui::tab_bar::dialogs::open_finder(app);
+                }
+                TabBarAction::FindTab => {}
                 TabBarAction::CloseTab(idx) => {
                     app.close_main_tab(idx);
                 }

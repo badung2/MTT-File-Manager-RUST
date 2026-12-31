@@ -1936,6 +1936,7 @@ organizer:
   status_both_unavailable: "源、目标目录均不可访问"
   status_recovering: "正在恢复监视器"
 notifications:
+  exit_waiting_for_file_operations: "正在进行的文件操作结束后将关闭窗口。您可以在进度面板中取消操作。"
   close: "关闭通知"
   initial_indexing_preparing: "正在生成文件与文件夹初始索引..."
   initial_indexing_progress: "初始索引建立中，已处理%{count}个项目。"

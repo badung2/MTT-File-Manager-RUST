@@ -8,6 +8,10 @@ impl ImageViewerApp {
         workspace: usize,
         panel: Option<(ActivePanel, usize)>,
     ) {
+        if workspace >= self.tab_manager.visible_tabs().len() {
+            return;
+        }
+        self.select_explorer_tab();
         if self.tab_manager.active_tab != workspace {
             self.sync_to_tab();
             self.tab_manager.switch_to(workspace);
@@ -55,6 +59,7 @@ impl ImageViewerApp {
         }
         self.sync_to_tab();
         if self.tab_manager.reopen_closed_tab() {
+            self.select_explorer_tab();
             self.sync_from_tab();
             self.update_video_visibility();
             self.save_preferences();
@@ -62,7 +67,7 @@ impl ImageViewerApp {
     }
 
     pub(crate) fn close_main_tab(&mut self, index: usize) {
-        let Some(tab) = self.tab_manager.tabs.get(index) else {
+        let Some(tab) = self.tab_manager.visible_tabs().get(index) else {
             return;
         };
         if tab.pinned {
@@ -73,6 +78,18 @@ impl ImageViewerApp {
         }
         self.sync_to_tab();
         let closing_active = index == self.tab_manager.active_tab;
+        #[cfg(all(windows, feature = "argus-experiment"))]
+        let inherited_view = self.new_tab_view_mode();
+        #[cfg(all(windows, feature = "argus-experiment"))]
+        if self.argus_tab.open && self.tab_manager.close_last_for_non_explorer(index) {
+            self.tab_manager.active_mut().view_mode = inherited_view;
+            self.argus_tab.selected = true;
+            self.close_global_search();
+            self.sync_from_tab();
+            self.update_video_visibility();
+            self.save_preferences();
+            return;
+        }
         if self.tab_manager.close_tab(index) {
             self.save_preferences();
             self.request_window_close(&self.ui_ctx.clone());
@@ -86,7 +103,7 @@ impl ImageViewerApp {
     }
 
     pub(crate) fn main_tab_action(&mut self, index: usize, action: TabAction) {
-        if index >= self.tab_manager.tabs.len() {
+        if index >= self.tab_manager.visible_tabs().len() {
             return;
         }
         match action {

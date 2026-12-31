@@ -17,7 +17,7 @@ impl TabManager {
         let mut saved = SavedGroupTabs {
             active_tab: self.active_tab,
             tabs: self
-                .tabs
+                .visible_tabs()
                 .iter()
                 .map(|tab| SavedGroupTab {
                     appearance: tab.appearance.clone(),

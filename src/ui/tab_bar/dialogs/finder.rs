@@ -61,7 +61,7 @@ impl Row {
 impl Finder {
     pub(super) fn new(app: &ImageViewerApp) -> Self {
         let mut rows = Vec::new();
-        for (index, workspace) in app.tab_manager.tabs.iter().enumerate() {
+        for (index, workspace) in app.tab_manager.visible_tabs().iter().enumerate() {
             let mut add = |panel, path: &str, appearance: &TabAppearance| {
                 rows.push(Row::new(
                     TabTarget {

@@ -436,6 +436,15 @@ impl ArgusTab {
         self.visible = false;
     }
 
+    pub fn hide_for_exit(&mut self) {
+        self.hide();
+        if let Some(process) = self.process.as_mut() {
+            if matches!(process.child.try_wait(), Ok(None)) {
+                crate::ui::app::lifecycle::hide_process_windows(process.child.id());
+            }
+        }
+    }
+
     pub fn shutdown_now(&mut self) {
         self.stop(true);
     }

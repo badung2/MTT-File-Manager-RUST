@@ -16,6 +16,18 @@ impl ImageViewerApp {
         }
     }
 
+    /// Explicitly reveal the Explorer workspace; the independent Argus tab
+    /// stays open and its owned process stays warm.
+    pub(crate) fn select_explorer_tab(&mut self) {
+        if self.tab_manager.has_explorer_tabs() {
+            #[cfg(all(windows, feature = "argus-experiment"))]
+            {
+                self.argus_tab.selected = false;
+                self.argus_tab.hide();
+            }
+        }
+    }
+
     pub(crate) fn create_default_tab(&mut self) {
         if self.tab_navigation_blocked() {
             return;
@@ -34,13 +46,17 @@ impl ImageViewerApp {
     }
 
     pub(crate) fn create_default_main_tab(&mut self) {
-        let path = self.tab_preferences.location.resolve(
-            &self.navigation_state.current_path,
-            &self.tab_preferences.custom_path,
-        );
+        let current = if self.tab_manager.has_explorer_tabs() {
+            self.navigation_state.current_path.as_str()
+        } else {
+            self.tab_manager.last_closed_path().unwrap_or(&self.navigation_state.current_path)
+        };
+        let path = self.tab_preferences.location.resolve(current, &self.tab_preferences.custom_path);
         if !self.tab_navigation_blocked() {
             let ctrl = self.ui_ctx.input(|input| input.modifiers.ctrl);
-            self.open_tab_batch(None, &[path], ctrl, false);
+            if self.open_tab_batch(None, &[path], ctrl, false) {
+                self.select_explorer_tab();
+            }
         }
     }
 

@@ -3,7 +3,7 @@ use super::{TabManager, TabState, MAX_TABS};
 impl TabManager {
     pub(crate) fn can_append_tabs(&self, count: usize) -> bool {
         count > 0
-            && count <= MAX_TABS.saturating_sub(self.tabs.len())
+            && count <= MAX_TABS.saturating_sub(self.visible_tabs().len())
             && self.next_id.checked_add(count).is_some()
     }
 
@@ -14,11 +14,16 @@ impl TabManager {
             return None;
         }
 
-        let first_index = self.tabs.len();
+        let first_index = self.visible_tabs().len();
         let first_id = self.next_id;
         for (offset, tab) in tabs.iter_mut().enumerate() {
             tab.id = first_id + offset;
             tab.pinned = false;
+        }
+        if self.explorer_placeholder {
+            self.tabs.clear();
+            self.explorer_placeholder = false;
+            self.active_tab = 0;
         }
         self.tabs.extend(tabs);
         self.next_id = first_id + (self.tabs.len() - first_index);
@@ -37,8 +42,7 @@ impl TabManager {
         tab.group_mode = current.group_mode;
         tab.group_descending = current.group_descending;
         self.next_id += 1;
-        self.tabs.push(tab);
-        Some(self.tabs.len() - 1)
+        Some(self.insert_explorer_tab(tab, self.tabs.len()))
     }
 
     /// Add a tab and switch to it, preserving the existing explicit API.

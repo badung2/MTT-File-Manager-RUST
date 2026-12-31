@@ -1939,6 +1939,7 @@ organizer:
   status_recovering: "Recovering watcher"
 
 notifications:
+  exit_waiting_for_file_operations: "Closing when the active file operations finish. You may cancel them in the progress panel."
   close: "Close notification"
   initial_indexing_preparing: "Preparing the initial file and folder index..."
   initial_indexing_progress: "Initial indexing in progress: %{count} items indexed."

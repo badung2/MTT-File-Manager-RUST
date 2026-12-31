@@ -145,6 +145,7 @@ impl ImageViewerApp {
         self.tab_manager.active_tab = first_index + saved.active_tab.min(saved.tabs.len() - 1);
         self.tab_manager.restore_tag_titles(&self.tag_definitions);
 
+        self.select_explorer_tab();
         self.sync_from_tab();
         self.update_video_visibility();
         self.save_preferences();
@@ -270,6 +271,7 @@ impl ImageViewerApp {
         };
         self.tab_manager.active_tab = first_index;
         self.tab_manager.restore_tag_titles(&self.tag_definitions);
+        self.select_explorer_tab();
         self.sync_from_tab();
         self.update_video_visibility();
         self.save_preferences();

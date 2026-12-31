@@ -124,17 +124,35 @@ while ($watch.Elapsed.TotalSeconds -lt 240) {
         Start-Sleep -Milliseconds 250
         if (Find-Result) {
             Keys '{ENTER}'
-            Start-Sleep -Milliseconds 800
-            Keys '^l'
-            Start-Sleep -Milliseconds 350
-            # The address field displays the actual navigated folder. Use the
-            # clipboard only on the verified disposable app: never send keys
-            # or read a clipboard from an unrelated foreground window.
-            Set-Clipboard -Value 'MTT fixture sentinel'
-            Keys '^c'
-            Start-Sleep -Milliseconds 400
-            if ((Get-Clipboard -Raw).TrimEnd('\') -ne $ExpectedFolder.TrimEnd('\')) {
-                throw 'Global search result did not navigate to the exact unique fixture folder.'
+            # The address field displays the actual navigated folder. The UI
+            # and clipboard can complete asynchronously. Re-select the exact
+            # address and copy it with a fresh sentinel on each bounded attempt;
+            # neither an empty clipboard nor an old address is a pass.
+            $exactAddress = $false
+            $lastAddress = ''
+            for ($attempt = 0; $attempt -lt 6; $attempt++) {
+                Start-Sleep -Milliseconds 600
+                Keys '^l'
+                Start-Sleep -Milliseconds 350
+                $sentinel = 'MTT fixture sentinel ' + [guid]::NewGuid().ToString('N')
+                Set-Clipboard -Value $sentinel
+                Keys '^c'
+                for ($poll = 0; $poll -lt 8; $poll++) {
+                    Start-Sleep -Milliseconds 150
+                    if ([InstalledMttSmokeWindow]::GetForegroundWindow() -ne $wnd) {
+                        throw 'MTT lost foreground focus; no clipboard read.'
+                    }
+                    try { $address = [string](Get-Clipboard -Raw) } catch { $address = '' }
+                    if ($address -and $address -ne $sentinel) {
+                        $lastAddress = $address.TrimEnd('\')
+                        if ($lastAddress -eq $ExpectedFolder.TrimEnd('\')) { $exactAddress = $true }
+                        break
+                    }
+                }
+                if ($exactAddress) { break }
+            }
+            if (-not $exactAddress) {
+                throw "Global search did not navigate to the exact fixture folder after bounded address-copy retries. Observed: '$lastAddress'."
             }
             Write-Host ('Built-in Global Search indexed and navigated to unique folder: {0:N1}s' -f $watch.Elapsed.TotalSeconds)
             return

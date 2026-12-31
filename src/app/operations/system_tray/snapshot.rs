@@ -31,7 +31,7 @@ impl ImageViewerApp {
         let active = self.tab_manager.active().id;
         let workspaces = self
             .tab_manager
-            .tabs
+            .visible_tabs()
             .iter()
             .map(|tab| {
                 let is_active = tab.id == active;
@@ -85,7 +85,11 @@ impl ImageViewerApp {
             .collect();
         Snapshot {
             workspaces,
-            active_path: display_path(&self.navigation_state.current_path),
+            active_path: if self.tab_manager.has_explorer_tabs() {
+                display_path(&self.navigation_state.current_path)
+            } else {
+                rust_i18n::t!("tabs.task_manager").to_string()
+            },
             active_icon: LocationKind::for_path(&self.navigation_state.current_path),
             hidden_at: None,
         }

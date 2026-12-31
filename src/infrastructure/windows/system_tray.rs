@@ -68,6 +68,21 @@ pub(crate) fn take_action() -> Option<TrayAction> {
     PENDING_ACTIONS.with(|q| q.borrow_mut().pop_front())
 }
 
+/// WM_CLOSE from the tray coordinator is posted after this priority action.
+/// Recognize an explicit exit before the normal close-to-tray route, without
+/// consuming an unrelated queued open, activation, or session request.
+pub(crate) fn take_explicit_exit() -> bool {
+    PENDING_ACTIONS.with(|q| {
+        let mut queue = q.borrow_mut();
+        if queue.front() == Some(&TrayAction::Exit) {
+            queue.pop_front();
+            true
+        } else {
+            false
+        }
+    })
+}
+
 fn queue_action(action: TrayAction) -> bool {
     PENDING_ACTIONS.with(|q| {
         let mut queue = q.borrow_mut();

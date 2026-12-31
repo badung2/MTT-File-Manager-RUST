@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory=$true)][string]$Installer,
     [Parameter(Mandatory=$true)][string]$ReleaseDirectory,
-    [Parameter(Mandatory=$true)][switch]$DisposableCi
+    [Parameter(Mandatory=$true)][switch]$DisposableCi,
+    [switch]$LifecycleOnly
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -61,6 +62,7 @@ function Assert-Installed {
         $s[0].StartName -ne 'LocalSystem' -or $s[0].PathName -ne ('"' + (Join-Path $install 'mtt-search-service.exe') + '"')) {
         throw 'Expected protected LocalSystem automatic search service is not running.'
     }
+    if ($s[0].DisplayName -ne 'BD Explorer Search Indexer') { throw 'Installed search service display label does not show BD Explorer.' }
     foreach ($name in @('mtt-file-manager.exe','mtt-search-service.exe','pdfium.dll')) {
         if ((Get-FileHash (Join-Path $install $name)).Hash -ne (Get-FileHash (Join-Path $release $name)).Hash) {
             throw "Installed binary does not match verified build: $name"
@@ -100,7 +102,6 @@ $administrators = Get-LocalGroup -SID 'S-1-5-32-544'
 if (Get-LocalGroupMember -Group $administrators | Where-Object SID -eq $account.SID) {
     throw 'Test account unexpectedly has administrator membership.'
 }
-$cred = [pscredential]::new("$env:COMPUTERNAME\$user",$secret)
 $public = [Environment]::GetFolderPath('CommonDocuments')
 $initial = (New-Item -ItemType Directory -Path (Join-Path $public ('MTT-Start-'+[guid]::NewGuid().ToString('N')))).FullName
 $testName = 'MTTIndexProbe-'+[guid]::NewGuid().ToString('N').Substring(0,12)
@@ -110,26 +111,83 @@ $app = $null
 try {
     $appArgs = @{FilePath=(Join-Path $install 'mtt-file-manager.exe');
         ArgumentList=@('--open-folder',('"{0}"' -f $initial)); WorkingDirectory=$install; PassThru=$true}
-    $denied = $false
-    try {
-        $app = Start-Process @appArgs -Credential $cred -LoadUserProfile
-    } catch {
-        $errorCause = $_.Exception
-        while ($errorCause -and $errorCause -isnot [ComponentModel.Win32Exception]) {
-            $errorCause = $errorCause.InnerException
-        }
-        $denied = $errorCause -and $errorCause.NativeErrorCode -eq 740
-        if (-not $denied) { throw }
+    # Windows PowerShell 5.1 wraps the expected launch failure in an
+    # InvalidOperationException and can discard the original Win32 error.
+    # Call the same Win32 API directly to verify the numeric result, not a
+    # localized message. A wrongly accepted process is suspended and cleaned
+    # up before any application code can run.
+    Add-Type @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security;
+public static class MttElevationProbe {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct StartupInfo {
+        public uint size;
+        public IntPtr reserved, desktop, title;
+        public uint x,y,xSize,ySize,xChars,yChars,fill,flags;
+        public ushort showWindow,reservedSize;
+        public IntPtr reservedBytes,input,output,error;
     }
-    if (-not $denied) { throw 'A standard user launched the installed MTT without elevation.' }
-    Write-Host 'Standard-user CreateProcess failed with ERROR_ELEVATION_REQUIRED (740).'
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInfo {
+        public IntPtr process,thread;
+        public uint processId,threadId;
+    }
+    [DllImport("advapi32.dll",EntryPoint="CreateProcessWithLogonW",CharSet=CharSet.Unicode,SetLastError=true)]
+    private static extern bool CreateProcessWithLogon(
+        string user,string domain,IntPtr password,uint logonFlags,string application,
+        IntPtr commandLine,uint creationFlags,IntPtr environment,string workingDirectory,
+        ref StartupInfo startup,out ProcessInfo info);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    private static extern bool TerminateProcess(IntPtr process,uint exitCode);
+    [DllImport("kernel32.dll")]
+    private static extern uint WaitForSingleObject(IntPtr handle,uint timeout);
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    public static int TryCreate(string user,string domain,SecureString secret,string exe,string directory) {
+        IntPtr password=Marshal.SecureStringToGlobalAllocUnicode(secret);
+        try {
+            var startup=new StartupInfo();
+            startup.size=(uint)Marshal.SizeOf(typeof(StartupInfo));
+            ProcessInfo info;
+            // LOGON_WITH_PROFILE, CREATE_SUSPENDED, exact application name.
+            if (!CreateProcessWithLogon(user,domain,password,1,exe,IntPtr.Zero,4,
+                    IntPtr.Zero,directory,ref startup,out info))
+                return Marshal.GetLastWin32Error();
+            try {
+                if(!TerminateProcess(info.process,1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                if(WaitForSingleObject(info.process,10000)!=0)
+                    throw new InvalidOperationException("Unexpectedly accepted suspended fixture did not terminate.");
+            } finally {
+                CloseHandle(info.thread);
+                CloseHandle(info.process);
+            }
+            return 0;
+        } finally {
+            Marshal.ZeroFreeGlobalAllocUnicode(password);
+        }
+    }
+}
+'@
+    $launchError = [MttElevationProbe]::TryCreate($user,$env:COMPUTERNAME,$secret,$appArgs.FilePath,$install)
+    if ($launchError -ne 740) {
+        throw "Expected ERROR_ELEVATION_REQUIRED (740) for the verified standard-user account; Win32 returned $launchError."
+    }
+    Write-Host 'Standard-user CreateProcessWithLogonW failed with ERROR_ELEVATION_REQUIRED (740).'
 
     $app = Start-Process @appArgs
     & (Join-Path $PSScriptRoot 'search-installed-ui.ps1') -AppId $app.Id -SearchName $testName -ExpectedFolder $target -ExpectElevated
     $null = $app.CloseMainWindow()
     if (-not $app.WaitForExit(12000)) { $app.Kill(); $app.WaitForExit() }
-    $argusProof = Join-Path $PSScriptRoot '../../tools/windows-ui-check/argus-tab-smoke.ps1'
-    & $argusProof -Candidate $appArgs.FilePath -Mode installed -BaselineCandidate (Join-Path $release 'mtt-file-manager.exe')
+    if (-not $LifecycleOnly) {
+        $argusProof = Join-Path $PSScriptRoot '../../tools/windows-ui-check/argus-tab-smoke.ps1'
+        & $argusProof -Candidate $appArgs.FilePath -Mode installed -BaselineCandidate (Join-Path $release 'mtt-file-manager.exe')
+    } else {
+        Write-Host 'Installer lifecycle only; run argus-installed-only.ps1 separately on a fresh disposable runner for installed Argus desktop proof.'
+    }
     $userState = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MTT-File-Manager/state/app_state.db'
     # Verify a standard-user token cannot modify the elevated application's
     # installation directory, without changing process or filesystem policy.

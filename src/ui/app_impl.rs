@@ -252,6 +252,11 @@ impl eframe::App for ImageViewerApp {
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let _diagnostic_logic = crate::infrastructure::diagnostic_logger::SlowScope::new("logic");
+        // Handle a native close before any GPU wait or background work.
+        self.handle_pending_window_close(ctx);
+        if self.window_exit_committed {
+            return;
+        }
         self.poll_default_file_manager_action();
         crate::gpu_backend::glow_pacing::wait_for_previous_present(frame);
         // Real inter-frame interval tracking (captures hitches that stable_dt
@@ -277,6 +282,9 @@ impl eframe::App for ImageViewerApp {
         // and eframe only runs logic, not its tab-bar UI.
         self.poll_tab_transfer(ctx);
         self.handle_tray_and_close_events(ctx);
+        if self.window_exit_committed {
+            return;
+        }
         // "Open in main app" requests from the disk analyzer (WM_COPYDATA
         // queue or DB fallback); no-op until startup completes.
         crate::app::operations::external_open::process_external_open_requests(self, ctx);
@@ -294,6 +302,9 @@ impl eframe::App for ImageViewerApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.window_exit_committed {
+            return;
+        }
         // Vulkan and Glow explicitly opt out of DWM blending at startup.
         let alpha = frame
             .wgpu_render_state()
@@ -732,10 +743,23 @@ impl eframe::App for ImageViewerApp {
 
         // 7. Layout: Tab Bar (Top 1) - lightweight, always render
         app::layers::render_tab_bar_layer(self, ui, frame);
+        if self.window_exit_committed {
+            return;
+        }
 
         #[cfg(all(windows, feature = "argus-experiment"))]
         if self.argus_tab.selected {
-            self.argus_tab.show(ui, egui::Popup::is_any_open(ctx));
+            if self.exit_after_file_operations {
+                // The progress renderer's return value only describes global
+                // search occlusion; it is not a visibility test. Hide the
+                // real native Argus surface unconditionally during this wait
+                // so the progress, conflict and cancellation UI can be used.
+                self.argus_tab.hide();
+                let _ = crate::ui::components::copy_progress_panel::render(self, ctx);
+                app::notifications::render_notifications(self, ctx);
+            } else {
+                self.argus_tab.show(ui, egui::Popup::is_any_open(ctx));
+            }
             crate::ui::tab_drag_preview::finish_frame(ctx);
             self.last_ui_exit = Some(std::time::Instant::now());
             return;

@@ -725,6 +725,10 @@ pub struct ImageViewerApp {
     pub shell_op_proxy_hwnd: Option<HWND>,
     /// Explicit tray-menu exit bypasses the close-to-tray interception.
     pub tray_exit_requested: bool,
+    /// A normal exit waits for actual in-flight file work while its UI is
+    /// still accessible. Once committed, no later frame may reopen the window.
+    pub(crate) exit_after_file_operations: bool,
+    pub(crate) window_exit_committed: bool,
 
     // 3-stage startup: hidden -> maximize/resize -> reveal
     pub startup_tick: usize,

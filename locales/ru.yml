@@ -1936,6 +1936,7 @@ organizer:
   status_both_unavailable: "Источник и назначение недоступны"
   status_recovering: "Восстановление наблюдателя"
 notifications:
+  exit_waiting_for_file_operations: "Окно закроется после завершения текущих файловых операций. Их можно отменить на панели прогресса."
   close: "Закрыть уведомление"
   initial_indexing_preparing: "Подготовка начального индекса файлов и папок..."
   initial_indexing_progress: "Выполняется начальное индексирование: обработано элементов — %{count}."

@@ -10,6 +10,12 @@ use std::sync::Arc;
 impl ImageViewerApp {
     /// Sets up the "This PC" view without affecting history.
     pub fn setup_computer_view(&mut self) {
+        // Argus-only mode has a private backing slot, not an actual This PC
+        // tab. Do not build its listing or overwrite remembered visual
+        // preferences during tab changes, drive refreshes or file events.
+        if !self.tab_manager.has_explorer_tabs() {
+            return;
+        }
         self.active_tag_filter = None;
         // Invalidate results from the previous folder using the shared generation space.
         self.bump_folder_load_generation();

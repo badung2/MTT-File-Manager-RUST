@@ -75,6 +75,18 @@ pub(crate) struct SessionPanelTab {
 
 impl TabManagerSession {
     pub(crate) fn from_tab_manager(manager: &TabManager) -> Self {
+        // An Argus-only window has no Explorer session to restore. The
+        // restart format requires a browser, so create a normal default
+        // startup session rather than persist the invisible runtime slot.
+        if !manager.has_explorer_tabs() {
+            let mut startup = TabState::new_at_computer(0);
+            startup.inherit_visual_preferences(manager.active());
+            return Self {
+                version: SESSION_VERSION,
+                active_tab: 0,
+                tabs: vec![SessionTab::from_tab(&startup)],
+            };
+        }
         Self {
             version: SESSION_VERSION,
             active_tab: manager.active_tab,
@@ -195,6 +207,7 @@ impl TabManagerSession {
             active_tab: self.active_tab,
             next_id,
             closed_tabs: Vec::new(),
+            explorer_placeholder: false,
         }
     }
 }
@@ -207,6 +220,29 @@ fn valid_panel_tab_set(set: &SessionPanelTabSet) -> bool {
 mod tests {
     use super::*;
     use crate::domain::file_entry::ViewMode;
+
+    #[test]
+    fn argus_only_session_restores_a_default_browser_not_a_closed_folder() {
+        let mut manager = TabManager::new_at_path(r"C:\ClosedFolder");
+        manager.active_mut().view_mode = ViewMode::List;
+        manager.active_mut().show_preview_panel = false;
+        manager.active_mut().sort_mode = crate::domain::file_entry::SortMode::Date;
+        manager.active_mut().group_mode = crate::domain::file_entry::GroupMode::Type;
+        assert!(manager.close_last_for_non_explorer(0));
+        manager.active_mut().path = r"D:\InvisibleRuntimeSlot".into();
+        let session = TabManagerSession::from_tab_manager(&manager);
+        assert_eq!(session.tabs.len(), 1);
+        assert_eq!(session.active_path(), COMPUTER_VIEW_ID);
+        let restored = TabManagerSession::from_json(&session.to_json().unwrap())
+            .unwrap()
+            .into_tab_manager();
+        assert_eq!(restored.visible_tabs().len(), 1);
+        assert!(restored.active().is_computer_view);
+        assert_eq!(restored.active().view_mode, ViewMode::List);
+        assert!(!restored.active().show_preview_panel);
+        assert_eq!(restored.active().sort_mode, crate::domain::file_entry::SortMode::Date);
+        assert_eq!(restored.active().group_mode, crate::domain::file_entry::GroupMode::Type);
+    }
 
     #[test]
     fn custom_names_and_colors_survive_duplication_and_session_storage() {

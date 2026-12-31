@@ -457,7 +457,67 @@ fn flush_opengl_gpu_textures_for_reupload(app: &mut ImageViewerApp, reason: &str
     );
 }
 
+/// Hide the actual native window immediately, before ownership cleanup,
+/// preference persistence, logger flush or worker waits. Restrict popup
+/// enumeration to this process and its separately owned Argus PID.
+pub(crate) fn hide_closing_windows(app: &mut ImageViewerApp) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        if let Some(hwnd) = app.native_hwnd {
+            unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+        }
+        hide_process_windows(std::process::id());
+        #[cfg(feature = "argus-experiment")]
+        app.argus_tab.hide_for_exit();
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn hide_process_windows(pid: u32) {
+    use windows::{
+        core::BOOL,
+        Win32::{
+            Foundation::{HWND, LPARAM},
+            UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible, ShowWindowAsync, SW_HIDE},
+        },
+    };
+    unsafe extern "system" fn hide(hwnd: HWND, param: LPARAM) -> BOOL {
+        unsafe {
+            let mut owner = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut owner));
+            if owner == param.0 as u32 && IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_HIDE);
+            }
+        }
+        true.into()
+    }
+    unsafe { let _ = EnumWindows(Some(hide), LPARAM(pid as isize)); }
+}
+
+fn arm_exit_watchdog(delay: std::time::Duration) {
+    // Do not log from this thread: the logger itself may own the stuck lock.
+    let _ = std::thread::Builder::new()
+        .name("exit-watchdog".into())
+        .spawn(move || {
+            std::thread::sleep(delay);
+            crate::infrastructure::windows::terminate_current_process(0);
+        });
+}
+
+pub(crate) fn begin_committed_exit(app: &mut ImageViewerApp) {
+    // This outer deadline starts when the actual exit is committed, not
+    // while a file job runs. It also covers a stuck event-loop close,
+    // property/session save or shutdown FFI before the shorter watchdog.
+    arm_exit_watchdog(std::time::Duration::from_secs(30));
+    hide_closing_windows(app);
+}
+
 pub fn handle_exit(app: &mut ImageViewerApp) {
+    if !app.window_exit_committed {
+        // System-driven exits can bypass the ordinary custom titlebar route.
+        begin_committed_exit(app);
+    }
     #[cfg(all(windows, feature = "argus-experiment"))]
     app.argus_tab.shutdown_now();
     if let Some(size) = app.properties_windows.close_all() {
@@ -485,14 +545,8 @@ pub fn handle_exit(app: &mut ImageViewerApp) {
         );
     }
 
-    // Arm the failsafe after final persistence and before teardown or FFI.
-    // Do not log from this thread: the logger itself may own the stuck lock.
-    let _ = std::thread::Builder::new()
-        .name("exit-watchdog".into())
-        .spawn(|| {
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            crate::infrastructure::windows::terminate_current_process(0);
-        });
+    // Retain the tighter normal cleanup deadline after final persistence.
+    arm_exit_watchdog(std::time::Duration::from_secs(5));
 
     // ── Phase 1: cooperative shutdown ────────────────────────────────────
     // Persist queued cover removals while the DB and cover worker are available.
