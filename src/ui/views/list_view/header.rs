@@ -270,6 +270,23 @@ pub(super) fn render_list_header(
         ctx.sort_mode,
         ctx.sort_descending,
     );
+    if !row.resized.is_empty()
+        && ctx.folder_width_location.is_some()
+        && ctx.column_size_mode != ListColumnSizeMode::RememberPerFolder
+    {
+        // The first explicit separator drag freezes the displayed widths in
+        // this location. Leave the automatic mode for other folders untouched;
+        // otherwise the next frame (or window resize) would undo the user's drag.
+        let displayed: Vec<_> = columns::cells(ctx)
+            .iter()
+            .map(|cell| (cell.id, cell.width))
+            .collect();
+        ctx.column_size_mode = ListColumnSizeMode::RememberPerFolder;
+        ctx.width_overrides = Some(displayed.clone());
+        for (id, width) in displayed {
+            columns::set_width(ctx, id, width);
+        }
+    }
     for (id, width) in row.resized {
         if ctx.column_size_mode == ListColumnSizeMode::FitToPanel {
             autofit::on_header_resize(ui, ctx, id, width);

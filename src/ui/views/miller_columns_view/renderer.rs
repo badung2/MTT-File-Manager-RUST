@@ -88,8 +88,7 @@ pub fn render_miller_column(
         && ui.ctx().dragged_id().is_none()
     {
         let delta = ui
-            .input(|i| crate::ui::views::common::raw_wheel_delta(i, rect.height()))
-            .y;
+            .input(|i| crate::ui::views::wheel::delta(i, crate::ui::views::wheel::Axis::Rows, row_height, rect.height()));
         let current =
             egui::scroll_area::State::load(ui.ctx(), scroll_id).map_or(0.0, |state| state.offset.y);
         raw_wheel_scroll_offset(current, delta, (content_height - rect.height()).max(0.0))

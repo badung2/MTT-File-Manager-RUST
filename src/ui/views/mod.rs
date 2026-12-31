@@ -10,6 +10,7 @@ pub mod group_header;
 pub mod list_view;
 pub mod miller_columns_view;
 pub mod rectangle_selection;
+pub(crate) mod wheel;
 
 // Re-export for convenience
 pub use column_list_view::*;

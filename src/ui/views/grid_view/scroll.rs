@@ -23,15 +23,16 @@ pub(super) fn apply_scroll_input(
     target_scroll: &mut f32,
     max_scroll: f32,
     consume_scroll: bool,
+    row_stride: f32,
+    viewport_h: f32,
     interpolation_enabled: bool,
 ) {
-    let viewport_h = ui.available_height();
     let scroll_delta = if consume_scroll {
         ui.input(|i| {
             if interpolation_enabled {
-                i.smooth_scroll_delta.y
+                i.smooth_scroll_delta.y * GRID_SCROLL_SPEED
             } else {
-                crate::ui::views::common::raw_wheel_delta(i, viewport_h).y
+                crate::ui::views::wheel::delta(i, crate::ui::views::wheel::Axis::Rows, row_stride, viewport_h)
             }
         })
     } else {
@@ -39,7 +40,7 @@ pub(super) fn apply_scroll_input(
     };
 
     if scroll_delta != 0.0 {
-        *target_scroll += -scroll_delta * GRID_SCROLL_SPEED;
+        *target_scroll -= scroll_delta;
     }
 
     *target_scroll = target_scroll.clamp(0.0, max_scroll);

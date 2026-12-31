@@ -52,45 +52,39 @@ pub fn snap_rect_to_physical_pixels(ctx: &egui::Context, rect: egui::Rect) -> eg
     )
 }
 
-/// Unsmoothed mouse-wheel delta for one frame, replicating egui's wheel
-/// conversion (`WheelState::on_wheel_event`) so that scrolling with
-/// interpolation disabled keeps the same speed and modifier behavior as the
-/// smoothed path: `Line`/`Page` units are converted to points, Shift scrolls
-/// horizontally, Alt forces vertical, and Ctrl/Cmd is zoom (no scroll).
-pub fn raw_wheel_delta(input: &egui::InputState, viewport_height: f32) -> egui::Vec2 {
-    // egui `InputOptions` native default; not publicly readable from Context.
-    const LINE_SCROLL_SPEED: f32 = 40.0;
-
-    let mut total = egui::Vec2::ZERO;
-    for event in &input.events {
+/// Raw wheel events with egui's modifier routing, without its point multiplier.
+pub(super) fn wheel_events(input: &egui::InputState) -> impl Iterator<Item = (egui::MouseWheelUnit, egui::Vec2)> + '_ {
+    input.events.iter().filter_map(|event| {
         let egui::Event::MouseWheel {
             unit,
             delta,
             phase: egui::TouchPhase::Move,
             modifiers,
-        } = event
-        else {
-            continue;
-        };
-        // Ctrl/Cmd is egui's zoom modifier: the wheel zooms instead of scrolling.
+        } = event else { return None };
         if modifiers.matches_any(egui::Modifiers::COMMAND) {
-            continue;
+            return None; // Ctrl/Cmd zoom, not scrolling.
         }
-        let mut delta = match unit {
-            egui::MouseWheelUnit::Point => *delta,
-            egui::MouseWheelUnit::Line => *delta * LINE_SCROLL_SPEED,
-            egui::MouseWheelUnit::Page => *delta * viewport_height,
+        let horizontal = modifiers.matches_any(egui::Modifiers::SHIFT);
+        let vertical = modifiers.matches_any(egui::Modifiers::ALT);
+        let delta = if horizontal && !vertical {
+            egui::vec2(delta.x + delta.y, 0.0)
+        } else if !horizontal && vertical {
+            egui::vec2(0.0, delta.x + delta.y)
+        } else {
+            *delta
         };
-        let is_horizontal = modifiers.matches_any(egui::Modifiers::SHIFT);
-        let is_vertical = modifiers.matches_any(egui::Modifiers::ALT);
-        if is_horizontal && !is_vertical {
-            delta = egui::vec2(delta.x + delta.y, 0.0);
-        } else if !is_horizontal && is_vertical {
-            delta = egui::vec2(0.0, delta.x + delta.y);
-        }
-        total += delta;
-    }
-    total
+        Some((unit.clone(), delta))
+    })
+}
+
+/// Unsmoothed egui-default motion, retained for the settings input-mask test.
+#[cfg(test)]
+pub fn raw_wheel_delta(input: &egui::InputState, viewport_height: f32) -> egui::Vec2 {
+    wheel_events(input).map(|(unit, delta)| match unit {
+        egui::MouseWheelUnit::Point => delta,
+        egui::MouseWheelUnit::Line => delta * 40.0,
+        egui::MouseWheelUnit::Page => delta * viewport_height,
+    }).fold(egui::Vec2::ZERO, |sum, delta| sum + delta)
 }
 
 /// Gets file type string for display

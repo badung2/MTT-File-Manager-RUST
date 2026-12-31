@@ -18,20 +18,15 @@ pub(super) fn apply_input(
                 .is_none_or(|layer| layer.order == egui::Order::Background)
     });
     if pointer_over && !global_search_active {
-        let viewport_h = viewport_rect.height();
-        let delta = ui.input(|input| {
+        let horizontal_delta = ui.input(|input| {
             if interpolation_enabled {
-                input.smooth_scroll_delta
+                let delta = input.smooth_scroll_delta;
+                (if delta.x.abs() > 0.01 { delta.x } else { delta.y }) * 5.0
             } else {
-                crate::ui::views::common::raw_wheel_delta(input, viewport_h)
+                crate::ui::views::wheel::delta(input, crate::ui::views::wheel::Axis::Columns, COLUMN_WIDTH, viewport_rect.width())
             }
         });
-        let horizontal_delta = if delta.x.abs() > 0.01 {
-            delta.x
-        } else {
-            delta.y
-        };
-        *scroll_x -= horizontal_delta * 5.0;
+        *scroll_x -= horizontal_delta;
     }
     *scroll_x = scroll_x.clamp(0.0, max_scroll);
 }

@@ -32,6 +32,47 @@ fn edits_are_shared_by_location_and_survive_restart_without_inheritance() {
 }
 
 #[test]
+fn manually_resized_folder_can_override_auto_mode_after_reload() {
+    let db = Arc::new(AppStateDb::new_in_memory().unwrap());
+    let ctx = egui::Context::default();
+    let edited = location(r"C:\Example\Edited");
+    let unedited = location(r"C:\Example\Untouched");
+    let defaults = [(ColumnId::Name, 500.0), (ColumnId::Date, 160.0)];
+    let mut state = FolderWidths::default();
+    state.start(db.clone());
+    state.frame(&edited, &defaults, &ctx);
+    state.frame(&unedited, &defaults, &ctx);
+    assert!(!state.has_manual_widths(&edited));
+    assert!(!state.has_manual_widths(&unedited));
+    state.edit(
+        &edited,
+        &[(ColumnId::Name, 100.0), (ColumnId::Date, 160.0)],
+        &ctx,
+    );
+    assert!(state.has_manual_widths(&edited));
+    assert!(!state.has_manual_widths(&unedited));
+    assert!(state.flush(Duration::from_secs(2)));
+
+    let mut restored = FolderWidths::default();
+    restored.start(db.clone());
+    restored.frame(&edited, &defaults, &ctx);
+    let response = restored
+        .worker
+        .as_ref()
+        .unwrap()
+        .results
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    restored.handle(response);
+    let wider = [(ColumnId::Name, 900.0), (ColumnId::Date, 230.0)];
+    assert!(restored.has_manual_widths(&edited));
+    assert_eq!(restored.frame(&edited, &wider, &ctx), [(ColumnId::Name, 100.0), (ColumnId::Date, 160.0)]);
+    assert_eq!(restored.frame(&unedited, &wider, &ctx), wider);
+    assert!(!restored.has_manual_widths(&unedited));
+    assert!(db.load_column_widths(&unedited).unwrap().is_empty());
+}
+
+#[test]
 fn late_database_load_cannot_overwrite_a_resize_done_while_loading() {
     let ctx = egui::Context::default();
     let a = location(r"C:\Example");

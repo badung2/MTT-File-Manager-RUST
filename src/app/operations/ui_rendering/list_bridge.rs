@@ -400,10 +400,12 @@ impl ImageViewerApp {
         });
 
         let scroll_interpolation_enabled = self.uses_scroll_interpolation();
-        let folder_width_location = (self.explorer_preferences.column_size_mode
-            == crate::app::explorer_preferences::ListColumnSizeMode::RememberPerFolder
-            && !compact
-            && !column_list)
+        // Explicit widths are a location-specific override even when the
+        // general column mode is automatic. Compact views have no such header.
+        let folder_width_location = (!compact
+            && !column_list
+            && self.explorer_preferences.column_size_mode
+                != crate::app::explorer_preferences::ListColumnSizeMode::FitToPanel)
             .then(|| {
                 crate::domain::column_widths::WidthLocation::for_view(
                     &self.navigation_state.current_path,

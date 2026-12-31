@@ -136,6 +136,14 @@ impl FolderWidths {
             .collect()
     }
 
+    /// True only for an existing manual override (including edits not saved
+    /// yet). Visiting or automatically fitting a location never creates one.
+    pub fn has_manual_widths(&self, location: &WidthLocation) -> bool {
+        self.entries
+            .peek(location)
+            .is_some_and(|entry| !entry.values.is_empty())
+    }
+
     pub fn edit(
         &mut self,
         location: &WidthLocation,

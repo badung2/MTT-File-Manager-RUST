@@ -168,7 +168,7 @@ pub(super) fn render_results_panel(
         viewport_rect.width()
     };
 
-    // Mouse wheel scroll (same x5 multiplier as list view).
+    // Native wheel step uses the same row stride as the result list.
     let pointer_over = ui
         .ctx()
         .pointer_hover_pos()
@@ -178,13 +178,13 @@ pub(super) fn render_results_panel(
         let viewport_h = viewport_rect.height();
         let delta = ui.input(|i| {
             if scroll_interpolation_enabled {
-                i.smooth_scroll_delta.y
+                i.smooth_scroll_delta.y * SCROLL_SENSITIVITY
             } else {
-                crate::ui::views::common::raw_wheel_delta(i, viewport_h).y
+                crate::ui::views::wheel::delta(i, crate::ui::views::wheel::Axis::Rows, row_height, viewport_h)
             }
         });
         if delta != 0.0 {
-            app.global_search.scroll_offset_y -= delta * SCROLL_SENSITIVITY;
+            app.global_search.scroll_offset_y -= delta;
         }
     }
 

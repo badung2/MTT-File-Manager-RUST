@@ -351,6 +351,8 @@ pub fn render_grid_view(
         ctx.mut_scroll_offset_y,
         max_scroll,
         consume_scroll,
+        virtual_cell_h,
+        viewport_h,
         ctx.scroll_interpolation_enabled,
     );
     // Resolve the target before calculating the visual position, so a one-shot

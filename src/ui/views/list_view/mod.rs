@@ -39,11 +39,16 @@ pub fn render_list_view(
             .iter()
             .map(|column| (column.id, columns::width(ctx, column.id)))
             .collect();
-        ctx.width_overrides = Some(
-            ctx.columns
-                .folder_widths
-                .frame(location, &defaults, ui.ctx()),
-        );
+        let widths = ctx.columns.folder_widths.frame(location, &defaults, ui.ctx());
+        use crate::app::explorer_preferences::ListColumnSizeMode;
+        if ctx.column_size_mode == ListColumnSizeMode::RememberPerFolder
+            || ctx.columns.folder_widths.has_manual_widths(location)
+        {
+            // This is the effective mode for the current view only. The
+            // user's automatic preference still applies to untouched folders.
+            ctx.column_size_mode = ListColumnSizeMode::RememberPerFolder;
+            ctx.width_overrides = Some(widths);
+        }
     }
     crate::ui::components::inline_rename::clear_pending_name_click_outside(
         ui.ctx(),

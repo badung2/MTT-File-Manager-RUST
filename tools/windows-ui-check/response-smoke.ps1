@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory=$true)][string]$Candidate,
     [ValidateRange(1,12)][int]$Trials=5,
     [ValidateRange(0,600)][int]$SearchMiB=300,
+    [switch]$VerifyWheelDistance,
     [string]$OutputDirectory=(Join-Path $env:GITHUB_WORKSPACE 'response-proof')
 )
 $ErrorActionPreference='Stop'
@@ -75,6 +76,21 @@ public static class MttResponseProbe {
     public static void ClearTopMost(IntPtr hwnd) { SetWindowPos(hwnd,new IntPtr(-2),0,0,0,0,0x0013); }
     private static void CheckPoint(IntPtr hwnd,int x,int y) {
         if(GetForegroundWindow()!=hwnd || !OwnPoint(hwnd,x,y)) throw new InvalidOperationException("Input point is not owned by the foreground test window");
+    }
+    [DllImport("user32.dll",EntryPoint="SystemParametersInfoW",SetLastError=true)] private static extern bool GetSystemParameters(uint action,uint parameter,out uint value,uint flags);
+    [DllImport("user32.dll",EntryPoint="SystemParametersInfoW",SetLastError=true)] private static extern bool SetSystemParameters(uint action,uint parameter,IntPtr value,uint flags);
+    public static uint WheelLines() {
+        uint count; if(!GetSystemParameters(0x0068,0,out count,0)) throw new System.ComponentModel.Win32Exception();
+        return count;
+    }
+    public static void WheelLines(uint count) {
+        // SPI_SETWHEELSCROLLLINES and SPIF_SENDCHANGE, no profile/registry persist.
+        if(!SetSystemParameters(0x0069,count,IntPtr.Zero,2) || WheelLines()!=count) throw new System.ComponentModel.Win32Exception();
+    }
+    public static void Wheel(IntPtr hwnd,int x,int y,int amount) {
+        Move(hwnd,x,y); CheckPoint(hwnd,x,y);
+        if(GetAsyncKeyState(1)<0 || GetAsyncKeyState(0x10)<0 || GetAsyncKeyState(0x11)<0 || GetAsyncKeyState(0x12)<0) throw new InvalidOperationException("Unexpected modifier or button held");
+        mouse_event(0x0800,0,0,amount,UIntPtr.Zero);
     }
     public static void Move(IntPtr hwnd,int x,int y) { CheckPoint(hwnd,x,y); if(!SetCursorPos(x,y)) throw new InvalidOperationException("Cursor move failed"); }
     public static void Click(IntPtr hwnd,int x,int y) { Move(hwnd,x,y); Thread.Sleep(100); CheckPoint(hwnd,x,y); mouse_event(2,0,0,0,UIntPtr.Zero); Thread.Sleep(50); mouse_event(4,0,0,0,UIntPtr.Zero); }
@@ -195,6 +211,7 @@ public static class MttResponseProbe {
 '@
 $null=[MttResponseProbe]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $out=New-Item -ItemType Directory -Path $OutputDirectory -Force
+if($VerifyWheelDistance){$SearchMiB=0}
 $fixture=New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('MTT-Response-'+[Guid]::NewGuid().ToString('N')))
 $dragPath=Join-Path $fixture.FullName 'Drag'
 $wheelPath=Join-Path $fixture.FullName 'Wheel'
@@ -232,7 +249,7 @@ with sqlite3.connect(p) as db:
     db.executemany('INSERT INTO user_preferences VALUES (?,?)',[
       ('language','en'),('theme_mode','light'),('view_mode','list'),('interface_scale','1'),
       ('list_stripes_enabled','false'),('show_preview_panel','false'),('hover_preview','false'),
-      ('dual_panel_enabled','false'),('minimize_to_tray','false'),('window_is_maximized','false'),
+      ('dual_panel_enabled','false'),('minimize_to_tray','false'),('window_is_maximized','false'),('startup_location','computer'),
       ('window_width','1100'),('window_height','700'),('scroll_interpolation','true')])
     def cols(names):
         return {'columns':[{'id':name,'visible':True,'width':210.0 if name=='Name' else 90.0} for name in names]}
@@ -262,9 +279,18 @@ function Wait-Name([IntPtr]$h,[string]$label,[int]$seconds=20){
     throw "Expected visible element '$label'"
 }
 function Wait-Focus([IntPtr]$h) {
-    $null=[MttResponseProbe]::ShowWindowAsync($h,3); Start-Sleep -Milliseconds 700
-    $r=Bounds $h
-    if($r.Width -lt 920 -or $r.Height -lt 620){throw "Unexpected desktop size: $r"}
+    # Startup restores its own persisted geometry. Require the stable shared
+    # working area rather than an early, temporarily restored window rectangle.
+    for($attempt=0;$attempt -lt 12;$attempt++) {
+        $null=[MttResponseProbe]::ShowWindowAsync($h,3)
+        Start-Sleep -Milliseconds 500
+        $r=Bounds $h;$screen=[Windows.Forms.Screen]::FromHandle($h).WorkingArea
+        if($r.Width -ge $screen.Width-12 -and $r.Height -ge $screen.Height-12){
+            Start-Sleep -Milliseconds 250;$r2=Bounds $h
+            if($r -eq $r2){break}
+        }
+    }
+    if($r.Width -lt $screen.Width-12 -or $r.Height -lt $screen.Height-12){throw "Could not maximize to equivalent working area: $r / $screen"}
     if(-not [MttResponseProbe]::FocusByClick($h,($r.Left+[int]($r.Width*.77)),($r.Top+[int]($r.Height*.78)))) {throw 'Verified target could not be focused'}
     Start-Sleep -Milliseconds 350
 }
@@ -400,6 +426,96 @@ function Measure-Case([IntPtr]$h,[string]$app,[string]$phase,[string[]]$kinds,[i
     }
     Shot $h ("$app-$phase-$($kinds[0])-after")
 }
+# Verify settled distance, not first changed pixels or latency. Both active
+# apps receive the same real notch on the same synthetic Details-view listing.
+# Touch/drag timing remains the independent response proof above.
+function Read-FileRows([IntPtr]$h) {
+    foreach($e in (Elements $h)){
+        try{
+            $name=$e.Current.Name;$b=$e.Current.BoundingRectangle
+            if(-not $e.Current.IsOffscreen -and $name -match '^Item-(\d{4})(?:\.txt)?$' -and -not $b.IsEmpty -and $b.Height -gt 0 -and $b.Width -gt 0){
+                [pscustomobject]@{Index=[int]$Matches[1];Name=$name;Top=$b.Top;Bottom=$b.Bottom;Left=$b.Left;Width=$b.Width}
+            }
+        }catch{}
+    }
+}
+function Top-AtAnchor([IntPtr]$h,[double]$y,[double]$stride) {
+    $at=@(Read-FileRows $h | Where-Object {[Math]::Abs($_.Top-$y) -le [Math]::Min(2.0,$stride/8)} | Sort-Object Index -Unique)
+    if($at.Count -eq 1){return $at[0]}
+}
+function Wait-SettledRow([IntPtr]$h,[double]$anchor,[double]$stride,[int]$previous,[bool]$expectMotion){
+    # Software-rendered CI desktops can present hundreds of milliseconds late.
+    # Sample after quiescence and require three consecutive observations.
+    Start-Sleep -Milliseconds 1800
+    $deadline=[DateTime]::UtcNow.AddSeconds(8);$last=-1;$stable=0
+    do {
+        if([MttResponseProbe]::GetForegroundWindow() -ne $h){throw 'Wheel window lost verified foreground'}
+        $r=Top-AtAnchor $h $anchor $stride
+        if($null -ne $r -and (-not $expectMotion -or $r.Index -ne $previous)){
+            if($r.Index -eq $last){$stable++}else{$last=$r.Index;$stable=1}
+            if($stable -ge 3){return $r.Index}
+        }else{$stable=0}
+        Start-Sleep -Milliseconds 200
+    }while([DateTime]::UtcNow -lt $deadline)
+    throw 'No settled filename aligned with the real initial row anchor; inspect screenshots.'
+}
+function Verify-WheelDistance {
+    $old=[MttResponseProbe]::WheelLines()
+    $proof=[ordered]@{CandidateSHA256=(Get-FileHash -LiteralPath $exe).Hash;OriginalWheelLines=$old;Restored=$false;Cases=[Collections.Generic.List[object]]::new();Errors=[Collections.Generic.List[string]]::new();Method='Real Win32 mouse_event and live Windows SPI preferences on disposable Windows runner. Actual row names and aligned UIA coordinates, saved desktop screenshots; no fixed-pixel distance approximation.'}
+    try{
+        foreach($app in @('MTT','Explorer')){
+            $instance=$null
+            try{
+                $instance=if($app -eq 'MTT'){Open-Mtt $wheelPath}else{Open-Explorer $wheelPath}
+                $h=$instance.Handle
+                $null=[MttResponseProbe]::ShowWindowAsync($h,3);Start-Sleep -Seconds 2
+                Wait-Focus $h
+                if([MttResponseProbe]::GetDpiForWindow($h) -ne 96){throw 'Expected common 96 DPI'}
+                if($app -eq 'MTT'){$null=Wait-Name $h '240 items'}
+                $first=Find-Name $h 'Item-0000.txt';if(-not $first){$first=Wait-Name $h 'Item-0000'}
+                $second=Find-Name $h 'Item-0001.txt';if(-not $second){$second=Wait-Name $h 'Item-0001'}
+                $anchor=$first.Current.BoundingRectangle.Top
+                $stride=$second.Current.BoundingRectangle.Top-$anchor
+                $r=Bounds $h
+                if($stride -lt 12 -or $stride -gt 80){throw "Unexpected Details row spacing $stride"}
+                $visible=@(Read-FileRows $h | Where-Object {$_.Top -ge $anchor-1 -and $_.Bottom -le $r.Bottom-24} | Sort-Object Index -Unique)
+                # Real Details viewport may differ from Explorer; one page is
+                # its own visible row count, allowing a partial/overlap row.
+                if($visible.Count -lt 6){throw 'Could not establish visible row count from actual file geometry'}
+                $x=[int]($r.Left+$r.Width*.78);$y=[int]($r.Top+$r.Height*.55)
+                [MttResponseProbe]::Move($h,$x,$y);Start-Sleep -Milliseconds 700
+                Shot $h "$app-wheel-distance-initial"
+                foreach($case in @(@{Name='disabled';Lines=[uint32]0;Parts=@(-120);Expected=0}, @{Name='one';Lines=[uint32]1;Parts=@(-120);Expected=1}, @{Name='three';Lines=[uint32]3;Parts=@(-120);Expected=3}, @{Name='five';Lines=[uint32]5;Parts=@(-120);Expected=5}, @{Name='four-quarter-detents';Lines=[uint32]3;Parts=@(-30,-30,-30,-30);Expected=3}, @{Name='page';Lines=[uint32]::MaxValue;Parts=@(-120);Expected=$null})){
+                    [MttResponseProbe]::WheelLines($case.Lines);Start-Sleep -Milliseconds 850
+                    if([MttResponseProbe]::WheelLines() -ne $case.Lines){throw 'Live wheel setting did not match'}
+                    $initial=Top-AtAnchor $h $anchor $stride;if($null -eq $initial -or $initial.Index -ne 0){throw 'Expected Item-0000 at unchanged row anchor before input'}
+                    Shot $h "$app-$($case.Name)-before"
+                    foreach($part in $case.Parts){[MttResponseProbe]::Wheel($h,$x,$y,$part);Start-Sleep -Milliseconds 90}
+                    try{$moved=Wait-SettledRow $h $anchor $stride 0 ($case.Lines -ne 0)}finally{Shot $h "$app-$($case.Name)-after"}
+                    $pass=if($case.Name -eq 'page'){[Math]::Abs($moved-$visible.Count) -le 1}else{$moved -eq $case.Expected}
+                    $proof.Cases.Add([pscustomobject]@{App=$app;Case=$case.Name;WheelLines=$case.Lines;ActualTopIndex=$moved;Expected=$case.Expected;VisibleFullRows=$visible.Count;RowStride=$stride;AnchorY=$anchor;Passed=$pass})
+                    Write-Host "$app $($case.Name): one total detent moved $moved rows (expected $($case.Expected), own page rows $($visible.Count)); passed=$pass"
+                    if(-not $pass){$proof.Errors.Add("$app $($case.Name): incorrect row count $moved")}
+                    if($case.Lines -ne 0){
+                        [MttResponseProbe]::Wheel($h,$x,$y,120)
+                        $reset=Wait-SettledRow $h $anchor $stride $moved $true
+                        if($reset -ne 0){throw "Reverse wheel did not restore the actual first row: $reset"}
+                    }
+                    Shot $h "$app-$($case.Name)-restored"
+                }
+            }catch{$proof.Errors.Add("$app : "+$_.Exception.Message)}
+            finally{
+                if($instance){if($app -eq 'MTT'){Close-Mtt $instance}else{[MttResponseProbe]::ClearTopMost($instance.Handle);$instance.Window.Quit()}}
+            }
+        }
+    }finally{
+        try{[MttResponseProbe]::WheelLines($old);$proof.Restored=([MttResponseProbe]::WheelLines() -eq $old)}catch{$proof.Errors.Add('Could not restore original wheel setting: '+$_.Exception.Message)}
+        $proof | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $out.FullName 'wheel-distance.json')
+    }
+    if(-not $proof.Restored -or $proof.Errors.Count -gt 0 -or $proof.Cases.Count -ne 12){throw 'Native wheel-distance proof incomplete. Inspect wheel-distance.json and screenshots.'}
+    Write-Host 'PASS both native Details views honor live 0/1/3/5/page settings and four fractional detents; original wheel setting restored.'
+}
+if($VerifyWheelDistance){Verify-WheelDistance;exit 0}
 $os=Get-CimInstance Win32_OperatingSystem
 $meta=[ordered]@{OS=$os.Caption;Build=$os.BuildNumber;CandidateSHA256=(Get-FileHash -LiteralPath $exe).Hash;ProfileLegacyScrollInterpolation=$true;SearchFixtureMiB=$SearchMiB;Trials=$Trials;Screen=[Windows.Forms.Screen]::PrimaryScreen.Bounds.ToString()}
 foreach($app in @('MTT','Explorer')){

@@ -85,14 +85,15 @@ fn prepare_scrollbar(
                 .is_none_or(|layer| layer.order == egui::Order::Background)
     });
     if pointer_over && !global_search_active {
+        let character_width = ui.text_style_height(&egui::TextStyle::Body) * 0.5;
         let delta = ui.input(|input| {
             if interpolation_enabled {
-                input.smooth_scroll_delta.x
+                input.smooth_scroll_delta.x * 5.0
             } else {
-                crate::ui::views::common::raw_wheel_delta(input, rect.height()).x
+                crate::ui::views::wheel::delta(input, crate::ui::views::wheel::Axis::Horizontal, character_width, rect.width())
             }
         });
-        *scroll_x = (*scroll_x - delta * 5.0).clamp(0.0, max_scroll);
+        *scroll_x = (*scroll_x - delta).clamp(0.0, max_scroll);
     }
     let track = Rect::from_min_max(
         egui::pos2(rect.left(), rect.bottom() - SCROLLBAR_HEIGHT),

@@ -74,6 +74,8 @@ pub(super) fn render_virtualized_content(
         ctx.mut_scroll_offset_y,
         max_scroll,
         consume_scroll,
+        row_height,
+        viewport_h,
         ctx.scroll_interpolation_enabled,
     );
 

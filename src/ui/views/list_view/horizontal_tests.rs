@@ -107,7 +107,7 @@ fn horizontal_wheel_scrolls_only_when_global_search_is_closed() {
                 false,
             );
         });
-        assert_eq!(scroll_x, if global_search_active { 0.0 } else { 100.0 });
+        assert_eq!(scroll_x, if global_search_active { 0.0 } else { 20.0 });
     }
 }
 
