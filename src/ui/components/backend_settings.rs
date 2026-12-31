@@ -20,8 +20,7 @@ pub fn render_backend_settings_section(
     ui: &mut egui::Ui,
     active: ActiveGraphics<'_>,
     gpu_backend_preference: &mut String,
-    scroll_interpolation_enabled: &mut bool,
-) -> (bool, bool) {
+) -> bool {
     let ActiveGraphics {
         backend: active_backend,
         device: active_gpu_device,
@@ -32,7 +31,7 @@ pub fn render_backend_settings_section(
         &t!("settings.graphics_description"),
     );
     Group::new(&t!("settings.group_rendering")).show(ui, |card| {
-        let backend_changed = card.row(|ui| {
+        card.row(|ui| {
             SettingRow::new(&t!("settings.backend_title"))
                 .icon(SettingsIcon::Display)
                 .badge(Badge::RequiresRestart)
@@ -53,15 +52,7 @@ pub fn render_backend_settings_section(
                     active_fact(ui, &t!("settings.gpu_active"), &device);
                     changed
                 })
-        });
-        let interpolation_changed = card.row(|ui| {
-            SettingRow::new(&t!("settings.graphics_interpolation"))
-                .icon(SettingsIcon::List)
-                .description(&t!("settings.graphics_interpolation_description"))
-                .warning(&t!("settings.graphics_interpolation_opengl_warning"))
-                .toggle(ui, scroll_interpolation_enabled)
-        });
-        (backend_changed, interpolation_changed)
+        })
     })
 }
 

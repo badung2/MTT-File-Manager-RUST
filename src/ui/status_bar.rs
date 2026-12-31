@@ -103,21 +103,22 @@ pub(crate) fn render_status_bar(
             }
 
             // === COMMAND PALETTE button ===
-            if widgets::toggle_icon_button_sized(
-                ui,
-                svg_manager,
-                "command",
-                false,
-                &format!(
-                    "{} ({})",
-                    t!("command_palette.title"),
-                    shortcuts.label(crate::app::shortcuts::ShortcutAction::CommandPalette)
-                ),
-                theme::ICON_SIZE_SM,
-                1.0,
-                0.75,
-            )
-            .clicked()
+            if crate::ui::command_palette::COMMAND_PALETTE_ENABLED
+                && widgets::toggle_icon_button_sized(
+                    ui,
+                    svg_manager,
+                    "command",
+                    false,
+                    &format!(
+                        "{} ({})",
+                        t!("command_palette.title"),
+                        shortcuts.label(crate::app::shortcuts::ShortcutAction::CommandPalette)
+                    ),
+                    theme::ICON_SIZE_SM,
+                    1.0,
+                    0.75,
+                )
+                .clicked()
             {
                 action = StatusBarAction::OpenCommandPalette;
             }

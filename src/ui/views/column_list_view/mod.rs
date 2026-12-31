@@ -218,10 +218,15 @@ pub fn render_column_list_view(
         ));
     }
 
-    if let Some(state) = ctx.rectangle_selection_state.filter(|state| {
-        state.view == RectangleSelectionView::ColumnList && state.generation == ctx.generation
-    }) {
-        super::rectangle_selection::paint_overlay(ui, state, viewport_rect, current_scroll, 0.0);
+    if !ctx.is_item_dragging && ctx.drag_started_item.is_none() && ctx.renaming_state.is_none() {
+        super::rectangle_selection::paint_overlay(
+            ui,
+            ctx.rectangle_selection_state.filter(|state| {
+                state.view == RectangleSelectionView::ColumnList
+                    && state.generation == ctx.generation
+            }),
+            ctx.rectangle_selection_frame,
+        );
     }
 
     if ctx.items.is_empty() {

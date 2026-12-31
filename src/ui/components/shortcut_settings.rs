@@ -58,6 +58,11 @@ pub fn render_shortcut_settings_section(
         .description(&t!("settings.shortcuts_reserved_note"))
         .show(ui, |card| {
             for action in ShortcutAction::CONFIGURABLE {
+                if action == ShortcutAction::CommandPalette
+                    && !crate::ui::command_palette::COMMAND_PALETTE_ENABLED
+                {
+                    continue;
+                }
                 changed |= card.row(|ui| render_action_row(ui, action, shortcuts, editor_state));
             }
         });

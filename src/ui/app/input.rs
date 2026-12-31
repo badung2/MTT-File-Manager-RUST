@@ -125,7 +125,8 @@ pub fn handle_input(app: &mut ImageViewerApp, ctx: &egui::Context) {
         }
         return;
     }
-    if ctx.input(|input| input.viewport().focused.unwrap_or(false))
+    if crate::ui::command_palette::COMMAND_PALETTE_ENABLED
+        && ctx.input(|input| input.viewport().focused.unwrap_or(false))
         && app.can_open_command_palette(ctx)
         && crate::ui::command_palette::consume_toggle(&app.shortcuts, ctx)
     {

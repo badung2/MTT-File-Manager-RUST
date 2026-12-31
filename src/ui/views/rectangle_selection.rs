@@ -627,25 +627,46 @@ fn rects_intersect(a: Rect, b: Rect) -> bool {
     a.min.x < b.max.x && b.min.x < a.max.x && a.min.y < b.max.y && b.min.y < a.max.y
 }
 
+fn overlay_rect(
+    state: Option<&RectangleSelectionState>,
+    frame: &RectangleSelectionFrame,
+    pointer: Pos2,
+) -> Option<Rect> {
+    let viewport = frame.viewport_rect?;
+    let anchor = match state {
+        Some(state) => state.anchor_content,
+        None => frame.screen_to_content(frame.start_screen_pos?)?,
+    };
+    let pointer_content = frame.screen_to_content(pointer)?;
+    let content_to_screen =
+        viewport.min.to_vec2() - egui::vec2(frame.current_scroll_x, frame.current_scroll_y);
+    Some(
+        Rect::from_two_pos(anchor, pointer_content)
+            .translate(content_to_screen)
+            .intersect(viewport),
+    )
+}
+
 pub fn paint_overlay(
     ui: &egui::Ui,
-    state: &RectangleSelectionState,
-    viewport_rect: Rect,
-    current_scroll_x: f32,
-    current_scroll_y: f32,
+    state: Option<&RectangleSelectionState>,
+    frame: &RectangleSelectionFrame,
 ) {
-    let content_rect = state.content_rect();
-    let screen_rect = Rect::from_min_max(
-        egui::pos2(
-            viewport_rect.left() + content_rect.left() - current_scroll_x,
-            viewport_rect.top() + content_rect.top() - current_scroll_y,
-        ),
-        egui::pos2(
-            viewport_rect.left() + content_rect.right() - current_scroll_x,
-            viewport_rect.top() + content_rect.bottom() - current_scroll_y,
-        ),
-    )
-    .intersect(viewport_rect);
+    if state.is_none() && frame.start_screen_pos.is_none() {
+        return;
+    }
+    if !ui.input(|input| input.pointer.primary_down() && !input.key_pressed(egui::Key::Escape)) {
+        return;
+    }
+    // Geometry is ready now, but selection state is updated after the view renders.
+    // Draw from this frame's pointer, including on the frame that starts the drag.
+    let Some(screen_rect) = ui
+        .ctx()
+        .pointer_latest_pos()
+        .and_then(|pointer| overlay_rect(state, frame, pointer))
+    else {
+        return;
+    };
 
     if screen_rect.width() <= 1.0 || screen_rect.height() <= 1.0 {
         return;
@@ -670,6 +691,43 @@ mod tests {
         let mut values: Vec<_> = indices.into_iter().collect();
         values.sort_unstable();
         values
+    }
+
+    #[test]
+    fn marquee_uses_current_pointer_on_start_and_after_scrolling() {
+        let viewport = Rect::from_min_max(egui::pos2(20.0, 30.0), egui::pos2(220.0, 230.0));
+        let mut frame = RectangleSelectionFrame::default();
+        let metrics = RectangleSelectionMetrics::List(ListRectangleMetrics {
+            count: 100,
+            row_height: 20.0,
+            content_width: 500.0,
+            content_height: 2000.0,
+        });
+        frame.begin(viewport, 10.0, 100.0, 300.0, 1800.0, Some(metrics.clone()));
+        frame.request_start(egui::pos2(50.0, 60.0));
+        let pointer = egui::pos2(90.0, 120.0);
+        assert_eq!(
+            overlay_rect(None, &frame, pointer),
+            Some(Rect::from_two_pos(egui::pos2(50.0, 60.0), pointer)),
+        );
+        let mut state = RectangleSelectionState::new(
+            RectangleSelectionView::List,
+            frame.screen_to_content(egui::pos2(50.0, 60.0)).unwrap(),
+            FxHashSet::default(),
+            FxHashSet::default(),
+            RectangleSelectionModifiers::default(),
+            0,
+        );
+        state.current_content = frame.screen_to_content(pointer).unwrap();
+        frame.begin(viewport, 30.0, 180.0, 300.0, 1800.0, Some(metrics));
+        assert_eq!(
+            overlay_rect(Some(&state), &frame, egui::pos2(120.0, 250.0)),
+            Some(Rect::from_min_max(
+                egui::pos2(30.0, 30.0),
+                egui::pos2(120.0, 230.0),
+            )),
+        );
+        assert_eq!(overlay_rect(None, &frame, pointer), None);
     }
 
     #[test]

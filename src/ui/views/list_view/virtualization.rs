@@ -228,15 +228,14 @@ pub(super) fn render_virtualized_content(
         ));
     }
 
-    if let Some(state) = ctx.rectangle_selection_state.filter(|state| {
-        matches!(state.view, RectangleSelectionView::List) && state.generation == ctx.generation
-    }) {
+    if !ctx.is_item_dragging && ctx.drag_started_item.is_none() && ctx.renaming_state.is_none() {
         crate::ui::views::rectangle_selection::paint_overlay(
             ui,
-            state,
-            viewport_rect,
-            scroll_x,
-            current_scroll,
+            ctx.rectangle_selection_state.filter(|state| {
+                matches!(state.view, RectangleSelectionView::List)
+                    && state.generation == ctx.generation
+            }),
+            ctx.rectangle_selection_frame,
         );
     }
 
