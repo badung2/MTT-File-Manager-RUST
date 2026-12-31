@@ -1,5 +1,25 @@
 use super::*;
-use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::{
+    CoGetApartmentType, StructuredStorage::PROPVARIANT, APTTYPE, APTTYPEQUALIFIER,
+    APTTYPEQUALIFIER_IMPLICIT_MTA, APTTYPE_MAINSTA, APTTYPE_STA,
+};
+
+// Match grouping_worker::run: own an explicit STA reference for the entire
+// property-schema request and release all native interfaces before leaving it.
+fn on_property_worker(test: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        let com = super::super::super::com_scope::ComScope::sta();
+        assert!(com.is_initialized(), "grouping worker must own COM");
+        let mut kind = APTTYPE::default();
+        let mut qualifier = APTTYPEQUALIFIER::default();
+        unsafe { CoGetApartmentType(&mut kind, &mut qualifier) }.unwrap();
+        assert!(kind == APTTYPE_STA || kind == APTTYPE_MAINSTA);
+        assert_ne!(qualifier, APTTYPEQUALIFIER_IMPLICIT_MTA);
+        test();
+    })
+    .join()
+    .unwrap();
+}
 
 fn band(group: Option<SchemaGroup>) -> (u32, String) {
     match group.expect("registered property grouping") {
@@ -10,64 +30,67 @@ fn band(group: Option<SchemaGroup>) -> (u32, String) {
 
 #[test]
 fn duration_uses_windows_ranges_instead_of_a_group_for_each_exact_value() {
-    let _com = super::super::super::metadata::utils::ComGuard::new().unwrap();
-    let duration = PropertyId {
-        fmtid: 0x64440490_4c8b_11d1_8b70_080036b11a03,
-        pid: 3,
-    };
-    let grouping = PropertyGrouping::new(duration).unwrap();
-    assert_eq!(
-        unsafe { grouping.description.GetGroupingRange().unwrap() },
-        PDGR_ENUMERATED
-    );
-    let seconds = |seconds: u64| PropertyValue(PROPVARIANT::from(seconds * 10_000_000));
-    let first = band(grouping.classify(&seconds(10)));
-    let same = band(grouping.classify(&seconds(30)));
-    let longer = band(grouping.classify(&seconds(600)));
-    assert_eq!(first, same);
-    assert_ne!(first.0, longer.0);
-    assert!(!first.1.is_empty());
+    on_property_worker(|| {
+        let duration = PropertyId {
+            fmtid: 0x64440490_4c8b_11d1_8b70_080036b11a03,
+            pid: 3,
+        };
+        let grouping = PropertyGrouping::new(duration).unwrap();
+        assert_eq!(
+            unsafe { grouping.description.GetGroupingRange().unwrap() },
+            PDGR_ENUMERATED
+        );
+        let seconds = |seconds: u64| PropertyValue(PROPVARIANT::from(seconds * 10_000_000));
+        let first = band(grouping.classify(&seconds(10)));
+        let same = band(grouping.classify(&seconds(30)));
+        let longer = band(grouping.classify(&seconds(600)));
+        assert_eq!(first, same);
+        assert_ne!(first.0, longer.0);
+        assert!(!first.1.is_empty());
+    });
 }
 
 #[test]
 fn bitrate_uses_the_property_schema_without_hardcoded_thresholds() {
-    let _com = super::super::super::metadata::utils::ComGuard::new().unwrap();
-    let bitrate = PropertyId {
-        fmtid: 0x64440490_4c8b_11d1_8b70_080036b11a03,
-        pid: 4,
-    };
-    let grouping = PropertyGrouping::new(bitrate).unwrap();
-    assert_eq!(
-        unsafe { grouping.description.GetGroupingRange().unwrap() },
-        PDGR_ENUMERATED
-    );
-    let first = band(grouping.classify(&PropertyValue(PROPVARIANT::from(1_000_u32))));
-    let same = band(grouping.classify(&PropertyValue(PROPVARIANT::from(10_000_u32))));
-    let higher = band(grouping.classify(&PropertyValue(PROPVARIANT::from(200_000_u32))));
-    assert_eq!(first, same);
-    assert_ne!(first.0, higher.0);
+    on_property_worker(|| {
+        let bitrate = PropertyId {
+            fmtid: 0x64440490_4c8b_11d1_8b70_080036b11a03,
+            pid: 4,
+        };
+        let grouping = PropertyGrouping::new(bitrate).unwrap();
+        assert_eq!(
+            unsafe { grouping.description.GetGroupingRange().unwrap() },
+            PDGR_ENUMERATED
+        );
+        let first = band(grouping.classify(&PropertyValue(PROPVARIANT::from(1_000_u32))));
+        let same = band(grouping.classify(&PropertyValue(PROPVARIANT::from(10_000_u32))));
+        let higher = band(grouping.classify(&PropertyValue(PROPVARIANT::from(200_000_u32))));
+        assert_eq!(first, same);
+        assert_ne!(first.0, higher.0);
+    });
 }
 
 #[test]
 fn video_data_rate_does_not_inherit_unrelated_audio_bands_when_windows_provides_no_enum_ranges() {
-    let _com = super::super::super::metadata::utils::ComGuard::new().unwrap();
-    let bitrate = PropertyId {
-        fmtid: 0x64440491_4c8b_11d1_8b70_080036b11a03,
-        pid: 8,
-    };
-    let grouping = PropertyGrouping::new(bitrate).unwrap();
-    assert_eq!(
-        unsafe { grouping.description.GetGroupingRange().unwrap() },
-        PDGR_DYNAMIC
-    );
-    let first = grouping.classify(&PropertyValue(PROPVARIANT::from(100_000_u32)));
-    let higher = grouping.classify(&PropertyValue(PROPVARIANT::from(200_000_u32)));
-    match (first, higher) {
-        (Some(SchemaGroup::Text(first)), Some(SchemaGroup::Text(higher))) => {
-            assert_ne!(first, higher)
+    on_property_worker(|| {
+        let bitrate = PropertyId {
+            fmtid: 0x64440491_4c8b_11d1_8b70_080036b11a03,
+            pid: 8,
+        };
+        let grouping = PropertyGrouping::new(bitrate).unwrap();
+        assert_eq!(
+            unsafe { grouping.description.GetGroupingRange().unwrap() },
+            PDGR_DYNAMIC
+        );
+        let first = grouping.classify(&PropertyValue(PROPVARIANT::from(100_000_u32)));
+        let higher = grouping.classify(&PropertyValue(PROPVARIANT::from(200_000_u32)));
+        match (first, higher) {
+            (Some(SchemaGroup::Text(first)), Some(SchemaGroup::Text(higher))) => {
+                assert_ne!(first, higher)
+            }
+            _ => panic!("dynamic video properties must not borrow unrelated audio bitrate thresholds"),
         }
-        _ => panic!("dynamic video properties must not borrow unrelated audio bitrate thresholds"),
-    }
+    });
 }
 
 #[test]
