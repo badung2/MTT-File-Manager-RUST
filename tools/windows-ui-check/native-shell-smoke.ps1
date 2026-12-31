@@ -778,30 +778,134 @@ print("Persisted context menu style:", expected)
 '@ | python '-'
     if ($LASTEXITCODE) { throw 'Context menu style was not persisted by the setting.' }
 }
+function Test-RenderedRadioSelected($Frame,$Row) {
+    # The existing settings radio painter draws a filled dot 18px from
+    # the row's left edge at the seeded 96 DPI / scale 1. Sample the actual
+    # center and a blank interior patch; do not trust only UIA selection.
+    $x=[int][Math]::Round($Row.Left+18); $y=[int][Math]::Round($Row.Top+$Row.Height/2)
+    $fillX=[int][Math]::Round($Row.Right-24)
+    if (-not $Frame.Rect.Contains($x-1,$y-1) -or -not $Frame.Rect.Contains($x+1,$y+1) -or
+        -not $Frame.Rect.Contains($fillX,$y)) { throw 'The setting radio is clipped outside the actual captured frame.' }
+    $fill=$Frame.Bitmap.GetPixel($fillX-$Frame.Rect.Left,$y-$Frame.Rect.Top)
+    $colored=0
+    for ($dy=-1;$dy -le 1;$dy++) {
+        for ($dx=-1;$dx -le 1;$dx++) {
+            $pixel=$Frame.Bitmap.GetPixel($x+$dx-$Frame.Rect.Left,$y+$dy-$Frame.Rect.Top)
+            $contrast=[Math]::Abs([int]$pixel.R-[int]$fill.R)+[Math]::Abs([int]$pixel.G-[int]$fill.G)+[Math]::Abs([int]$pixel.B-[int]$fill.B)
+            if ($contrast -ge 100) { $colored++ }
+        }
+    }
+    return ($colored -ge 5)
+}
 function Set-ContextMenuStyle([IntPtr]$Handle,[string]$Label,[string]$Expected) {
     Ensure-Foreground $Handle $app.Id
-    [Windows.Forms.SendKeys]::SendWait('^,')
-    try { $choice=Wait-Visible $Handle $Label 3 }
-    catch {
-        [Windows.Forms.SendKeys]::SendWait('^f')
-        Start-Sleep -Milliseconds 300
-        [Windows.Forms.Clipboard]::SetText('메뉴 스타일')
-        [Windows.Forms.SendKeys]::SendWait('^v')
+    $otherLabel=if ($Expected -eq 'windows') { 'BD Explorer 메뉴' } else { '윈도우 원본 메뉴' }
+    $phase="07-style-"+$Expected
+    $before=Read-ScreenFrame $Handle
+    try {
+        [Windows.Forms.SendKeys]::SendWait('^,')
+        try { $null=Wait-Visible $Handle $Label 3 }
+        catch {
+            [Windows.Forms.SendKeys]::SendWait('^f')
+            Start-Sleep -Milliseconds 300
+            [Windows.Forms.Clipboard]::SetText('메뉴 스타일')
+            [Windows.Forms.SendKeys]::SendWait('^v')
+            Start-Sleep -Milliseconds 500
+            [Windows.Forms.SendKeys]::SendWait('{ENTER}')
+            $null=Wait-Visible $Handle $Label
+        }
+        $deadline=[DateTime]::UtcNow.AddSeconds(20)
+        $stableSince=[DateTime]::UtcNow; $previous=''; $clicked=$false
+        do {
+            $choice=Get-VisibleMenuRow $Handle $Label
+            $other=Get-VisibleMenuRow $Handle $otherLabel
+            if (-not $choice -or -not $other -or -not $choice.Current.IsEnabled) {
+                $previous=''
+                Start-Sleep -Milliseconds 150
+                continue
+            }
+            $rect=$choice.Current.BoundingRectangle; $otherRect=$other.Current.BoundingRectangle
+            $key="$rect|$otherRect"
+            if ($key -ne $previous) {
+                $previous=$key; $stableSince=[DateTime]::UtcNow
+                Start-Sleep -Milliseconds 150
+                continue
+            }
+            if (([DateTime]::UtcNow-$stableSince).TotalMilliseconds -lt 600) {
+                Start-Sleep -Milliseconds 150
+                continue
+            }
+            $bounds=Get-WindowBounds $Handle
+            $x=[int]($rect.Left+$rect.Width/2); $y=[int]($rect.Top+$rect.Height/2)
+            Move-Real $Handle ($x-$bounds.Left) ($y-$bounds.Top)
+            Start-Sleep -Milliseconds 250
+            $choice=Get-VisibleMenuRow $Handle $Label
+            $other=Get-VisibleMenuRow $Handle $otherLabel
+            $pointer=New-Object LocalSearchCapture+Point
+            if (-not $choice -or -not $other -or -not $choice.Current.IsEnabled -or
+                ("$($choice.Current.BoundingRectangle)|$($other.Current.BoundingRectangle)") -ne $key -or
+                -not [LocalSearchCapture]::GetCursorPos([ref]$pointer) -or $pointer.X -ne $x -or $pointer.Y -ne $y -or
+                -not [LocalSearchCapture]::OwnPoint($Handle,$x,$y) -or [LocalSearchCapture]::GetForegroundWindow() -ne $Handle) {
+                $previous=''
+                continue
+            }
+            $frame=Read-ScreenFrame $Handle
+            try {
+                if (-not (Measure-RowPaint $before $frame $rect) -or -not (Measure-RowPaint $before $frame $otherRect) -or
+                    (Test-RenderedRadioSelected $frame $rect) -or -not (Test-RenderedRadioSelected $frame $otherRect)) {
+                    Start-Sleep -Milliseconds 150
+                    continue
+                }
+                $frame.Bitmap.Save((Join-Path $out.FullName "$phase-before-click.png"),[Drawing.Imaging.ImageFormat]::Png)
+                $choice=Get-VisibleMenuRow $Handle $Label
+                if (-not $choice -or "$($choice.Current.BoundingRectangle)" -ne "$rect" -or
+                    -not $choice.Current.IsEnabled -or -not [LocalSearchCapture]::OwnPoint($Handle,$x,$y)) {
+                    $previous=''
+                    continue
+                }
+                Write-Host "Actually painted settings radio: '$otherLabel' selected; click '$Label' once at ($x,$y)."
+                [LocalSearchCapture]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero)
+                Start-Sleep -Milliseconds 110
+                [LocalSearchCapture]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero)
+                $clicked=$true
+                break
+            } finally { $frame.Bitmap.Dispose() }
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if (-not $clicked) { throw "No stable, actually painted unselected settings radio '$Label'; refused click." }
         Start-Sleep -Milliseconds 500
-        [Windows.Forms.SendKeys]::SendWait('{ENTER}')
-        $choice=Wait-Visible $Handle $Label
-    }
-    $rect=$choice.Current.BoundingRectangle
-    $bounds=Get-WindowBounds $Handle
-    Click-Real $Handle ([int]($rect.Left+$rect.Width/2-$bounds.Left)) ([int]($rect.Top+$rect.Height/2-$bounds.Top))
-    Assert-ContextMenuPreference $Expected
-    Capture-Rect $Handle ("07-style-"+$Expected)
+        Capture-Rect $Handle "$phase-after-click"
+        Assert-ContextMenuPreference $Expected
+        $deadline=[DateTime]::UtcNow.AddSeconds(8)
+        $painted=$false
+        do {
+            $choice=Get-VisibleMenuRow $Handle $Label
+            $other=Get-VisibleMenuRow $Handle $otherLabel
+            if ($choice -and $other) {
+                $frame=Read-ScreenFrame $Handle
+                try {
+                    if ((Test-RenderedRadioSelected $frame $choice.Current.BoundingRectangle) -and
+                        -not (Test-RenderedRadioSelected $frame $other.Current.BoundingRectangle)) {
+                        $frame.Bitmap.Save((Join-Path $out.FullName "$phase.png"),[Drawing.Imaging.ImageFormat]::Png)
+                        $painted=$true
+                        break
+                    }
+                } finally { $frame.Bitmap.Dispose() }
+            }
+            Start-Sleep -Milliseconds 200
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if (-not $painted) { throw "Persisted '$Expected', but selected radio did not visually update." }
+        Write-Host "Actual painted settings selection and persisted mode agree: $Expected."
+    } catch {
+        # Never click twice or hide the failing state. The artifact must show
+        # the real control/notification even when the DB assertion fails.
+        Capture-Rect $Handle "$phase-failure"
+        throw
+    } finally { $before.Bitmap.Dispose() }
+
     [Windows.Forms.SendKeys]::SendWait('{ESC}')
     $deadline=[DateTime]::UtcNow.AddSeconds(5)
     do {
-        $root=[Windows.Automation.AutomationElement]::FromHandle($Handle)
-        $el=Find-Element $root $Label
-        if (-not $el -or $el.Current.IsOffscreen) { return }
+        if (-not (Get-VisibleMenuRow $Handle $Label)) { return }
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
     throw 'Settings dialog did not close.'
