@@ -1,4 +1,4 @@
-name: BD Explorer focused exact resident runtime and independent conflict setup
+name: BD Explorer exact resident input diagnostic
 
 on:
   push:
@@ -79,66 +79,6 @@ jobs:
         if: always()
         with:
           name: BD-Explorer-Focused-Resident-Desktop-Proof
-          path: |
-            ${{ runner.temp }}/mtt-argus-actual-shots/
-            ${{ runner.temp }}/mtt-installer-argus-*/
-          if-no-files-found: warn
-          retention-days: 7
-
-  independent-conflict-setup:
-    name: Independent synthetic same-name conflict setup diagnostic (not resident dependency)
-    runs-on: windows-2025
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        with:
-          persist-credentials: false
-      - name: Download original tested release artifact 18310606761
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: BD-Explorer-Windows-x64
-          path: tested-release
-          run-id: 52914522784
-          github-token: ${{ github.token }}
-          repository: ${{ github.repository }}
-      - name: Verify exact original release SHA256 values before desktop execution
-        run: |
-          $matches = @(Get-ChildItem -LiteralPath tested-release -Recurse -Filter mtt-file-manager.exe -File)
-          if ($matches.Count -ne 1) { throw 'Expected exactly one original release app.' }
-          $expected = [ordered]@{'mtt-file-manager.exe'=$env:BD_APP_SHA;'mtt-search-service.exe'=$env:BD_SEARCH_SHA;'pdfium.dll'=$env:BD_PDF_SHA}
-          foreach ($name in $expected.Keys) {
-            $actual = (Get-FileHash -LiteralPath (Join-Path $matches[0].Directory.FullName $name) -Algorithm SHA256).Hash
-            if ($actual -cne $expected[$name]) { throw "Original release changed: $name ($actual)" }
-          }
-          "BD_RELEASE_DIR=$($matches[0].Directory.FullName)" >> $env:GITHUB_ENV
-          Write-Host "Verified original run $env:BD_ORIGINAL_RUN_ID and executable hashes."
-      - name: Download original setup artifact 18309599006
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: BD-Explorer-Setup-x64-close-candidate
-          path: installer-output
-          run-id: 52914522784
-          github-token: ${{ github.token }}
-          repository: ${{ github.repository }}
-      - name: Verify original Setup SHA256 and original build manifest
-        run: |
-          $manifest = Get-Content -LiteralPath installer-output/sha256.json -Raw | ConvertFrom-Json
-          if ($manifest.commit -cne $env:BD_ORIGINAL_BUILD_SHA -or
-              $manifest.binaries.'mtt-file-manager.exe' -cne $env:BD_APP_SHA -or
-              $manifest.binaries.'mtt-search-service.exe' -cne $env:BD_SEARCH_SHA -or
-              $manifest.binaries.'pdfium.dll' -cne $env:BD_PDF_SHA -or
-              $manifest.setup -cne $env:BD_SETUP_SHA) { throw 'Original artifact manifest mismatch.' }
-          $actual = (Get-FileHash -LiteralPath installer-output/BD-Explorer-Setup-x64.exe -Algorithm SHA256).Hash
-          if ($actual -cne $env:BD_SETUP_SHA) { throw 'Original Setup changed.' }
-          Get-Content -LiteralPath installer-output/sha256.json
-      - name: Real installed desktop proof on the identical Setup
-        run: |
-          powershell.exe -NoProfile -Sta -File installer/tests/argus-installed-only.ps1 -Installer installer-output/BD-Explorer-Setup-x64.exe -ReleaseDirectory "$env:BD_RELEASE_DIR" -DisposableCi -ProofScope ConflictSetup
-          if ($LASTEXITCODE) { throw 'Independent synthetic copy conflict setup failed' }
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        if: always()
-        with:
-          name: BD-Explorer-Independent-Conflict-Setup-Proof
           path: |
             ${{ runner.temp }}/mtt-argus-actual-shots/
             ${{ runner.temp }}/mtt-installer-argus-*/

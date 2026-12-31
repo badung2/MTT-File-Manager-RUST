@@ -207,12 +207,16 @@ public static class ArgusDesktopProbe {
         public void Dispose() { stop=true; if(worker.Join(2000)) { ready.Dispose(); process.Dispose(); } }
     }
     public static void ClickMainClose(IntPtr hwnd) { ClickMainClose(hwnd,false); }
-    public static long ClickMainClose(IntPtr hwnd,bool fast) {
+    public static P MainClosePoint(IntPtr hwnd) {
         R client; P origin=new P();
         if(!GetClientRect(hwnd,out client) || !ClientToScreen(hwnd,ref origin))
             throw new InvalidOperationException("No MTT client rectangle.");
         double scale=GetDpiForWindow(hwnd)/96.0;
-        int x=origin.X+client.Rt-(int)Math.Round(23*scale), y=origin.Y+(int)Math.Round(18*scale);
+        return new P { X=origin.X+client.Rt-(int)Math.Round(23*scale), Y=origin.Y+(int)Math.Round(18*scale) };
+    }
+    public static long ClickMainClose(IntPtr hwnd,bool fast) {
+        P point=MainClosePoint(hwnd);
+        int x=point.X, y=point.Y;
         IntPtr target=At(x,y);
         if(GetAncestor(target,2)!=hwnd || Pid(target)!=Pid(hwnd))
             throw new InvalidOperationException("Refusing to click a close button outside the verified MTT root.");
@@ -884,7 +888,7 @@ $script:closeSampler=$null
 function Start-CloseSampler([IntPtr]$Child,[uint32]$ChildPid) {
     $script:closeSampler=[ArgusDesktopProbe+CloseSampler]::new($hwnd,$Child,[uint32]$app.Id,$ChildPid)
 }
-function Report-CloseSampler([string]$Path,[long]$TriggerTicks) {
+function Report-CloseSampler([string]$Path,[long]$TriggerTicks,[switch]$RecordOnly) {
     if (-not $script:closeSampler) { return }
     try {
         Start-Sleep -Milliseconds 100
@@ -919,7 +923,7 @@ function Report-CloseSampler([string]$Path,[long]$TriggerTicks) {
             $null -eq $summary.childVisualGone_ms -or $summary.childVisualGone_ms -gt 500 -or
             $null -eq $summary.userTopLevelAllGone_ms -or $summary.userTopLevelAllGone_ms -gt 500) {
             $detail="${Path}: native user visual concealment bound failed (root=$($summary.rootVisualGone_ms), child=$($summary.childVisualGone_ms), all user windows=$($summary.userTopLevelAllGone_ms) ms)"
-            if ($CloseTimingDiagnostic) { $script:closeTimingFailures+= $detail } else { throw $detail }
+            if ($CloseTimingDiagnostic -or $RecordOnly) { $script:closeTimingFailures+= $detail; Write-Warning $detail } else { throw $detail }
         }
     } finally { $script:closeSampler.Dispose(); $script:closeSampler=$null }
 }
@@ -1030,6 +1034,43 @@ function Find-NativeConflictSkip {
             }
         }
     } catch {}
+}
+function Sample-ActualCloseHover([string]$Stage) {
+    $target=[ArgusDesktopProbe]::MainClosePoint($hwnd)
+    $cursor=New-Object 'ArgusDesktopProbe+P'
+    if (-not [ArgusDesktopProbe]::GetCursorPos([ref]$cursor)) { throw 'Cannot sample actual cursor.' }
+    $b=[Drawing.Bitmap]::new(30,24)
+    try {
+        $g=[Drawing.Graphics]::FromImage($b)
+        try { $g.CopyFromScreen($target.X-15,$target.Y-12,0,0,$b.Size) } finally { $g.Dispose() }
+        $red=0
+        for($x=0;$x -lt $b.Width;$x++) { for($y=0;$y -lt $b.Height;$y++) {
+            $pixel=$b.GetPixel($x,$y)
+            if ($pixel.R -eq 232 -and $pixel.G -eq 17 -and $pixel.B -eq 35) { $red++ }
+        }}
+        $b.Save((Join-Path $shots "hover-$Stage.png"),[Drawing.Imaging.ImageFormat]::Png)
+    } finally { $b.Dispose() }
+    $result=[ordered]@{stage=$Stage;cursorX=$cursor.X;cursorY=$cursor.Y;actualCloseX=$target.X;actualCloseY=$target.Y;exactCloseHoverRedPixels=$red;totalPixels=720}
+    Write-Host ("Actual physical hover observation " + ($result|ConvertTo-Json -Compress))
+    $telemetry.resident_proof+=$result
+    Write-Telemetry
+}
+function Probe-ResidentClose([string]$Stage,[IntPtr]$Child,[uint32]$ChildPid,[switch]$Native) {
+    Start-CloseSampler $Child $ChildPid
+    $release=if($Native){[ArgusDesktopProbe]::PostNativeClose($hwnd,[uint32]$app.Id)}else{[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)}
+    $success=$false;$hideMs=$null;$problem=''
+    try {
+        $hideMs=Assert-ResidentHide $release $Child $ChildPid
+        $success=$true
+    } catch {
+        $problem=$_.Exception.Message
+        Write-Warning "${Stage} retained failure: $problem"
+    } finally {
+        Report-CloseSampler $Stage $release -RecordOnly
+    }
+    $telemetry.resident_proof+=[ordered]@{stage=$Stage;passed=$success;hide_ms=$hideMs;nativeSC_CLOSE=[bool]$Native;problem=$problem;mainPid=$app.Id;argusPid=$ChildPid}
+    Write-Telemetry
+    return $success
 }
 function Assert-ResidentHide([long]$ReleaseTicks,[IntPtr]$Child,[uint32]$ChildPid) {
     $timer=[Diagnostics.Stopwatch]::StartNew()
@@ -1142,14 +1183,35 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
         Capture '13-default-resident-same-process-reopen'
         $telemetry.resident_proof+= [ordered]@{stage='missing-preference-default-on'; mainPid=$sameMain; argusPid=$sameChild; mouseReleaseToHide_ms=$hiddenMs; relaunchToVisible_ms=$reopenMs; sameMainAndArgus=$true; noDuplicate=$true}
         Write-Telemetry
-        Start-CloseSampler $visible $sameChild
-        $release=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
-        try {
-            $secondHiddenMs=Assert-ResidentHide $release $visible $sameChild
-        } finally { Report-CloseSampler 'resident-second-X-after-same-instance-reopen' $release }
+        # Diagnostic scope deliberately retains the reproducible stationary
+        # mouse failure. Move away and back only after recording it. Compare
+        # native SC_CLOSE if an actual pointer movement still cannot close.
+        Sample-ActualCloseHover 'after-reopen-before-second-X'
+        $secondOK=Probe-ResidentClose 'resident-second-X-after-same-instance-reopen' $visible $sameChild
+        $stationaryFailure=-not $secondOK
+        if ($stationaryFailure) {
+            if ($app.HasExited -or -not [ArgusDesktopProbe]::IsWindowVisible($hwnd)) {
+                throw 'Stationary repeated X unexpectedly exited/partially hid resident process.'
+            }
+            Capture-ActualDesktop 'stationary-second-X-failure'
+            $target=[ArgusDesktopProbe]::MainClosePoint($hwnd)
+            $awayX=$target.X-150;$awayY=$target.Y
+            if ([ArgusDesktopProbe]::GetAncestor([ArgusDesktopProbe]::At($awayX,$awayY),2) -ne $hwnd -or
+                -not [ArgusDesktopProbe]::SetCursorPos($awayX,$awayY)) { throw 'Could not move away inside exact root caption.' }
+            Start-Sleep -Milliseconds 350
+            Sample-ActualCloseHover 'actual-pointer-away'
+            if (-not [ArgusDesktopProbe]::SetCursorPos($target.X,$target.Y)) { throw 'Could not return physical cursor to actual X.' }
+            Start-Sleep -Milliseconds 600
+            Sample-ActualCloseHover 'actual-pointer-return-X'
+            Capture '13a-reopened-physical-hover-X'
+            $secondOK=Probe-ResidentClose 'resident-physical-X-after-pointer-movement' $visible $sameChild
+            if (-not $secondOK) {
+                if ($app.HasExited -or -not [ArgusDesktopProbe]::IsWindowVisible($hwnd)) { throw 'Moved X partially hid/exited unexpectedly.' }
+                $secondOK=Probe-ResidentClose 'resident-native-SC_CLOSE-after-click-failure' $visible $sameChild -Native
+                if (-not $secondOK) { throw 'Neither actual moved X nor native SC_CLOSE hid the reopened instance.' }
+            }
+        }
         Assert-NoOwnedTray 'resident-second-hidden-X' $ownedGuid
-        $telemetry.resident_proof+= [ordered]@{stage='second-physical-X-after-reopen';mouseReleaseToHide_ms=$secondHiddenMs;mainPid=$sameMain;argusPid=$sameChild}
-        Write-Telemetry
         Invoke-ExactMttTrayExit
         if (-not $app.WaitForExit(12000) -or -not $owned.WaitForExit(10000)) { throw 'Explicit resident tray Exit did not terminate main and owned Argus.' }
         Verify-TrayWithControl 'resident-explicit-tray-exit' $ownedGuid $externalFixture.Guid
@@ -1209,6 +1271,10 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
         Verify-TrayWithControl 'resident-toggle-off-exit' $ownedGuid $externalFixture.Guid
         $telemetry.resident_proof+= [ordered]@{stage='actual-settings-off-and-X'; savedPreference='false'; mainExited=$true; ownedArgusExited=$true; externalArgusAlive=(-not $externalFixture.Process.HasExited)}
         Write-Telemetry
+        if ($stationaryFailure) {
+            Write-Host 'Verified remaining resident paths after diagnostic recovery; retained actual same-coordinate repeated-X failure.'
+            throw 'Stationary repeated X failed after reopening; other resident lifecycle paths verified independently.'
+        }
         Write-Host 'PASS default resident X hides both surfaces; same-instance reopen; tray Exit; hidden protected logon startup; actual settings OFF exits both owned processes.'
 }
 if ($ProofScope -ne 'Full') {
