@@ -16,7 +16,12 @@ using System.Text;
 using System.Threading;
 public static class LocalSearchCapture {
     [StructLayout(LayoutKind.Sequential)]
-    public struct Rect { public int Left, Top, Right, Bottom; }
+    public struct Rect {
+        public int Left, Top, Right, Bottom;
+        public int Width { get { return Right-Left; } }
+        public int Height { get { return Bottom-Top; } }
+        public bool IsEmpty { get { return Width<=0 || Height<=0; } }
+    }
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
@@ -147,6 +152,63 @@ public static class LocalSearchCapture {
             if(!GetTokenInformation(token,20,out value,4,out n)) throw new System.ComponentModel.Win32Exception();
             return value!=0;
         } finally { CloseHandle(token); }
+    }
+    // The stock #32768 menu window may not expose UI Automation descendants,
+    // in particular across the hosted runner's elevated desktop. Read the
+    // visible Win32 menu itself via documented User32 APIs instead.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MenuBarInfo {
+        public uint cbSize;
+        public Rect rcBar;
+        public IntPtr hMenu, hwndMenu;
+        public uint flags;
+    }
+    [DllImport("user32.dll",SetLastError=true)] private static extern bool GetMenuBarInfo(IntPtr hwnd,int objId,int item,ref MenuBarInfo info);
+    [DllImport("user32.dll",SetLastError=true)] private static extern int GetMenuItemCount(IntPtr menu);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="GetMenuStringW",SetLastError=true)]
+    private static extern int GetMenuString(IntPtr menu,uint item,StringBuilder text,int chars,uint flags);
+    [DllImport("user32.dll",SetLastError=true)] private static extern uint GetMenuState(IntPtr menu,uint item,uint flags);
+    [DllImport("user32.dll",SetLastError=true)] private static extern bool GetMenuItemRect(IntPtr hwnd,IntPtr menu,uint item,out Rect rect);
+    public class NativeMenuItem {
+        public string Name { get; set; }
+        public bool IsEnabled { get; set; }
+        public Rect BoundingRectangle { get; set; }
+        // Keep the existing menu action/capture code compatible with UIA.
+        public NativeMenuItem Current { get { return this; } }
+    }
+    public static NativeMenuItem[] VisibleMenuItems(IntPtr popup) {
+        const int OBJID_CLIENT=-4;
+        const uint MF_BYPOSITION=0x400;
+        var info=new MenuBarInfo();
+        info.cbSize=(uint)Marshal.SizeOf(typeof(MenuBarInfo));
+        if (!GetMenuBarInfo(popup,OBJID_CLIENT,0,ref info) || info.hMenu==IntPtr.Zero)
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),"GetMenuBarInfo popup");
+        int count=GetMenuItemCount(info.hMenu);
+        if(count<0) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),"GetMenuItemCount");
+        Console.WriteLine("Actual popup HMENU=0x{0:X} Win32 count={1}",info.hMenu.ToInt64(),count);
+        var results=new System.Collections.Generic.List<NativeMenuItem>();
+        for(uint position=0;position<count;position++) {
+            var text=new StringBuilder(2048);
+            GetMenuString(info.hMenu,position,text,text.Capacity,MF_BYPOSITION);
+            uint state=GetMenuState(info.hMenu,position,MF_BYPOSITION);
+            Rect itemRect;
+            if(!GetMenuItemRect(IntPtr.Zero,info.hMenu,position,out itemRect) || itemRect.IsEmpty) {
+                var itemInfo=new MenuBarInfo();
+                itemInfo.cbSize=info.cbSize;
+                if(!GetMenuBarInfo(popup,OBJID_CLIENT,(int)position+1,ref itemInfo)) {
+                    Console.WriteLine("Menu item {0} no rect (text='{1}', state=0x{2:X})",position,text,state);
+                    continue;
+                }
+                itemRect=itemInfo.rcBar;
+            }
+            if (text.Length==0 || itemRect.IsEmpty) continue;
+            results.Add(new NativeMenuItem {
+                Name=text.ToString(),
+                IsEnabled=state!=uint.MaxValue && (state&3)==0,
+                BoundingRectangle=itemRect
+            });
+        }
+        return results.ToArray();
     }
     public static IntPtr FindPopup(uint target) {
         IntPtr found=IntPtr.Zero;
@@ -377,6 +439,15 @@ function Wait-MenuClosed([int]$ProcessId) {
     throw 'Native menu did not dismiss.'
 }
 function Menu-Items([IntPtr]$Menu) {
+    try {
+        $native=@([LocalSearchCapture]::VisibleMenuItems($Menu))
+        if ($native.Count -gt 0) {
+            return $native
+        }
+        Write-Warning 'Win32 menu has no string-labeled item rectangles; trying UIA.'
+    } catch {
+        Write-Warning "Win32 popup read failed: $_"
+    }
     $root=[Windows.Automation.AutomationElement]::FromHandle($Menu)
     $root.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) |
         Where-Object { $_.Current.ControlType -eq [Windows.Automation.ControlType]::MenuItem -and -not $_.Current.IsOffscreen -and -not $_.Current.BoundingRectangle.IsEmpty }
@@ -395,11 +466,13 @@ function Capture-Rect([IntPtr]$Handle,[string]$Phase) {
     } finally { $g.Dispose(); $bitmap.Dispose() }
 }
 function Record-Menu([IntPtr]$Menu,[string]$Phase) {
-    $names=@(Menu-Items $Menu | ForEach-Object { $_.Current.Name })
-    if ($names.Count -eq 0) { throw 'Actual native popup has no readable menu items.' }
-    Write-Host "$Phase real #32768 menu: $($names -join ' | ')"
-    $names | Set-Content -LiteralPath (Join-Path $out.FullName "$Phase.txt") -Encoding UTF8
+    # Save actual rendered pixels even if the observation API fails, so the
+    # next failure cannot be mistaken for a missing or empty application menu.
     Capture-Rect $Menu $Phase
+    $names=@(Menu-Items $Menu | ForEach-Object { $_.Current.Name })
+    $names | Set-Content -LiteralPath (Join-Path $out.FullName "$Phase.txt") -Encoding UTF8
+    if ($names.Count -eq 0) { throw 'Actual native popup has no readable menu items through Win32 or UIA; see its screenshot.' }
+    Write-Host "$Phase real #32768 menu: $($names -join ' | ')"
 }
 function Menu-Action([IntPtr]$Menu,[string]$Pattern) {
     $item=Menu-Items $Menu | Where-Object { ($_.Current.Name -replace '&','') -match $Pattern -and $_.Current.IsEnabled } | Select-Object -First 1

@@ -1,6 +1,7 @@
 # Embedded in the elevated executable. Configure only the exact protected
 # installed app and the currently logged-on administrator's own account.
 $ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
 Set-StrictMode -Version Latest
 $mode=$env:BD_EXPLORER_RESIDENT_MODE
 $root=[Environment]::GetFolderPath('ProgramFiles')
@@ -27,7 +28,7 @@ if ([string]::IsNullOrWhiteSpace($generation)) { throw 'Verified installer regis
 $replaceRights=[Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor [Security.AccessControl.FileSystemRights]::Delete -bor
     [Security.AccessControl.FileSystemRights]::ChangePermissions -bor [Security.AccessControl.FileSystemRights]::TakeOwnership -bor [Security.AccessControl.FileSystemRights]::WriteAttributes -bor [Security.AccessControl.FileSystemRights]::WriteExtendedAttributes
 $writeRights=$replaceRights -bor [Security.AccessControl.FileSystemRights]::WriteData -bor [Security.AccessControl.FileSystemRights]::AppendData
-function Assert-ProtectedItem($item,[long]$mask) {
+function Assert-ProtectedItem($item,[int]$mask) {
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw "Reparse point rejected: $($item.FullName)"
     }
@@ -37,7 +38,7 @@ function Assert-ProtectedItem($item,[long]$mask) {
     }
     foreach ($ace in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
         if ($ace.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and
-            $ace.IdentityReference.Value -notin $trusted -and ($ace.FileSystemRights -band $mask) -and
+            $ace.IdentityReference.Value -notin $trusted -and ([int]$ace.FileSystemRights -band $mask) -and
             -not ($ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) {
             throw "Unprivileged installation write/replace permission: $($item.FullName)"
         }

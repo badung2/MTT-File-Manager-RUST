@@ -1,8 +1,8 @@
-name: BD Explorer combined candidate verification
+name: BD Explorer final resident candidate verification
 
 on:
   push:
-    branches: [magi/20261231-combined-candidate-ci]
+    branches: [magi/20261231-final-resident-candidate-ci]
 
 permissions:
   contents: read
@@ -368,6 +368,13 @@ jobs:
         run: |
           powershell.exe -NoProfile -Sta -File tools/windows-ui-check/settings-caption-smoke.ps1 -ReleaseDirectory tested-release
           if ($LASTEXITCODE) { throw 'Settings caption regression failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Settings-Caption-Proof
+          path: settings-caption-proof/
+          if-no-files-found: warn
+          retention-days: 7
 
   wheel-distance-proof:
     name: Compare real native Details wheel distances with Explorer

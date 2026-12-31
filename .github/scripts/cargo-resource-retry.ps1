@@ -101,6 +101,7 @@ $root = (New-Item -ItemType Directory -Path (Join-Path $env:GITHUB_WORKSPACE "ca
 $cargo = (Get-Command cargo.exe -CommandType Application).Source
 $baseArguments = @('+1.99.0-x86_64-pc-windows-msvc', $Mode, '--locked', '--workspace', '--features', 'argus-experiment', '--color', 'never')
 if ($Mode -eq 'build') { $baseArguments += '--release' }
+else { $baseArguments += '--no-fail-fast' } # collect every crate result without hiding failures
 $env:CARGO_TERM_PROGRESS_WHEN = 'never'
 $attempts = [Collections.Generic.List[object]]::new()
 $GiB = 1073741824.0
