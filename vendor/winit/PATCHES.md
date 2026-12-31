@@ -45,3 +45,13 @@ effects at runtime cannot expose a GDI caption or a rectangle retained from
 the previous window size. `on_create` checks the effective `NO_BACK_BUFFER`
 flag before enabling legacy blur-behind. A DirectComposition visual supplies
 its own alpha. This is independent of the early resize callback above.
+
+# Resident root visibility
+
+The Windows application marks its exact root HWND before the native tray hide,
+using the same per-window property as its hidden login startup. While held,
+`set_visible(true)` and `WindowState` flag synchronization cannot set
+`WS_VISIBLE` or run a native maximize/minimize/restore that would briefly show
+the hidden root. A genuine native open releases the hold after its readiness
+preparation; unrelated windows do not opt in. The ordinary native hide and
+its close animation remain immediate.

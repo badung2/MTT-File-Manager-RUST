@@ -333,7 +333,7 @@ extern "system" fn borderless_subclass_proc(
         }
     }
 
-    super::opening_motion::observe_visual_input(hwnd, msg, lparam);
+    super::opening_motion::observe_visual_input(hwnd, msg, wparam, lparam);
     present_invalidation::observe(hwnd, msg);
     edge_hover::observe(hwnd, msg, wparam, lparam);
     if let Some(result) = live_resize::handle(hwnd, msg, wparam, lparam) {

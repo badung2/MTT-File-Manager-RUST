@@ -160,8 +160,8 @@ pub fn opening_animation_active(hwnd: isize) -> bool {
     }))
 }
 
-// Demo preset B, approved after the real DirectComposition preview.
-pub const OPENING_ANIMATION_MILLISECONDS: u64 = 180;
+// Demo preset C, approved after the real DirectComposition preview.
+pub const OPENING_ANIMATION_MILLISECONDS: u64 = 250;
 const OPEN_SECONDS: f64 = OPENING_ANIMATION_MILLISECONDS as f64 / 1000.0;
 const OPEN_INITIAL_OPACITY: f32 = 0.25;
 // The recorded native close has centered scale ~= 0.95 + 0.05*opacity.
@@ -280,7 +280,7 @@ mod opening_tests {
 
     #[test]
     fn scale_is_centered_and_matches_native_close_inverse() {
-        assert_eq!(OPENING_ANIMATION_MILLISECONDS, 180);
+        assert_eq!(OPENING_ANIMATION_MILLISECONDS, 250);
         assert_eq!(OPEN_INITIAL_OPACITY, 0.25);
         assert!((OPEN_INITIAL_SCALE - 0.9625).abs() < 1e-6);
         let opacity = ease_out_coefficients(OPEN_INITIAL_OPACITY);

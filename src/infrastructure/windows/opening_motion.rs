@@ -5,11 +5,12 @@
 
 use windows::core::BOOL;
 use std::{cell::{Cell, RefCell}, sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering}}, time::{Duration, Instant}};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MK_MBUTTON, MK_XBUTTON1, MK_XBUTTON2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, KillTimer, PostMessageW, SetForegroundWindow, SetTimer, WM_APP,
+    EnumChildWindows, EnumWindows, GetClientRect, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, KillTimer, PostMessageW, SetForegroundWindow, SetTimer, WM_APP,
     SystemParametersInfoW, ANIMATIONINFO, GW_OWNER, GWL_EXSTYLE,
     SPI_GETANIMATION, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     WS_EX_NOREDIRECTIONBITMAP, GetWindowRect, SWP_NOSIZE, WINDOWPOS,
@@ -84,13 +85,13 @@ fn client_size(hwnd: HWND) -> Option<[u32; 2]> {
     (width > 0 && height > 0).then_some([width as u32, height as u32])
 }
 
-fn cursor_position() -> Option<(i32, i32)> {
-    let mut point = POINT::default();
-    unsafe { GetCursorPos(&mut point) }.is_ok().then_some((point.x, point.y))
+fn mouse_move_is_drag(wparam: WPARAM) -> bool {
+    let buttons = MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2;
+    wparam.0 & buttons.0 as usize != 0
 }
 
 #[derive(Clone, Copy)]
-struct VisualMotion { hwnd: HWND, client: [u32; 2], cursor: Option<(i32, i32)>, started: Instant }
+struct VisualMotion { hwnd: HWND, client: [u32; 2], started: Instant }
 thread_local! {
     static VISUAL_MOTION: Cell<Option<VisualMotion>> = const { Cell::new(None) };
 }
@@ -98,9 +99,8 @@ thread_local! {
 pub(crate) fn start(hwnd: HWND) -> bool {
     if !supports(hwnd) || !system_animation_enabled() || independent_surface_visible(hwnd) { return false; }
     let Some(client) = client_size(hwnd) else { return false; };
-    let cursor = cursor_position();
     if !eframe::wgpu::hal::dx12::animate_opening_for_window(hwnd.0 as isize, client) { return false; }
-    VISUAL_MOTION.set(Some(VisualMotion { hwnd, client, cursor, started: Instant::now() }));
+    VISUAL_MOTION.set(Some(VisualMotion { hwnd, client, started: Instant::now() }));
     true
 }
 
@@ -110,21 +110,21 @@ fn finish_visual(hwnd: HWND) {
 }
 
 // Hit testing remains at final Win32 geometry. End the decorative scale
-// before forwarding the first actual input or resizing a moving root. Do not
-// cancel a still-cloaked GPU readiness gate or a synthetic same-point move.
-pub(crate) fn observe_visual_input(hwnd: HWND, msg: u32, lparam: LPARAM) {
+// before forwarding an intentional input or resizing a moving root. Moving
+// the pointer over a window (without a mouse button) must not cut the effect.
+// Do not cancel a still-cloaked GPU readiness gate.
+pub(crate) fn observe_visual_input(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
     let Some(motion) = VISUAL_MOTION.get().filter(|motion| motion.hwnd == hwnd) else { return; };
     if !eframe::wgpu::hal::dx12::opening_animation_active(hwnd.0 as isize) {
         VISUAL_MOTION.set(None);
         return;
     }
     let cancel = match msg {
-        WM_MOUSEMOVE | WM_NCMOUSEMOVE => {
-            match (motion.cursor, cursor_position()) {
-                (Some(old), Some(now)) => old != now,
-                _ => true, // An unavailable pointer position must not leave a moving hit target.
-            }
-        }
+        // WM_MOUSEMOVE carries the actual MK_* button state. Non-client
+        // hover carries a hit-test code, not button flags; actual NC presses
+        // and move/resize entry are handled separately below.
+        WM_MOUSEMOVE => mouse_move_is_drag(wparam),
+        WM_NCMOUSEMOVE => false,
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN |
         WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_XBUTTONDBLCLK |
         WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN | WM_NCXBUTTONDOWN |
@@ -239,16 +239,34 @@ pub(crate) fn remember_hidden(hwnd: HWND, eligible: bool, expect_maximized: bool
 pub(crate) fn prepare_resident(hwnd: HWND) {
     let target = RESIDENT.with(|state| {
         let state = state.borrow();
-        state.target.filter(|target| target.hwnd == hwnd && state.pending.is_none() && state.uncloak_retry.is_none())
+        if state.pending.is_some() { return Err("pending"); }
+        if state.uncloak_retry.is_some() { return Err("uncloak_retry"); }
+        state.target.filter(|target| target.hwnd == hwnd).ok_or("no_hidden_target")
     });
-    let Some(target) = target else { return; };
-    if WORKER_BUSY.load(Ordering::Acquire) || unsafe { IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() }
-        || !supports(hwnd) || independent_surface_visible(hwnd)
-    { return; }
+    let target = match target {
+        Ok(target) => target,
+        Err(reason) => {
+            log::info!("[OPENING] resident prepare skipped reason={reason}");
+            return;
+        }
+    };
+    let reason = if WORKER_BUSY.load(Ordering::Acquire) { Some("worker_busy") }
+        else if unsafe { IsWindowVisible(hwnd).as_bool() } { Some("already_visible") }
+        else if unsafe { IsIconic(hwnd).as_bool() } { Some("iconic") }
+        else if !supports(hwnd) { Some("unsupported_visual") }
+        else if independent_surface_visible(hwnd) { Some("independent_surface") }
+        else { None };
+    if let Some(reason) = reason {
+        log::info!("[OPENING] resident prepare skipped reason={reason}");
+        return;
+    }
     let since = Instant::now();
     let previous_foreground = unsafe { GetForegroundWindow() };
     let last_input = last_input_tick();
-    if !super::window_cloak::set_window_cloaked(hwnd, true) { return; }
+    if !super::window_cloak::set_window_cloaked(hwnd, true) {
+        log::info!("[OPENING] resident prepare skipped reason=cloak_failed");
+        return;
+    }
     RESIDENT.with(|state| {
         let mut state = state.borrow_mut();
         state.generation = state.generation.wrapping_add(1).max(1);
@@ -258,6 +276,7 @@ pub(crate) fn prepare_resident(hwnd: HWND) {
     // Fail open on timer failure, before the ordinary native ShowWindow.
     if unsafe { SetTimer(Some(hwnd), TIMEOUT_TIMER_ID, MAX_REVEAL_WAIT.as_millis() as u32, None) } == 0 {
         finish(hwnd);
+        log::info!("[OPENING] resident prepare skipped reason=timer_failed");
         return;
     }
     log::info!("[OPENING] resident ready gate cloaked");
@@ -344,7 +363,7 @@ fn on_root_present(serial: u64, size: [u32; 2], device: &eframe::wgpu::Device, q
         impl Drop for ReleaseWorker {
             fn drop(&mut self) { WORKER_BUSY.store(false, Ordering::Release); }
         }
-        let _release = ReleaseWorker;
+        let release = ReleaseWorker;
         let gpu_start = Instant::now();
         let gpu_ready = MAX_REVEAL_WAIT.checked_sub(since.elapsed()).is_some_and(|remaining| fences.wait(remaining));
         drop(fences);
@@ -358,6 +377,9 @@ fn on_root_present(serial: u64, size: [u32; 2], device: &eframe::wgpu::Device, q
             && since.elapsed() < MAX_REVEAL_WAIT && unsafe { DwmFlush().is_ok() };
         log::info!("[OPENING] resident completion gpu_ready={gpu_ready} dwm_ready={ready} gpu_ms={gpu_ms} dwm_ms={} elapsed_ms={}",
             dwm_start.elapsed().as_millis(), since.elapsed().as_millis());
+        // No native worker resources or waits remain. Make this slot
+        // available before notifying the HWND that it may reveal again.
+        drop(release);
         publish_completion(hwnd, generation, &worker_status, if ready { COMPLETE } else { FAILED });
     });
     if worker.is_err() {
@@ -453,6 +475,16 @@ pub(crate) fn forget(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_held_mouse_button_makes_client_motion_an_intentional_drag() {
+        use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
+        assert!(!mouse_move_is_drag(WPARAM(0)));
+        assert!(!mouse_move_is_drag(WPARAM((MK_CONTROL | MK_SHIFT).0 as usize)));
+        for button in [MK_LBUTTON, MK_RBUTTON, MK_MBUTTON, MK_XBUTTON1, MK_XBUTTON2] {
+            assert!(mouse_move_is_drag(WPARAM(button.0 as usize)));
+            assert!(mouse_move_is_drag(WPARAM((button | MK_SHIFT).0 as usize)));
+        }
+    }
     #[test]
     fn resident_open_does_not_accept_the_old_frame_or_a_frame_before_arming() {
         let mut p = Pending { target: HiddenTarget { hwnd: HWND::default(), expect_maximized: false },

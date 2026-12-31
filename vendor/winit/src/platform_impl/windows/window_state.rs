@@ -9,7 +9,7 @@ use std::sync::MutexGuard;
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::InvalidateRgn;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, EnableMenuItem, GetMenu, GetSystemMenu, GetWindowLongW, SendMessageW,
+    AdjustWindowRectEx, EnableMenuItem, GetMenu, GetPropW, GetSystemMenu, GetWindowLongW, SendMessageW,
     SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, HWND_NOTOPMOST,
     HWND_TOPMOST, MF_BYCOMMAND, MF_DISABLED, MF_ENABLED, SC_CLOSE, SWP_ASYNCWINDOWPOS,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREPOSITION, SWP_NOSIZE, SWP_NOZORDER,
@@ -192,10 +192,16 @@ impl WindowState {
     {
         let old_flags = this.window_flags;
         f(&mut this.window_flags);
+        // The owning shell can hide immediately before its queued viewport
+        // commands arrive. Keep our cached visible state consistent then.
+        let held = resident_visibility_held(window);
+        if held {
+            this.window_flags.remove(WindowFlags::VISIBLE);
+        }
         let new_flags = this.window_flags;
 
         drop(this);
-        old_flags.apply_diff(window, new_flags);
+        old_flags.apply_diff(window, new_flags, held);
     }
 
     pub fn set_window_flags_in_place<F>(&mut self, f: F)
@@ -245,6 +251,14 @@ impl MouseProperties {
 
         Ok(())
     }
+}
+
+// Exact per-HWND opt-in shared with the application's native tray hide.
+// Ordinary windows (including secondary windows) have no such marker.
+pub(super) fn resident_visibility_held(window: HWND) -> bool {
+    static HOLD: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+    let hold = HOLD.get_or_init(|| util::encode_wide("MTT.FileManager.ResidentInitialVisibilityHold"));
+    (unsafe { GetPropW(window, hold.as_ptr()) }) != 0
 }
 
 impl WindowFlags {
@@ -316,9 +330,16 @@ impl WindowFlags {
     }
 
     /// Adjust the window client rectangle to the return value, if present.
-    fn apply_diff(mut self, window: HWND, mut new: WindowFlags) {
+    fn apply_diff(mut self, window: HWND, mut new: WindowFlags, held: bool) {
         self = self.mask();
         new = new.mask();
+        if held {
+            // Never expose WS_VISIBLE through a stale cached style either.
+            // Preserve the desired maximize/minimize bits for the later
+            // explicit reveal. SW_MAXIMIZE below would otherwise show even
+            // a freshly hidden window while applying Visible(false).
+            new.remove(WindowFlags::VISIBLE);
+        }
 
         let mut diff = self ^ new;
 
@@ -361,7 +382,7 @@ impl WindowFlags {
             }
         }
 
-        if diff.contains(WindowFlags::MAXIMIZED) || new.contains(WindowFlags::MAXIMIZED) {
+        if !held && (diff.contains(WindowFlags::MAXIMIZED) || new.contains(WindowFlags::MAXIMIZED)) {
             unsafe {
                 ShowWindow(window, match new.contains(WindowFlags::MAXIMIZED) {
                     true => SW_MAXIMIZE,
@@ -372,11 +393,13 @@ impl WindowFlags {
 
         // Minimize operations should execute after maximize for proper window animations
         if diff.contains(WindowFlags::MINIMIZED) {
-            unsafe {
-                ShowWindow(window, match new.contains(WindowFlags::MINIMIZED) {
-                    true => SW_MINIMIZE,
-                    false => SW_RESTORE,
-                });
+            if !held {
+                unsafe {
+                    ShowWindow(window, match new.contains(WindowFlags::MINIMIZED) {
+                        true => SW_MINIMIZE,
+                        false => SW_RESTORE,
+                    });
+                }
             }
 
             diff.remove(WindowFlags::MINIMIZED);
@@ -391,7 +414,7 @@ impl WindowFlags {
             }
         }
 
-        if !new.contains(WindowFlags::VISIBLE) {
+        if !held && !new.contains(WindowFlags::VISIBLE) {
             unsafe {
                 ShowWindow(window, SW_HIDE);
             }

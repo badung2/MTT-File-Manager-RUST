@@ -32,7 +32,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Input::Touch::{RegisterTouchWindow, TWF_WANTPALM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, EnableMenuItem, FlashWindowEx, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetPropW, GetSystemMenu, GetSystemMetrics, GetWindowPlacement, GetWindowTextLengthW,
+    GetForegroundWindow, GetSystemMenu, GetSystemMetrics, GetWindowPlacement, GetWindowTextLengthW,
     GetWindowTextW, IsWindowVisible, LoadCursorW, PeekMessageW, PostMessageW, RegisterClassExW,
     SetCursor, SetCursorPos, SetForegroundWindow, SetMenuDefaultItem, SetWindowDisplayAffinity,
     SetWindowPlacement, SetWindowPos, SetWindowTextW, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW,
@@ -136,17 +136,12 @@ impl Window {
         let window = self.window;
         let window_state = Arc::clone(&self.window_state);
         self.thread_executor.execute_in_thread(move || {
-            // The owning BD Explorer app opts in for its exact initially
-            // hidden login HWND only. Eframe's unconditional first-paint
-            // set_visible(true) must not expose that window or mutate the
-            // cached visible flag. The app removes this per-window hold on
-            // an explicit user restore or if its tray cannot be initialized.
-            // All ordinary windows and hide requests remain unchanged.
-            if visible {
-                let hold = util::encode_wide("MTT.FileManager.ResidentInitialVisibilityHold");
-                if unsafe { GetPropW(window, hold.as_ptr()) } != 0 {
-                    return;
-                }
+            // Initial login and live tray hides use the exact root's hold.
+            // Do not expose it through a stale viewport show or first paint.
+            // An actual native restore releases the hold; other windows and
+            // explicit hide requests follow the original path.
+            if visible && super::window_state::resident_visibility_held(window) {
+                return;
             }
             WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
                 f.set(WindowFlags::VISIBLE, visible)

@@ -119,12 +119,16 @@ pub(crate) fn handle_callback(hwnd: HWND, event: LPARAM) {
 pub(crate) fn hide_window(hwnd: HWND) {
     coordinator::mark_hidden();
     super::window_subclass::mark_hidden_to_tray(hwnd);
+    // The native hide precedes egui's queued Visible(false). While those
+    // flags synchronize, Winit must not maximize/restore a hidden root.
+    let held = super::resident_autostart::hold_resident_visibility(hwnd);
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
     // Keep immediate native close first, then clear any unfinished opening
     // opacity while hidden. Ordinary native X never waits on a new commit.
     super::opening_motion::finish(hwnd);
+    log::info!("[OPENING] resident native hide held={held}");
 }
 
 pub(crate) fn show_window(hwnd: HWND) {
@@ -132,16 +136,16 @@ pub(crate) fn show_window(hwnd: HWND) {
 }
 
 fn show_window_inner(hwnd: HWND, prepare_opening: bool) {
-    // Native user-initiated restore can arrive before the UI's second
-    // startup tick. Drop the exact HWND's first-paint show hold before
-    // making that requested window visible.
-    super::resident_autostart::release_initial_visibility(hwnd);
     coordinator::mark_visible();
     // Stop an in-flight background trim before the window pages back in.
     crate::app::state::cancel_pending_working_set_trim_for_native_restore();
     // Keep native visibility and focus order; do not cloak a paged-out
     // compositor before cancelling the already-existing background trim.
     if prepare_opening { super::opening_motion::prepare_resident(hwnd); }
+    // Release the exact root's hold only at this actual native show, after
+    // readiness preparation (or its safe fallback). Applies to login-hidden
+    // and ordinary tray-resident roots; an immediate child reveal also wins.
+    super::resident_autostart::release_initial_visibility(hwnd);
     unsafe {
         if windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -154,7 +158,11 @@ fn show_window_inner(hwnd: HWND, prepare_opening: bool) {
 
 pub(crate) fn request_open(hwnd: HWND) {
     show_window_inner(hwnd, true);
-    if !queue_action(TrayAction::Open) { super::opening_motion::finish(hwnd); }
+    if queue_action(TrayAction::Open) {
+        super::device_change::request_ui_repaint();
+    } else {
+        super::opening_motion::finish(hwnd);
+    }
 }
 
 /// A dedicated child/folder request must use its existing immediate path.
