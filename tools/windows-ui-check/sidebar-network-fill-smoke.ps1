@@ -34,6 +34,7 @@ public static class SidebarFillProbe {
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd,int command);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int w,int h,uint flags);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd,uint flags);
@@ -81,11 +82,37 @@ public static class SidebarFillProbe {
         Thread.Sleep(900);Focus(hwnd);
     }
     // Keep geometry screenshots neutral after physical pointer input.
+    // The 96-DPI fixture's right toolbar gutter is blank at both 960 and
+    // 1024px widths. Park there rather than near the bottom window/taskbar
+    // boundary, allowing transient opening/resize bounds to settle.
     public static void Park(IntPtr hwnd) {
-        Rect r=Client(hwnd);int x=r.Right-35,y=r.Bottom-48;
-        if(GetForegroundWindow()!=hwnd || !OwnPoint(hwnd,x,y))
-            throw new InvalidOperationException("Unsafe/obscured pointer parking point");
-        SetCursorPos(x,y);Thread.Sleep(350);
+        DateTime deadline=DateTime.UtcNow.AddSeconds(5);
+        string last="";
+        do {
+            Rect r=Client(hwnd);
+            int width=r.Right-r.Left,height=r.Bottom-r.Top;
+            if(width>=900 && height>=130){
+                int y=r.Top+104;
+                foreach(int x in new[]{r.Right-48,r.Right-96,r.Right-144}){
+                    IntPtr foreground=GetForegroundWindow();
+                    IntPtr hit=GetAncestor(WindowFromPoint(new Point{X=x,Y=y}),2);
+                    last=String.Format("candidate={0},{1}; client={2},{3},{4},{5}; foreground={6}; hitRoot={7}; expectedRoot={8}",
+                        x,y,r.Left,r.Top,r.Right,r.Bottom,foreground,hit,hwnd);
+                    if(foreground!=hwnd || hit!=hwnd || !SetCursorPos(x,y))continue;
+                    Thread.Sleep(350);
+                    Point actual;
+                    if(GetCursorPos(out actual) && actual.X==x && actual.Y==y &&
+                        GetForegroundWindow()==hwnd && OwnPoint(hwnd,x,y)){
+                        Console.WriteLine("Verified neutral toolbar parking point: "+last);
+                        return;
+                    }
+                }
+            }else{
+                last=String.Format("waiting for fixture dimensions {0}x{1}",width,height);
+            }
+            Thread.Sleep(250);
+        }while(DateTime.UtcNow<deadline);
+        throw new InvalidOperationException("Unsafe/obscured pointer parking point: "+last);
     }
     public static void Hover(IntPtr hwnd,int x,int y) {
         Rect r=Client(hwnd);x+=r.Left;y+=r.Top;

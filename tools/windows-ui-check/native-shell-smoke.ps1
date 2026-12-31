@@ -56,6 +56,7 @@ public static class LocalSearchCapture {
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out Point pos);
     public static string Title(IntPtr hwnd) {
         var title = new StringBuilder(512);
         GetWindowText(hwnd,title,title.Capacity);
@@ -452,7 +453,7 @@ function Menu-Items([IntPtr]$Menu) {
     $root.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) |
         Where-Object { $_.Current.ControlType -eq [Windows.Automation.ControlType]::MenuItem -and -not $_.Current.IsOffscreen -and -not $_.Current.BoundingRectangle.IsEmpty }
 }
-function Capture-Rect([IntPtr]$Handle,[string]$Phase) {
+function Read-ScreenFrame([IntPtr]$Handle) {
     $r=Get-WindowBounds $Handle
     $screen=[Windows.Forms.Screen]::FromHandle($Handle).Bounds
     $rect=[Drawing.Rectangle]::Intersect($screen,[Drawing.Rectangle]::FromLTRB($r.Left,$r.Top,$r.Right,$r.Bottom))
@@ -462,8 +463,37 @@ function Capture-Rect([IntPtr]$Handle,[string]$Phase) {
     try {
         $null=[LocalSearchCapture]::DwmFlush()
         $g.CopyFromScreen($rect.Left,$rect.Top,0,0,$rect.Size)
-        $bitmap.Save((Join-Path $out.FullName "$Phase.png"),[Drawing.Imaging.ImageFormat]::Png)
-    } finally { $g.Dispose(); $bitmap.Dispose() }
+        return [pscustomobject]@{ Rect=$rect; Bitmap=$bitmap }
+    } catch {
+        $bitmap.Dispose()
+        throw
+    } finally { $g.Dispose() }
+}
+function Capture-Rect([IntPtr]$Handle,[string]$Phase) {
+    $frame=Read-ScreenFrame $Handle
+    try {
+        $frame.Bitmap.Save((Join-Path $out.FullName "$Phase.png"),[Drawing.Imaging.ImageFormat]::Png)
+    } finally { $frame.Bitmap.Dispose() }
+}
+function Measure-RowPaint($Before,$After,$Row) {
+    # Observe the actual display at the UIA row's absolute screen rectangle.
+    # A newly constructed accessibility tree alone does not prove the WGPU
+    # popup has appeared: the previous runner captured a blank menu frame.
+    $left=[int][Math]::Ceiling([Math]::Max([Math]::Max($Before.Rect.Left,$After.Rect.Left),$Row.Left))
+    $top=[int][Math]::Ceiling([Math]::Max([Math]::Max($Before.Rect.Top,$After.Rect.Top),$Row.Top))
+    $right=[int][Math]::Floor([Math]::Min([Math]::Min($Before.Rect.Right,$After.Rect.Right),$Row.Right))
+    $bottom=[int][Math]::Floor([Math]::Min([Math]::Min($Before.Rect.Bottom,$After.Rect.Bottom),$Row.Bottom))
+    $count=0; $changed=0
+    for ($y=$top;$y -lt $bottom;$y+=4) {
+        for ($x=$left;$x -lt $right;$x+=5) {
+            $prev=$Before.Bitmap.GetPixel($x-$Before.Rect.Left,$y-$Before.Rect.Top)
+            $now=$After.Bitmap.GetPixel($x-$After.Rect.Left,$y-$After.Rect.Top)
+            $delta=[Math]::Abs([int]$prev.R-[int]$now.R)+[Math]::Abs([int]$prev.G-[int]$now.G)+[Math]::Abs([int]$prev.B-[int]$now.B)
+            $count++
+            if ($delta -ge 21) { $changed++ }
+        }
+    }
+    return ($count -ge 40 -and $changed -ge 12 -and ($changed/[double]$count) -ge .03)
 }
 function Record-Menu([IntPtr]$Menu,[string]$Phase) {
     # Save actual rendered pixels even if the observation API fails, so the
@@ -528,20 +558,96 @@ function Item-Point([IntPtr]$Handle,[string]$Name) {
 }
 function Right-Real([IntPtr]$Handle,[int]$x,[int]$y) {
     Move-Real $Handle $x $y
-    Start-Sleep -Milliseconds 150
+    Start-Sleep -Milliseconds 250
+    if ($script:menuBaseline) { $script:menuBaseline.Bitmap.Dispose() }
+    $script:menuBaseline=Read-ScreenFrame $Handle
     [LocalSearchCapture]::mouse_event(8,0,0,0,[UIntPtr]::Zero)
     Start-Sleep -Milliseconds 100
     [LocalSearchCapture]::mouse_event(16,0,0,0,[UIntPtr]::Zero)
 }
-function Click-StyledMenuAction([IntPtr]$Handle,[string]$Name) {
-    if ([LocalSearchCapture]::FindPopup([uint32]$app.Id) -ne [IntPtr]::Zero) {
-        throw "Expected '$Name' in the styled menu before opening the original."
-    }
-    $element=Wait-Visible $Handle $Name
-    $rootBounds=Get-WindowBounds $Handle
-    $bounds=$element.Current.BoundingRectangle
-    Click-Real $Handle ([int]($bounds.Left+$bounds.Width/2-$rootBounds.Left)) `
-        ([int]($bounds.Top+$bounds.Height/2-$rootBounds.Top))
+function Get-VisibleMenuRow([IntPtr]$Handle,[string]$Name) {
+    try {
+        $root=[Windows.Automation.AutomationElement]::FromHandle($Handle)
+        $condition=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$Name)
+        return $root.FindAll([Windows.Automation.TreeScope]::Descendants,$condition) |
+            Where-Object { -not $_.Current.IsOffscreen -and -not $_.Current.BoundingRectangle.IsEmpty } |
+            Select-Object -First 1
+    } catch { return $null }
+}
+function Click-StyledMenuAction([IntPtr]$Handle,[string]$Name,[string]$Phase='') {
+    if (-not $script:menuBaseline) { throw 'Styled menu click lacks its pre-right-click frame.' }
+    $deadline=[DateTime]::UtcNow.AddSeconds(25)
+    $stableSince=[DateTime]::UtcNow; $previous=''
+    do {
+        if ([LocalSearchCapture]::FindPopup([uint32]$app.Id) -ne [IntPtr]::Zero) {
+            throw "Expected '$Name' in the styled menu before opening the original."
+        }
+        $element=Get-VisibleMenuRow $Handle $Name
+        $original=Get-VisibleMenuRow $Handle '윈도우 원본 메뉴 전체'
+        $loading=Get-VisibleMenuRow $Handle '불러오는 중…'
+        if (-not $element -or -not $original -or $loading -or -not $element.Current.IsEnabled) {
+            $previous=''
+            Start-Sleep -Milliseconds 150
+            continue
+        }
+        $bounds=$element.Current.BoundingRectangle
+        $originalBounds=$original.Current.BoundingRectangle
+        $key=("$bounds|$originalBounds")
+        if ($key -ne $previous) {
+            $previous=$key; $stableSince=[DateTime]::UtcNow
+            Start-Sleep -Milliseconds 150
+            continue
+        }
+        if (([DateTime]::UtcNow-$stableSince).TotalMilliseconds -lt 600) {
+            Start-Sleep -Milliseconds 150
+            continue
+        }
+        $rootBounds=Get-WindowBounds $Handle
+        $x=[int]($bounds.Left+$bounds.Width/2); $y=[int]($bounds.Top+$bounds.Height/2)
+        Move-Real $Handle ($x-$rootBounds.Left) ($y-$rootBounds.Top)
+        Start-Sleep -Milliseconds 250
+        $target=Get-VisibleMenuRow $Handle $Name
+        $fallback=Get-VisibleMenuRow $Handle '윈도우 원본 메뉴 전체'
+        $pointer=New-Object LocalSearchCapture+Point
+        if (-not $target -or -not $fallback -or -not $target.Current.IsEnabled -or
+            ("$($target.Current.BoundingRectangle)|$($fallback.Current.BoundingRectangle)") -ne $key -or
+            -not [LocalSearchCapture]::GetCursorPos([ref]$pointer) -or $pointer.X -ne $x -or $pointer.Y -ne $y -or
+            -not [LocalSearchCapture]::OwnPoint($Handle,$x,$y) -or [LocalSearchCapture]::GetForegroundWindow() -ne $Handle) {
+            $previous=''
+            continue
+        }
+        $frame=Read-ScreenFrame $Handle
+        try {
+            if (-not (Measure-RowPaint $script:menuBaseline $frame $bounds) -or
+                -not (Measure-RowPaint $script:menuBaseline $frame $originalBounds)) {
+                Start-Sleep -Milliseconds 150
+                continue
+            }
+            if ($Phase) {
+                $script:menuBaseline.Bitmap.Save((Join-Path $out.FullName "$Phase-before-right-click.png"),[Drawing.Imaging.ImageFormat]::Png)
+                $frame.Bitmap.Save((Join-Path $out.FullName "$Phase.png"),[Drawing.Imaging.ImageFormat]::Png)
+            }
+            # Recheck the exact UIA geometry immediately before physical down.
+            # Never retry an issued click: a failed side-effect assertion must fail.
+            $target=Get-VisibleMenuRow $Handle $Name
+            if (-not $target -or "$($target.Current.BoundingRectangle)" -ne "$bounds" -or
+                -not $target.Current.IsEnabled -or -not [LocalSearchCapture]::OwnPoint($Handle,$x,$y)) {
+                $previous=''
+                continue
+            }
+            Write-Host "Stable, actually painted styled row '$Name' at ($x,$y)."
+            [LocalSearchCapture]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 110
+            [LocalSearchCapture]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero)
+            if ($Phase) {
+                Start-Sleep -Milliseconds 500
+                Capture-Rect $Handle "$Phase-after-click"
+            }
+            return
+        } finally { $frame.Bitmap.Dispose() }
+    } while ([DateTime]::UtcNow -lt $deadline)
+    Capture-Rect $Handle 'styled-action-not-painted-or-stable'
+    throw "Refused to click '$Name': no stable, actually painted row within 25 seconds."
 }
 function Open-OriginalMenu([IntPtr]$Handle) {
     Click-StyledMenuAction $Handle '윈도우 원본 메뉴 전체'
@@ -712,6 +818,7 @@ function Assert-RegisteredVerb([string]$Phase) {
     Write-Host "$Phase real registered Shell verb invoked for exact fixture path."
 }
 $app=$null
+$script:menuBaseline=$null
 $registeredExt=$false
 $registeredProg=$false
 try {
@@ -779,15 +886,14 @@ try {
     Right-Real $hwnd $folderPoint[0] $folderPoint[1]
     $null=Wait-Visible $hwnd '즐겨찾기 추가'
     $null=Wait-Visible $hwnd '윈도우 원본 메뉴 전체'
-    Capture-Rect $hwnd '03a-styled-folder-root'
-    Click-StyledMenuAction $hwnd '즐겨찾기 추가'
+    Click-StyledMenuAction $hwnd '즐겨찾기 추가' '03a-styled-folder-root'
     Assert-FavoriteStored 1
     Capture-Rect $hwnd '03b-favorite-pinned'
 
     # Use the same file-view row, not the newly created sidebar favorite.
     Right-Real $hwnd $folderPoint[0] $folderPoint[1]
     $null=Wait-Visible $hwnd '즐겨찾기에서 제거'
-    Click-StyledMenuAction $hwnd '즐겨찾기에서 제거'
+    Click-StyledMenuAction $hwnd '즐겨찾기에서 제거' '03d-styled-favorite-remove'
     Assert-FavoriteStored 0
 
     Right-Real $hwnd $folderPoint[0] $folderPoint[1]
@@ -849,8 +955,7 @@ try {
     Right-Real $hwnd $probePoint[0] $probePoint[1]
     $null=Wait-Visible $hwnd $verbLabel
     $null=Wait-Visible $hwnd '윈도우 원본 메뉴 전체'
-    Capture-Rect $hwnd '05a-styled-shell-verb-root'
-    Click-StyledMenuAction $hwnd $verbLabel
+    Click-StyledMenuAction $hwnd $verbLabel '05a-styled-shell-verb-root'
     Assert-RegisteredVerb 'Styled first-level'
     Remove-Item -LiteralPath $marker
     Ensure-Foreground $hwnd $app.Id
@@ -927,6 +1032,7 @@ try {
     Write-Host 'PASS: styled root Shell verb, original fallback, direct native style after restart, exact persisted favorites in both, single/multi clipboard, background and recursive search.'
 
 } finally {
+    if ($script:menuBaseline) { $script:menuBaseline.Bitmap.Dispose() }
     if ($app) {
         $app.Refresh()
         if (-not $app.HasExited) {
