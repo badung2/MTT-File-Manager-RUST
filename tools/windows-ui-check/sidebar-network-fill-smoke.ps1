@@ -80,11 +80,20 @@ public static class SidebarFillProbe {
         if(!SetWindowPos(hwnd,IntPtr.Zero,30,20,960,height,0x0014))throw new InvalidOperationException("Native window resize failed");
         Thread.Sleep(900);Focus(hwnd);
     }
+    // Drive hover tooltips occlude the actual selected row and child icons.
+    // After physical input, move the pointer into the main pane instead of
+    // leaving it on the drive row. This dismisses the real tooltip.
+    public static void Park(IntPtr hwnd) {
+        Rect r=Client(hwnd);int x=r.Right-35,y=r.Bottom-48;
+        if(GetForegroundWindow()!=hwnd || !OwnPoint(hwnd,x,y))
+            throw new InvalidOperationException("Unsafe/obscured pointer parking point");
+        SetCursorPos(x,y);Thread.Sleep(350);
+    }
     public static void Click(IntPtr hwnd,int x,int y) {
         Rect r=Client(hwnd);x+=r.Left;y+=r.Top;
         if(GetForegroundWindow()!=hwnd || !OwnPoint(hwnd,x,y))throw new InvalidOperationException("Unsafe/obscured click point");
         SetCursorPos(x,y);Thread.Sleep(160);
-        mouse_event(2,0,0,0,UIntPtr.Zero);Thread.Sleep(90);mouse_event(4,0,0,0,UIntPtr.Zero);Thread.Sleep(180);
+        mouse_event(2,0,0,0,UIntPtr.Zero);Thread.Sleep(90);mouse_event(4,0,0,0,UIntPtr.Zero);Thread.Sleep(180);Park(hwnd);
     }
     public static void Wheel(IntPtr hwnd,int x,int y,int delta){
         Rect r=Client(hwnd);x+=r.Left;y+=r.Top;
@@ -287,6 +296,7 @@ with sqlite3.connect(p) as db:
     $null=[SidebarFillProbe]::ShowWindowAsync($hwnd,3)
     Start-Sleep -Seconds 1
     [SidebarFillProbe]::Focus($hwnd)
+    [SidebarFillProbe]::Park($hwnd)
     if([SidebarFillProbe]::GetDpiForWindow($hwnd) -ne 96){throw 'Expected native 96-DPI fixture geometry.'}
     # A visible actual directory in the main list independently verifies the
     # selected blue sidebar row corresponds to the synthetic Y remote drive.
@@ -318,6 +328,7 @@ with sqlite3.connect(p) as db:
     # Resize the real HWND to two smaller client sizes, then maximize again.
     foreach($height in @(550,620)){
         [SidebarFillProbe]::Resize($hwnd,$height)
+        [SidebarFillProbe]::Park($hwnd)
         $result=Wait-Expansion "05-resized-$height" $true
         if([Math]::Abs($height-$result.ClientHeight) -gt 20){throw 'Requested native window resize did not settle.'}
         Assert-Fill $result
@@ -325,6 +336,7 @@ with sqlite3.connect(p) as db:
     $null=[SidebarFillProbe]::ShowWindowAsync($hwnd,3)
     Start-Sleep -Seconds 1
     [SidebarFillProbe]::Focus($hwnd)
+    [SidebarFillProbe]::Park($hwnd)
     Assert-Fill (Wait-Expansion '06-maximized-again' $true)
     # The actual sidebar wheel must expose the entire remote tree, not just
     # the first fitted rows. Scroll to bottom and navigate to its last child.
@@ -333,6 +345,7 @@ with sqlite3.connect(p) as db:
     for($i=0;$i -lt 14;$i++){
         [SidebarFillProbe]::Wheel($hwnd,180,[int]($clientHeight-85),-120)
     }
+    [SidebarFillProbe]::Park($hwnd)
     Start-Sleep -Milliseconds 1250
     Save-Shot '07-scrolled-bottom'
     $children=@(Get-ChildBands 130)
