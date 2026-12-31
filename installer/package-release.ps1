@@ -2,11 +2,14 @@
 # invokes Cargo, downloads runtimes, or installs software.
 param(
     [Parameter(Mandatory=$true)][string]$ReleaseDirectory,
-    [Parameter(Mandatory=$true)][string]$OutputDirectory
+    [Parameter(Mandatory=$true)][string]$OutputDirectory,
+    [Parameter(Mandatory=$true)][string]$ArgusBundleDirectory
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $release = (Resolve-Path -LiteralPath $ReleaseDirectory).Path
+. (Join-Path $PSScriptRoot 'verify-argus-staging.ps1')
+$argusBundle = Get-VerifiedArgusBundle $ArgusBundleDirectory
 foreach ($name in @('mtt-file-manager.exe','mtt-search-service.exe','pdfium.dll')) {
     if (-not (Test-Path -LiteralPath (Join-Path $release $name) -PathType Leaf)) {
         throw "Verified release input missing: $name"
@@ -25,9 +28,9 @@ $iscc = @(
 if (-not $iscc) { throw 'Inno Setup 6.5+ compiler not found.' }
 $destination = (New-Item -ItemType Directory -Path $OutputDirectory -Force).FullName
 $setup = Join-Path $PSScriptRoot 'setup.iss'
-& $iscc "/DBuildOutputDir=$release" "/O$destination" '/FMTT-File-Manager-KR-Setup-x64' $setup
+& $iscc "/DBuildOutputDir=$release" "/DArgusBundleDir=$argusBundle" "/O$destination" '/FBD-Explorer-Setup-x64' $setup
 if ($LASTEXITCODE) { throw "Installer compiler failed: $LASTEXITCODE" }
-$installer = Join-Path $destination 'MTT-File-Manager-KR-Setup-x64.exe'
+$installer = Join-Path $destination 'BD-Explorer-Setup-x64.exe'
 if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw 'Expected installer was not created.' }
 Get-Item -LiteralPath $installer | Select-Object Name, Length
 Get-FileHash -LiteralPath $installer -Algorithm SHA256

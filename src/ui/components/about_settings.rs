@@ -2,7 +2,7 @@ use crate::ui::components::settings_ui::{self, Badge, Group, SettingRow, Setting
 use eframe::egui;
 use rust_i18n::t;
 
-const APP_NAME: &str = "MTT File Manager";
+const APP_NAME: &str = "BD Explorer";
 const REPOSITORY_URL: &str = "https://github.com/MTTamurex/MTT-File-Manager-RUST";
 
 pub fn render_about_settings_section(ui: &mut egui::Ui, app: &mut crate::app::ImageViewerApp) {

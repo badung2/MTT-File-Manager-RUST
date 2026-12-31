@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 $launcher = (Resolve-Path -LiteralPath $Launcher).Path
 $manifestLines = @(Get-Content -LiteralPath $Manifest)
 $archiveHash = $manifestLines[1].Split([char]9)[0]
-$cacheRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MTT-File-Manager-Portable'
+$cacheRoot = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'MTT-File-Manager-Portable-Admin'
 $cache = Join-Path $cacheRoot ('app-' + $archiveHash)
 if (Test-Path -LiteralPath $cache) { throw 'Smoke test requires untouched payload cache' }
 
@@ -113,7 +113,7 @@ public static class MttWindowIcons
                 return true;
             var title = new StringBuilder(512);
             GetWindowText(hwnd, title, title.Capacity);
-            if (!title.ToString().Contains("MTT File Manager")) return true;
+            if (!(title.ToString().Contains("BD Explorer") || title.ToString().Contains("MTT File Manager"))) return true;
             result = hwnd;
             return false;
         }, IntPtr.Zero);

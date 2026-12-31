@@ -85,10 +85,9 @@ impl ImageViewerApp {
     ) {
         let position = ctx.input(|input| input.pointer.hover_pos().unwrap_or_default());
         self.context_menu
-            .open_for_sidebar_tree(position, path.clone());
+            .open_for_sidebar_tree(position, path);
         self.context_menu.sidebar_folder_target = folder;
         self.capture_context_menu_panel_origin();
-        self.populate_context_menu(ctx, &[path], false, None);
         ctx.request_repaint();
     }
 }

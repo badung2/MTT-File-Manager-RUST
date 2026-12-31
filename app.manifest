@@ -7,6 +7,8 @@
     type="win32"
   />
 
+  <description>BD Explorer</description>
+
   <!-- Per-Monitor V2 DPI awareness: avoids DWM bitmap-scaling overhead
        and ensures crisp rendering on high-DPI displays. -->
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
@@ -16,6 +18,15 @@
       <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
     </windowsSettings>
   </application>
+
+  <!-- This build always runs with the user's consent at administrator integrity. -->
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
 
   <!-- Request Common Controls v6 (visual styles) -->
   <dependency>

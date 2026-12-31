@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory=$true)][int]$AppId,
     [Parameter(Mandatory=$true)][string]$SearchName,
-    [Parameter(Mandatory=$true)][string]$ExpectedFolder
+    [Parameter(Mandatory=$true)][string]$ExpectedFolder,
+    [switch]$ExpectElevated
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -41,7 +42,7 @@ public static class InstalledMttSmokeWindow {
                (DwmGetWindowAttribute(hwnd,14,out cloaked,4)==0 && cloaked!=0)) return true;
             var title=new StringBuilder(512);
             GetWindowText(hwnd,title,title.Capacity);
-            if(!title.ToString().Contains("MTT File Manager")) return true;
+            if(!(title.ToString().Contains("BD Explorer") || title.ToString().Contains("MTT File Manager"))) return true;
             result=hwnd; return false;
         },IntPtr.Zero);
         return result;
@@ -76,15 +77,16 @@ public static class InstalledMttSmokeWindow {
 }
 '@
 $null = [InstalledMttSmokeWindow]::SetThreadDpiAwarenessContext([IntPtr](-4))
-if ([InstalledMttSmokeWindow]::IsElevated([uint32]$AppId)) { throw 'Installed ordinary-user application is elevated.' }
-Write-Host 'App process token confirms unelevated execution.'
+$actual = [InstalledMttSmokeWindow]::IsElevated([uint32]$AppId)
+if ($actual -ne [bool]$ExpectElevated) { throw "Expected elevated app token: $ExpectElevated; observed: $actual." }
+Write-Host "Actual installed app process token is elevated: $actual."
 $wnd = [IntPtr]::Zero
 for ($attempt=0;$attempt -lt 60;$attempt++) {
     $wnd = [InstalledMttSmokeWindow]::Find([uint32]$AppId)
     if ($wnd -ne [IntPtr]::Zero) { break }
     Start-Sleep -Seconds 1
 }
-if ($wnd -eq [IntPtr]::Zero) { throw 'The installed standard-user app did not display its real root window.' }
+if ($wnd -eq [IntPtr]::Zero) { throw 'The installed app did not display its real root window.' }
 $null = [InstalledMttSmokeWindow]::ShowWindowAsync($wnd,3)
 $ws = New-Object -ComObject WScript.Shell
 $null = $ws.AppActivate($AppId)
@@ -92,7 +94,7 @@ $null = [InstalledMttSmokeWindow]::SetForegroundWindow($wnd)
 Start-Sleep -Milliseconds 700
 if ([InstalledMttSmokeWindow]::GetForegroundWindow() -ne $wnd -and
     -not [InstalledMttSmokeWindow]::FocusByClick($wnd)) {
-    throw 'Cannot focus the verified standard-user MTT window.'
+    throw 'Cannot focus the verified MTT window.'
 }
 function Keys([string]$Value) {
     if ([InstalledMttSmokeWindow]::GetForegroundWindow() -ne $wnd) { throw 'MTT lost foreground focus; no keys sent.' }
@@ -134,7 +136,7 @@ while ($watch.Elapsed.TotalSeconds -lt 240) {
             if ((Get-Clipboard -Raw).TrimEnd('\') -ne $ExpectedFolder.TrimEnd('\')) {
                 throw 'Global search result did not navigate to the exact unique fixture folder.'
             }
-            Write-Host ('Standard-user built-in Global Search indexed and navigated to unique folder: {0:N1}s' -f $watch.Elapsed.TotalSeconds)
+            Write-Host ('Built-in Global Search indexed and navigated to unique folder: {0:N1}s' -f $watch.Elapsed.TotalSeconds)
             return
         }
     }

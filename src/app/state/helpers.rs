@@ -632,7 +632,8 @@ impl ImageViewerApp {
     }
 
     pub fn uses_scroll_interpolation(&self) -> bool {
-        self.scroll_interpolation_enabled
+        // Use immediate wheel movement even when a previous version saved smooth scrolling.
+        false
     }
 
     /// Returns `true` when the OpenGL-specific performance policy is active.

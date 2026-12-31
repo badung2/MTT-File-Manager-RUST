@@ -5,6 +5,7 @@ pub(super) const WINDOW_BUTTON_WIDTH: f32 = 46.0;
 const MIN_TAB_WIDTH: f32 = 100.0;
 
 pub(super) struct StripLayout {
+    pub pinned: egui::Rect,
     pub tabs: egui::Rect,
     pub new_tab_and_drag: egui::Rect,
     pub controls: egui::Rect,
@@ -13,19 +14,25 @@ pub(super) struct StripLayout {
 
 impl StripLayout {
     pub fn new(rect: egui::Rect, count: usize) -> Self {
-        Self::with_extra_width(rect, count, 0.0)
+        Self::with_pinned_width(rect, count, 0.0)
     }
 
-    pub fn with_extra_width(rect: egui::Rect, count: usize, extra_width: f32) -> Self {
+    pub fn with_pinned_width(rect: egui::Rect, count: usize, pinned_width: f32) -> Self {
         let controls_left = (rect.right() - WINDOW_BUTTON_WIDTH * 3.0).max(rect.left());
-        let tabs_and_drag = (controls_left - rect.left() - 2.0 * NEW_TAB_WIDTH - extra_width).max(0.0);
+        let free = (controls_left - rect.left() - 2.0 * NEW_TAB_WIDTH).max(0.0);
+        let tabs_left = rect.left() + pinned_width.min(free);
+        let tabs_and_drag = (free - pinned_width).max(0.0);
         // Reserve one window button's width for dragging while keeping one full tab visible.
         let drag_reserve = (tabs_and_drag - MIN_TAB_WIDTH).clamp(0.0, WINDOW_BUTTON_WIDTH);
         let available = tabs_and_drag - drag_reserve;
         let tab_width = (available / count.max(1) as f32).clamp(MIN_TAB_WIDTH, 200.0);
-        let tabs_right = rect.left() + (tab_width * count as f32).min(available);
+        let tabs_right = tabs_left + (tab_width * count as f32).min(available);
         Self {
-            tabs: egui::Rect::from_min_max(rect.min, egui::pos2(tabs_right, rect.bottom())),
+            pinned: egui::Rect::from_min_max(rect.min, egui::pos2(tabs_left, rect.bottom())),
+            tabs: egui::Rect::from_min_max(
+                egui::pos2(tabs_left, rect.top()),
+                egui::pos2(tabs_right, rect.bottom()),
+            ),
             new_tab_and_drag: egui::Rect::from_min_max(
                 egui::pos2(tabs_right, rect.top()),
                 egui::pos2(controls_left, rect.bottom()),
@@ -115,6 +122,18 @@ mod tests {
         );
         assert_eq!(layout.tabs.width(), 400.0);
         assert!(layout.new_tab_and_drag.width() > 2.0 * NEW_TAB_WIDTH + WINDOW_BUTTON_WIDTH);
+    }
+
+    #[test]
+    fn pinned_tab_stays_outside_explorer_scrolling_and_reordering() {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 36.0));
+        for count in [1, 2, 20, 100] {
+            let layout = StripLayout::with_pinned_width(rect, count, 126.0);
+            assert_eq!(layout.pinned.left(), rect.left());
+            assert_eq!(layout.pinned.width(), 126.0);
+            assert_eq!(layout.pinned.right(), layout.tabs.left());
+            assert_eq!(layout.tabs.right(), layout.new_tab_and_drag.left());
+        }
     }
 
     #[test]

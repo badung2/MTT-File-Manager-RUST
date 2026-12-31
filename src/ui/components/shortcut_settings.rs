@@ -7,6 +7,13 @@ use crate::ui::held_keys;
 use eframe::egui::{self, RichText};
 use rust_i18n::t;
 
+pub(super) fn visible_shortcut_actions() -> impl Iterator<Item = ShortcutAction> {
+    ShortcutAction::CONFIGURABLE.into_iter().filter(|&action| {
+        action != ShortcutAction::CommandPalette
+            || crate::ui::command_palette::COMMAND_PALETTE_ENABLED
+    })
+}
+
 pub fn render_shortcut_settings_section(
     ui: &mut egui::Ui,
     shortcuts: &mut ShortcutBindings,
@@ -57,7 +64,7 @@ pub fn render_shortcut_settings_section(
     Group::new(&t!("settings.group_shortcut_bindings"))
         .description(&t!("settings.shortcuts_reserved_note"))
         .show(ui, |card| {
-            for action in ShortcutAction::CONFIGURABLE {
+            for action in visible_shortcut_actions() {
                 changed |= card.row(|ui| render_action_row(ui, action, shortcuts, editor_state));
             }
         });

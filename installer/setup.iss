@@ -1,12 +1,13 @@
 ﻿; Modified in the Korean Windows fork: use local Explorer shortcut icons and guard the privileged search-service lifecycle.
 ; ==========================================================================
-; MTT File Manager - Inno Setup Script
+; BD Explorer - Inno Setup Script
 ; ==========================================================================
 ; Requires: Inno Setup 6.5+ (https://jrsoftware.org/isinfo.php)
-; Build:    ISCC.exe installer\setup.iss
+; Build:    installer\build_installer.ps1
 ; ==========================================================================
 
-#define MyAppName      "MTT File Manager"
+#define MyAppName      "BD Explorer"
+#define MyInstallDirectory "MTT File Manager"
 #define MyAppVersion   "0.2.18"
 #define MyAppPublisher "MTT"
 #define MyAppExeName   "mtt-file-manager.exe"
@@ -18,6 +19,9 @@
 #define SrcRoot        ".."
 #ifndef BuildOutputDir
   #define BuildOutputDir AddBackslash(SourcePath) + SrcRoot + "\target\release"
+#endif
+#ifndef ArgusBundleDir
+  #error "Stage the pinned Argus binary and matching source before compiling this installer."
 #endif
 #ifdef NoOnlineUpdates
   #define InstallerSuffix "-no-update"
@@ -35,12 +39,18 @@ AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
-DefaultDirName={autopf}\{#MyAppName}
+; The protected installation path and product ID are deliberately retained
+; so a branding-only upgrade preserves all prior configuration and cache.
+DefaultDirName={autopf}\{#MyInstallDirectory}
 DefaultGroupName={#MyAppName}
+UsePreviousGroup=no
+UninstallDisplayName={#MyAppName}
+VersionInfoProductName={#MyAppName}
+VersionInfoDescription={#MyAppName} Setup
 AllowNoIcons=yes
 ; Output installer to installer\output\
 OutputDir={#SrcRoot}\installer\output
-OutputBaseFilename=MTT-File-Manager-Setup-{#MyAppVersion}{#InstallerSuffix}
+OutputBaseFilename=BD-Explorer-Setup-{#MyAppVersion}{#InstallerSuffix}
 SetupIconFile={#SrcRoot}\appicon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/ultra
@@ -79,6 +89,13 @@ Type: files; Name: "{app}\unregister_sparse_package.ps1"
 ; Main executable
 Source: "{#BuildOutputDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 
+; The pinned upstream application is a separate executable and license aggregate.
+Source: "{#ArgusBundleDir}\Argus.exe"; DestDir: "{app}\argus"; Flags: ignoreversion
+Source: "{#ArgusBundleDir}\Argus-0.10.1-source.zip"; DestDir: "{app}\argus"; Flags: ignoreversion
+Source: "{#ArgusBundleDir}\LICENSE.txt"; DestDir: "{app}\argus"; Flags: ignoreversion
+Source: "{#ArgusBundleDir}\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}\argus"; Flags: ignoreversion
+Source: "{#SrcRoot}\docs\ARGUS-TAB-CANDIDATE.md"; DestDir: "{app}\argus"; Flags: ignoreversion
+
 ; License and notice files
 Source: "{#SrcRoot}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SrcRoot}\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
@@ -116,8 +133,9 @@ Name: "{group}\{#MyAppName}";         Filename: "{app}\{#MyAppExeName}"; Working
 Name: "{autodesktop}\{#MyAppName}";   Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; WorkingDir: "{app}"; IconFilename: "{win}\explorer.exe"; IconIndex: 0
 
 [Run]
-; Start only if explicitly selected, under the original user's token.
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser unchecked; Check: SearchServiceReady
+; Start only if explicitly selected. Shell launch lets Windows evaluate the manifest
+; from the original user token instead of failing a normal CreateProcess at elevation.
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: shellexec postinstall skipifsilent runasoriginaluser unchecked; Check: SearchServiceReady
 
 [UninstallRun]
 ; Older uninstall logs retain the removed MSIX command. The latest entry with
@@ -206,7 +224,7 @@ function IsSecureInstallDirectory: Boolean;
 begin
   Result := CompareText(
     ExpandConstant('{app}'),
-    ExpandConstant('{autopf}\{#MyAppName}')) = 0;
+    ExpandConstant('{autopf}\{#MyInstallDirectory}')) = 0;
 end;
 
 procedure RunSearchServiceGuard(Phase: String; Installed: Boolean);
@@ -236,6 +254,38 @@ begin
     RaiseException(CustomMessage('SearchServiceGuardError'));
 end;
 
+// Clean up only an old installer shortcut that resolves to this product.
+// Do not remove a same-named user-created shortcut to a different executable.
+procedure RemoveOwnedLegacyShortcut(ShortcutPath: String);
+var
+  Shell, Shortcut: Variant;
+  TargetPath: String;
+begin
+  if not FileExists(ShortcutPath) then
+    Exit;
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Shortcut := Shell.CreateShortcut(ShortcutPath);
+    TargetPath := Shortcut.TargetPath;
+    if CompareText(TargetPath, ExpandConstant('{app}\{#MyAppExeName}')) = 0 then
+    begin
+      if not DeleteFile(ShortcutPath) then
+        Log('Could not remove an owned legacy shortcut: ' + ShortcutPath);
+    end
+    else
+      Log('Legacy shortcut belongs to another application; preserving it: ' + ShortcutPath);
+  except
+    Log('Cannot verify legacy shortcut; preserving it: ' + ShortcutPath);
+  end;
+end;
+
+procedure RefreshLegacyShortcuts;
+begin
+  RemoveOwnedLegacyShortcut(ExpandConstant('{autoprograms}\MTT File Manager\MTT File Manager.lnk'));
+  RemoveOwnedLegacyShortcut(ExpandConstant('{autodesktop}\MTT File Manager.lnk'));
+  RemoveDir(ExpandConstant('{autoprograms}\MTT File Manager'));
+end;
+
 // Before Inno Setup copies any files, stop the running service so that:
 //   1. The .exe is not locked and can be replaced.
 //   2. The service cannot be killed mid-write leaving .bin.tmp on disk.
@@ -259,6 +309,7 @@ begin
     try
       RunSearchServiceGuard('Start', False);
       SearchReady := True;
+      RefreshLegacyShortcuts;
     except
       Log(GetExceptionMessage);
       SuppressibleMsgBox(CustomMessage('SearchServiceGuardError'), mbError, MB_OK, IDOK);
@@ -309,36 +360,36 @@ end;
 #include "vcredist_messages.iss"
 english.InstallSearchService=Installing search service...
 english.StartSearchService=Starting search service...
-english.SecureInstallDirectoryError=MTT File Manager must be installed in its protected Program Files directory.
+english.SecureInstallDirectoryError=BD Explorer must be installed in its protected Program Files directory.
 english.SearchServiceGuardError=Setup could not safely validate or manage the MTT search service. Check the installation directory permissions, existing service registration and Setup log.
 english.SearchServiceStopTimeout=The search service did not stop within 30 seconds. Setup was stopped before updating any files.
 
 korean.InstallSearchService=검색 서비스 설치 중...
 korean.StartSearchService=검색 서비스 시작 중...
-korean.SecureInstallDirectoryError=MTT File Manager는 보호된 Program Files 경로에 설치해야 합니다.
+korean.SecureInstallDirectoryError=BD Explorer는 보호된 Program Files 경로에 설치해야 합니다.
 korean.SearchServiceGuardError=MTT 검색 서비스의 설치 또는 확인을 안전하게 완료하지 못했습니다. 설치 경로의 권한, 기존 서비스 등록 및 설치 로그를 확인해 주세요.
 korean.SearchServiceStopTimeout=검색 서비스가 30초 안에 중지되지 않았습니다. 파일을 변경하기 전에 설치를 중단했습니다.
 
 portuguese.InstallSearchService=Instalando o serviço de busca...
 portuguese.StartSearchService=Iniciando o serviço de busca...
-portuguese.SecureInstallDirectoryError=O MTT File Manager deve ser instalado na pasta protegida Arquivos de Programas.
+portuguese.SecureInstallDirectoryError=O BD Explorer deve ser instalado na pasta protegida Arquivos de Programas.
 portuguese.SearchServiceGuardError=Setup could not safely validate or manage the MTT search service. Check Setup log.
 portuguese.SearchServiceStopTimeout=O serviço de busca não foi interrompido em 30 segundos. A instalação foi interrompida antes da atualização dos arquivos.
 
 chinese.InstallSearchService=正在安装搜索服务...
 chinese.StartSearchService=正在启动搜索服务...
-chinese.SecureInstallDirectoryError=MTT File Manager 必须安装在受保护的“程序文件”目录中。
+chinese.SecureInstallDirectoryError=BD Explorer 必须安装在受保护的“程序文件”目录中。
 chinese.SearchServiceGuardError=Setup could not safely validate or manage the MTT search service. Check Setup log.
 chinese.SearchServiceStopTimeout=搜索服务未能在 30 秒内停止。安装程序已停止，尚未更新任何文件。
 
 russian.InstallSearchService=Установка службы поиска...
 russian.StartSearchService=Запуск службы поиска...
-russian.SecureInstallDirectoryError=MTT File Manager необходимо установить в защищённую папку Program Files.
+russian.SecureInstallDirectoryError=BD Explorer необходимо установить в защищённую папку Program Files.
 russian.SearchServiceGuardError=Setup could not safely validate or manage the MTT search service. Check Setup log.
 russian.SearchServiceStopTimeout=Служба поиска не остановилась за 30 секунд. Установка прервана до обновления файлов.
 
 greek.InstallSearchService=Εγκατάσταση της υπηρεσίας αναζήτησης...
 greek.StartSearchService=Εκκίνηση της υπηρεσίας αναζήτησης...
-greek.SecureInstallDirectoryError=Το MTT File Manager πρέπει να εγκατασταθεί στον προστατευμένο κατάλογο Program Files.
+greek.SecureInstallDirectoryError=Το BD Explorer πρέπει να εγκατασταθεί στον προστατευμένο κατάλογο Program Files.
 greek.SearchServiceGuardError=Setup could not safely validate or manage the MTT search service. Check Setup log.
 greek.SearchServiceStopTimeout=Η υπηρεσία αναζήτησης δεν σταμάτησε εντός 30 δευτερολέπτων. Η εγκατάσταση διακόπηκε πριν ενημερωθούν αρχεία.

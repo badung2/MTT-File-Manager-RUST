@@ -693,9 +693,20 @@ impl eframe::App for ImageViewerApp {
             .then(|| settings_window::disable_background(ui));
 
         #[cfg(all(windows, feature = "argus-experiment"))]
-        if self.native_hwnd.is_some_and(|hwnd| unsafe {
-            windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd)
-        }.as_bool())
+        let argus_ui_ready = self.startup_tick >= app::lifecycle::STARTUP_REVEAL_TICK
+            && self.startup_cloak.is_none()
+            && self.last_ui_exit.is_some()
+            && self.native_hwnd.is_some_and(|hwnd| unsafe {
+                windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd)
+            }.as_bool());
+        #[cfg(all(windows, feature = "argus-experiment"))]
+        {
+            self.argus_tab.schedule_prewarm(ctx, argus_ui_ready);
+            self.argus_tab.prepare(ctx, self.native_hwnd, &self.app_state_db);
+        }
+
+        #[cfg(all(windows, feature = "argus-experiment"))]
+        if argus_ui_ready
             && !self.navigation_state.show_settings_window
             && !cleanup_blocks_frame
             && !palette_blocks_frame
@@ -724,10 +735,7 @@ impl eframe::App for ImageViewerApp {
 
         #[cfg(all(windows, feature = "argus-experiment"))]
         if self.argus_tab.selected {
-            self.argus_tab.show(
-                ui, self.native_hwnd, egui::Popup::is_any_open(ctx),
-                &self.app_state_db,
-            );
+            self.argus_tab.show(ui, egui::Popup::is_any_open(ctx));
             crate::ui::tab_drag_preview::finish_frame(ctx);
             self.last_ui_exit = Some(std::time::Instant::now());
             return;
@@ -799,10 +807,6 @@ impl eframe::App for ImageViewerApp {
                 self.save_preferences_async();
             }
             if output.backend_changed {
-                self.save_preferences();
-                self.save_preferences_async();
-            }
-            if output.interpolation_changed {
                 self.save_preferences();
                 self.save_preferences_async();
             }

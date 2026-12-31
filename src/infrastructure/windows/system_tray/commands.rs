@@ -95,7 +95,7 @@ pub(super) fn warn_failure(hwnd: HWND, global_exit: bool) {
         rust_i18n::t!("tray.command_failed")
     };
     let message: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
-    let title: Vec<u16> = "MTT File Manager".encode_utf16().chain(Some(0)).collect();
+    let title: Vec<u16> = "BD Explorer".encode_utf16().chain(Some(0)).collect();
     unsafe {
         let _ = MessageBoxW(
             Some(hwnd),
@@ -111,7 +111,7 @@ pub(super) fn warn_restore_failure(hwnd: HWND) {
         .encode_utf16()
         .chain(Some(0))
         .collect();
-    let title: Vec<u16> = "MTT File Manager".encode_utf16().chain(Some(0)).collect();
+    let title: Vec<u16> = "BD Explorer".encode_utf16().chain(Some(0)).collect();
     unsafe {
         let _ = MessageBoxW(
             Some(hwnd),

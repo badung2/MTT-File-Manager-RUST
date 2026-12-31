@@ -43,7 +43,7 @@ fn update_with(
     let desired = Presentation {
         count,
         tooltip: format!(
-            "MTT File Manager — {}",
+            "BD Explorer — {}",
             rust_i18n::t!("tray.windows_count", count = count)
         ),
     };

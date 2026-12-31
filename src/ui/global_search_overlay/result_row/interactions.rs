@@ -54,7 +54,7 @@ pub(super) fn handle_selection_and_context_menu(
     );
     let pointer_pos = ctx.pointer_latest_pos().unwrap_or(row_rect.center());
     app.context_menu
-        .open_for_global_search(pointer_pos, selected_paths.clone(), is_directory);
+        .open_for_global_search(pointer_pos, selected_paths, is_directory);
     // Virtual Everything lists only know their loaded rows.
     let folder_targets: Vec<std::path::PathBuf> = if app.global_search.everything_view.is_active() {
         app.global_search
@@ -73,7 +73,6 @@ pub(super) fn handle_selection_and_context_menu(
     };
     app.context_menu
         .capture_folder_targets(folder_targets.iter().map(std::path::PathBuf::as_path));
-    app.populate_context_menu(ctx, &selected_paths, false, None);
 }
 
 #[allow(clippy::too_many_arguments)]

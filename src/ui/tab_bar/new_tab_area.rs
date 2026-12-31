@@ -6,6 +6,42 @@ use eframe::egui::{self, Color32, CornerRadius, Stroke, Vec2};
 
 pub(super) const ARGUS_TAB_WIDTH: f32 = 126.0;
 
+#[cfg(all(windows, feature = "argus-experiment"))]
+pub(super) fn render_argus_tab(
+    ui: &mut egui::Ui,
+    tab_height: f32,
+    hover_bg: Color32,
+    text_color: Color32,
+    selected: bool,
+    backgrounds: &super::TabBackgrounds,
+) -> TabBarAction {
+    let (rect, tab) = ui.allocate_exact_size(Vec2::new(ui.available_width(), tab_height), egui::Sense::hover());
+    let close_rect = egui::Rect::from_center_size(
+        rect.right_center() - Vec2::new(16.0, 0.0), Vec2::splat(22.0)
+    );
+    let main_rect = egui::Rect::from_min_max(rect.min, egui::pos2(close_rect.left(), rect.bottom()));
+    let select = ui.interact(main_rect, tab.id.with("argus-select"), egui::Sense::click());
+    let close = ui.interact(close_rect, tab.id.with("argus-close"), egui::Sense::click());
+    select.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), rust_i18n::t!("tabs.task_manager")));
+    close.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), rust_i18n::t!("tabs.argus_close")));
+    backgrounds.paint(ui, rect, &tab, selected, false, false);
+    if close.hovered() {
+        ui.painter().rect_filled(close_rect, CornerRadius::same(4), hover_bg);
+    }
+    let text_style = egui::TextStyle::Body.resolve(ui.style());
+    ui.painter().text(main_rect.center(), egui::Align2::CENTER_CENTER,
+        rust_i18n::t!("tabs.task_manager"), text_style.clone(), text_color);
+    ui.painter().text(close_rect.center(), egui::Align2::CENTER_CENTER,
+        "×", text_style, text_color);
+    if close.on_hover_text(rust_i18n::t!("tabs.close")).clicked() {
+        TabBarAction::ArgusClose
+    } else if select.clicked() {
+        TabBarAction::ArgusSwitch
+    } else {
+        TabBarAction::None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_new_tab_and_drag_area(
     ui: &mut egui::Ui,
@@ -16,40 +52,7 @@ pub(super) fn render_new_tab_and_drag_area(
     hover_bg: Color32,
     text_color: Color32,
     tab_reorder_active: bool,
-    _argus: (bool, bool),
-    _backgrounds: &super::TabBackgrounds,
 ) -> TabBarAction {
-    #[cfg(all(windows, feature = "argus-experiment"))]
-    let utility = if _argus.0 {
-        let (rect, tab) = ui.allocate_exact_size(Vec2::new(ARGUS_TAB_WIDTH, tab_height), egui::Sense::hover());
-        let close_rect = egui::Rect::from_center_size(
-            rect.right_center() - Vec2::new(16.0, 0.0), Vec2::splat(22.0)
-        );
-        let main_rect = egui::Rect::from_min_max(rect.min, egui::pos2(close_rect.left(), rect.bottom()));
-        let select = ui.interact(main_rect, tab.id.with("argus-select"), egui::Sense::click());
-        let close = ui.interact(close_rect, tab.id.with("argus-close"), egui::Sense::click());
-        select.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), rust_i18n::t!("tabs.task_manager")));
-        close.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), rust_i18n::t!("tabs.argus_close")));
-        _backgrounds.paint(ui, rect, &tab, _argus.1, false, false);
-        if close.hovered() {
-            ui.painter().rect_filled(close_rect, CornerRadius::same(4), hover_bg);
-        }
-        let text_style = egui::TextStyle::Body.resolve(ui.style());
-        ui.painter().text(main_rect.center(), egui::Align2::CENTER_CENTER,
-            rust_i18n::t!("tabs.task_manager"), text_style.clone(), text_color);
-        ui.painter().text(close_rect.center(), egui::Align2::CENTER_CENTER,
-            "×", text_style, text_color);
-        if close.on_hover_text(rust_i18n::t!("tabs.close")).clicked() {
-            TabBarAction::ArgusClose
-        } else if select.clicked() {
-            TabBarAction::ArgusSwitch
-        } else {
-            TabBarAction::None
-        }
-    } else {
-        TabBarAction::None
-    };
-
     let new_tab_btn_width = super::strip::NEW_TAB_WIDTH;
     let (new_tab_rect, new_tab_response) = ui.allocate_exact_size(
         Vec2::new(new_tab_btn_width, tab_height),
@@ -154,7 +157,7 @@ pub(super) fn render_new_tab_and_drag_area(
 
     #[cfg(all(windows, feature = "argus-experiment"))]
     {
-        let mut action = utility;
+        let mut action = TabBarAction::None;
         egui::Popup::menu(&new_tab_response)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
             .show(|ui| {

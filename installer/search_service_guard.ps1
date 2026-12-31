@@ -131,7 +131,7 @@ function Stop-VerifiedService {
 
 try {
     if ([IO.Path]::GetFullPath($InstallDirectory).TrimEnd('\') -ne $expected) {
-        throw 'MTT must use its exact protected Program Files directory.'
+        throw 'BD Explorer must use its exact protected Program Files directory.'
     }
     Assert-ProtectedTree
     $existing = Get-VerifiedService
@@ -172,7 +172,19 @@ try {
                 & $exe install
                 if ($LASTEXITCODE -ne 0) { throw 'Search service installation failed.' }
             }
-            if (-not (Get-VerifiedService)) { throw 'Search service did not register.' }
+            $registered = Get-VerifiedService
+            if (-not $registered) { throw 'Search service did not register.' }
+            # Rename the display label only, after checking protected binary,
+            # exact path/LocalSystem account and DACL. Preserve ID and cache.
+            $displayName = 'BD Explorer Search Indexer'
+            if ($registered.DisplayName -ne $displayName) {
+                & "$env:SystemRoot\System32\sc.exe" config $serviceName displayname= $displayName
+                if ($LASTEXITCODE) { throw 'Search service display name update failed.' }
+                $registered = Get-VerifiedService
+                if (-not $registered -or $registered.DisplayName -ne $displayName) {
+                    throw 'Search service display name did not update.'
+                }
+            }
             $controller = Get-Service -Name $serviceName
             try {
                 if ($controller.Status -eq [ServiceProcess.ServiceControllerStatus]::Stopped) {

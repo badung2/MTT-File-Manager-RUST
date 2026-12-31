@@ -5,6 +5,8 @@ use crate::domain::special_paths::{
     is_virtual_path, search_base_from_view_path, search_id_from_view_path, search_view_path,
 };
 use rust_i18n::t;
+use crate::infrastructure::windows::subtree_walk::{ContentSearchRun, ContentSearchStatus};
+use std::sync::Arc;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -28,6 +30,66 @@ impl ImageViewerApp {
         search_id_from_view_path(&self.navigation_state.current_path)
             .and_then(|id| self.subtree_search.searches.get(&id))
             .is_some_and(|search| search.truncated.load(Ordering::Relaxed))
+    }
+
+    /// The active panel's exact search generation owns progress and previews.
+    pub(crate) fn content_search_run(&self) -> Option<Arc<ContentSearchRun>> {
+        self.subtree_search.content_runs.get(&self.generation).cloned()
+    }
+
+    pub(crate) fn content_search_message(&self) -> Option<String> {
+        let run = self.content_search_run()?;
+        let message = match run.status() {
+            ContentSearchStatus::Scanning => t!("search_view.scanning", count = run.scanned()),
+            ContentSearchStatus::Cancelled => t!("search_view.cancelled"),
+            ContentSearchStatus::TimedOut => t!("search_view.timed_out"),
+            ContentSearchStatus::Failed => t!("search_view.failed"),
+            ContentSearchStatus::Complete | ContentSearchStatus::Truncated if run.unreadable_items() > 0 => {
+                t!("search_view.incomplete", count = run.unreadable_items())
+            }
+            _ => return None,
+        };
+        Some(message.to_string())
+    }
+
+    pub(crate) fn stop_content_search(&mut self, status: ContentSearchStatus) {
+        if let Some(run) = self.content_search_run() {
+            if run.finish(status) {
+                // Finalize the visible prefix immediately even if SMB has
+                // suspended the worker inside a synchronous filesystem call.
+                let _ = self.file_entry_sender.send((self.generation, Vec::new()));
+                self.ui_ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Keep previews only while their listings are held by live or saved tabs.
+    /// Restoring an evicted, closed search reloads it using the stored query.
+    fn prune_content_search_runs(&mut self) {
+        let mut live = rustc_hash::FxHashSet::default();
+        live.insert(self.generation);
+        if let Some(panel) = &self.dual_panel_inactive_state {
+            live.insert(panel.generation);
+        }
+        for tab in &self.tab_manager.tabs {
+            live.insert(tab.generation);
+            if let Some(panel) = &tab.dual_panel_inactive_state {
+                live.insert(panel.generation);
+            }
+            if let Some(panels) = &tab.dual_panel_tabs {
+                for panel in panels.left.tabs.iter().chain(&panels.right.tabs) {
+                    live.insert(panel.snapshot.generation);
+                }
+            }
+        }
+        self.subtree_search.content_runs.retain(|generation, _| live.contains(generation));
+    }
+
+    pub(crate) fn needs_content_search_reload(&self, path: &str, generation: usize) -> bool {
+        search_id_from_view_path(path)
+            .and_then(|id| self.subtree_search.searches.get(&id))
+            .is_some_and(|search| search.contents)
+            && !self.subtree_search.content_runs.contains_key(&generation)
     }
 
     /// Restore the exact mode of a search view when switching history or tabs.
@@ -189,12 +251,18 @@ impl ImageViewerApp {
         self.active_tag_filter = None;
         self.search_query = query.clone();
 
+        self.prune_content_search_runs();
+        let content_run = contents.then(|| {
+            let run = Arc::new(ContentSearchRun::new(self.generation));
+            self.subtree_search.content_runs.insert(self.generation, run.clone());
+            run
+        });
         crate::workers::subtree_search_worker::spawn(
             crate::workers::subtree_search_worker::SubtreeSearchJob {
                 generation: self.generation,
                 base: base.into(),
                 query,
-                search_contents: contents,
+                content_run,
                 show_hidden: self.show_hidden_files,
                 generation_tracker: self.folder_load_generation.clone(),
                 sender: self.file_entry_sender.clone(),

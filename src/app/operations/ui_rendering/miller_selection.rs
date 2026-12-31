@@ -47,18 +47,16 @@ impl ImageViewerApp {
                     ctrl: input.modifiers.ctrl,
                     shift: input.modifiers.shift,
                 });
-                let base_selection: FxHashSet<_> = items
-                    .iter()
-                    .filter(|item| self.multi_selection.contains(&item.path))
-                    .map(|item| item.path.clone())
-                    .collect();
-                let base_preview_indices = items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, item)| {
-                        base_selection.contains(&item.path).then_some(index)
-                    })
-                    .collect();
+                let mut base_selection = FxHashSet::default();
+                let mut base_preview_indices = FxHashSet::default();
+                if !self.multi_selection.is_empty() {
+                    for (index, item) in items.iter().enumerate() {
+                        if self.multi_selection.contains(&item.path) {
+                            base_selection.insert(item.path.clone());
+                            base_preview_indices.insert(index);
+                        }
+                    }
+                }
 
                 self.multi_selection.clone_from(&base_selection);
                 self.selected_item = None;
@@ -108,18 +106,18 @@ impl ImageViewerApp {
             }
         }
 
-        let current_paths: FxHashSet<_> = items.iter().map(|item| item.path.clone()).collect();
         if let Some(state) = self.rectangle_selection_state.as_mut() {
-            state
-                .base_selection
-                .retain(|path| current_paths.contains(path));
-            state.base_preview_indices = items
-                .iter()
-                .enumerate()
-                .filter_map(|(index, item)| {
-                    state.base_selection.contains(&item.path).then_some(index)
-                })
-                .collect();
+            state.base_preview_indices.clear();
+            if !state.base_selection.is_empty() {
+                let mut present_paths = FxHashSet::default();
+                for (index, item) in items.iter().enumerate() {
+                    if state.base_selection.contains(&item.path) {
+                        present_paths.insert(&item.path);
+                        state.base_preview_indices.insert(index);
+                    }
+                }
+                state.base_selection.retain(|path| present_paths.contains(path));
+            }
         }
 
         let Some(state) = self.rectangle_selection_state.as_ref() else {

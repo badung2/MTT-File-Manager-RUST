@@ -350,15 +350,15 @@ impl ImageViewerApp {
         self.invalidate_context_menu_workers();
     }
 
-    pub fn populate_context_menu(
+    pub(crate) fn populate_fallback_context_menu(
         &mut self,
         ctx: &egui::Context,
         paths: &[PathBuf],
         is_empty_area: bool,
         _item_index: Option<usize>,
+        include_extensions: bool,
     ) {
         use crate::application::context_menu::ContextMenuItem;
-        self.invalidate_context_menu_workers();
         let is_global_search = self.context_menu.origin
             == crate::application::context_menu::ContextMenuOrigin::GlobalSearch;
         let is_sidebar_tree = self.context_menu.origin
@@ -991,7 +991,7 @@ impl ImageViewerApp {
             || crate::infrastructure::windows::native_menu::selection_has_single_parent(paths);
         if let Some(hwnd) = self
             .native_hwnd
-            .filter(|_| !is_server_background && shell_selection_supported)
+            .filter(|_| include_extensions && !is_server_background && shell_selection_supported)
         {
             let target = if is_empty_area {
                 crate::infrastructure::shell_menu_worker::ShellMenuTarget::FolderBackground(

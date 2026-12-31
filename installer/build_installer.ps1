@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Build MTT File Manager release + installer.
+    Build BD Explorer release + installer.
 .DESCRIPTION
     1. Builds the Rust project in release mode
     2. Compiles the Inno Setup installer (.iss → Setup .exe)
@@ -42,7 +42,7 @@ $binaries = @('mtt-file-manager.exe', 'mtt-search-service.exe')
 . (Join-Path $PSScriptRoot 'build_paths.ps1')
 $buildRoots = @(Get-InstallerBuildRoots $RepoRoot)
 
-Write-Host "`n=== MTT File Manager Installer Build ===" -ForegroundColor Cyan
+Write-Host "`n=== BD Explorer Installer Build ===" -ForegroundColor Cyan
 Write-Host "Variant: $Variant" -ForegroundColor Cyan
 
 # ── Step 1: Cargo build ────────────────────────────────────────────────
@@ -52,7 +52,9 @@ if (-not $SkipBuild) {
     try {
         $cargoArguments = @('build', '--release', '--workspace', '--locked', '--target-dir', $buildTargetDir)
         if ($Variant -eq 'NoUpdate') {
-            $cargoArguments += @('--no-default-features', '--features', 'notify-watcher')
+            $cargoArguments += @('--no-default-features', '--features', 'notify-watcher,argus-experiment')
+        } else {
+            $cargoArguments += @('--features', 'argus-experiment')
         }
         Invoke-InstallerCargo $buildRoots $cargoArguments
     } finally {
@@ -64,6 +66,9 @@ if (-not $SkipBuild) {
     }
     $manifest = Get-Content -LiteralPath $buildManifestPath -Raw | ConvertFrom-Json
     if ($manifest.Variant -ne $Variant) { throw 'The existing build is for a different variant.' }
+    if (-not $manifest.PSObject.Properties['ArgusBundling'] -or -not $manifest.ArgusBundling) {
+        throw 'The existing build predates Argus bundling. Run without -SkipBuild first.'
+    }
     if (-not $manifest.PSObject.Properties['BuildPathsChecked'] -or
         $manifest.BuildPathsChecked -isnot [bool] -or -not $manifest.BuildPathsChecked) {
         throw 'The existing build predates the build path check. Run without -SkipBuild first.'
@@ -87,7 +92,7 @@ foreach ($binary in $binaries) {
     }
 }
 if (-not $SkipBuild) {
-    @{ Variant = $Variant; Binaries = $hashes; BuildPathsChecked = $true } |
+    @{ Variant = $Variant; Binaries = $hashes; BuildPathsChecked = $true; ArgusBundling = $true } |
         ConvertTo-Json | Set-Content -LiteralPath $buildManifestPath -Encoding UTF8
 }
 
@@ -253,7 +258,11 @@ Or download:     https://jrsoftware.org/isdl.php
 Write-Host "  Using: $isccCandidates" -ForegroundColor DarkGray
 
 $issFile = "$RepoRoot\installer\setup.iss"
-$compilerArguments = @("/DBuildOutputDir=$buildOutputDir")
+$argusStage = Join-Path $buildTargetDir 'argus-stage'
+& (Join-Path $PSScriptRoot 'stage-argus.ps1') -OutputDirectory $argusStage
+. (Join-Path $PSScriptRoot 'verify-argus-staging.ps1')
+$argusBundle = Get-VerifiedArgusBundle $argusStage
+$compilerArguments = @("/DBuildOutputDir=$buildOutputDir", "/DArgusBundleDir=$argusBundle")
 if ($Variant -eq 'NoUpdate') { $compilerArguments += '/DNoOnlineUpdates=1' }
 & $isccCandidates @compilerArguments $issFile
 if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed (exit code $LASTEXITCODE)" }
@@ -263,7 +272,7 @@ $outputDir = "$RepoRoot\installer\output"
 $versionLine = Select-String -LiteralPath $issFile -Pattern '^#define MyAppVersion\s+"([^"]+)"'
 $version = $versionLine.Matches[0].Groups[1].Value
 $suffix = if ($Variant -eq 'NoUpdate') { '-no-update' } else { '' }
-$installer = Get-Item -LiteralPath (Join-Path $outputDir "MTT-File-Manager-Setup-$version$suffix.exe")
+$installer = Get-Item -LiteralPath (Join-Path $outputDir "BD-Explorer-Setup-$version$suffix.exe")
 
 Write-Host "`n=== Build complete ===" -ForegroundColor Green
 Write-Host "Installer: $($installer.FullName)" -ForegroundColor Cyan

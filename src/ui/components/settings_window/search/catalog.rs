@@ -171,24 +171,15 @@ pub(super) fn groups(section: SettingsSection) -> &'static [Group] {
         SettingsSection::Graphics => &[
             (
                 "settings.group_rendering",
-                &[
-                    (
-                        "settings.backend_title",
-                        &[
-                            "settings.backend_description",
-                            "settings.backend_automatic",
-                            "settings.backend_active",
-                            "settings.gpu_active",
-                        ],
-                    ),
-                    (
-                        "settings.graphics_interpolation",
-                        &[
-                            "settings.graphics_interpolation_description",
-                            "settings.graphics_interpolation_opengl_warning",
-                        ],
-                    ),
-                ],
+                &[(
+                    "settings.backend_title",
+                    &[
+                        "settings.backend_description",
+                        "settings.backend_automatic",
+                        "settings.backend_active",
+                        "settings.gpu_active",
+                    ],
+                )],
             ),
             (
                 "settings.group_video",
@@ -204,7 +195,7 @@ pub(super) fn groups(section: SettingsSection) -> &'static [Group] {
                 )],
             ),
         ],
-        // The action rows come from ShortcutAction::CONFIGURABLE.
+        // The action rows come from the visible shortcut settings.
         SettingsSection::Shortcuts => &[("", &[("settings.shortcuts_reset_all", &[])])],
         SettingsSection::Organizer => &[
             (

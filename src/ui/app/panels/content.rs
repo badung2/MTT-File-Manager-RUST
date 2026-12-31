@@ -1237,7 +1237,8 @@ fn render_single_panel_content(
         app.hold_visible_items_until_load_complete,
     ) {
         ui.centered_and_justified(|ui| {
-            ui.label(rust_i18n::t!("panels.loading"));
+            ui.label(app.content_search_message()
+                .unwrap_or_else(|| rust_i18n::t!("panels.loading").to_string()));
         });
 
         // During loading, still update drag target so cursor feedback
@@ -1262,6 +1263,11 @@ fn render_single_panel_content(
         }
     } else if app.folder_load_error.is_some() {
         return super::folder_error::render(app, ui);
+    } else if app.items.is_empty() && app.all_items.is_empty() && app.content_search_run().is_some() {
+        ui.centered_and_justified(|ui| {
+            ui.label(app.content_search_message()
+                .unwrap_or_else(|| rust_i18n::t!("search_view.no_matches").to_string()));
+        });
     } else if app.items.is_empty() && !matches!(app.view_mode, ViewMode::Miller | ViewMode::List) {
         let response = ui
             .centered_and_justified(|ui| {
@@ -1313,12 +1319,9 @@ fn render_single_panel_content(
             // Prepare state
             let pos = ui.input(|i| i.pointer.hover_pos().unwrap_or_default());
 
-            // Set state first
-            app.context_menu.open(pos, None, paths.clone(), true);
+            app.context_menu.open(pos, None, paths, true);
             app.capture_context_menu_panel_origin();
 
-            // Then populate items
-            app.populate_context_menu(ui.ctx(), &paths, true, None);
         }
     } else {
         app.cache_manager.prune_stale_folder_preview_loading();

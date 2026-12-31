@@ -151,7 +151,7 @@ pub struct GridViewContext<'a> {
     pub is_computer_view: bool,
     pub is_recycle_bin_view: bool,
     pub global_search_active: bool,
-    pub hover_preview: bool,
+    pub(crate) content_preview: Option<std::sync::Arc<crate::infrastructure::windows::subtree_walk::ContentSearchRun>>,
     pub texture_cache: &'a mut lru::LruCache<PathBuf, egui::TextureHandle>,
     pub attempted_thumbnail_bucket: &'a lru::LruCache<PathBuf, u32>,
     pub loading_set: &'a mut crate::ui::cache::ThumbnailLoads,
@@ -201,10 +201,6 @@ pub struct GridViewContext<'a> {
     pub drag_hovered_item: &'a mut Option<usize>,
     pub rectangle_selection_state: Option<&'a RectangleSelectionState>,
     pub rectangle_selection_frame: &'a mut RectangleSelectionFrame,
-    pub live_file_size_cache: &'a mut crate::app::live_file_size::LiveFileSizeCache,
-    pub live_file_size_loading: &'a mut crate::app::live_file_size::ActiveLiveFileSizeRequests,
-    pub live_file_size_req_sender:
-        &'a std::sync::mpsc::Sender<crate::app::live_file_size::LiveFileSizeRequest>,
     /// PERFORMANCE: Pre-computed local drive indices for computer view (avoids per-frame allocation)
     pub computer_local_indices: &'a [usize],
     /// PERFORMANCE: Pre-computed network drive indices for computer view
@@ -497,15 +493,14 @@ pub fn render_grid_view(
     }
     let t_after_virtualized = std::time::Instant::now();
 
-    if let Some(state) = ctx.rectangle_selection_state.filter(|state| {
-        matches!(state.view, RectangleSelectionView::Grid) && state.generation == ctx.generation
-    }) {
+    if !ctx.is_item_dragging && ctx.drag_started_item.is_none() && ctx.renaming_state.is_none() {
         crate::ui::views::rectangle_selection::paint_overlay(
             ui,
-            state,
-            viewport_rect,
-            0.0,
-            current_scroll,
+            ctx.rectangle_selection_state.filter(|state| {
+                matches!(state.view, RectangleSelectionView::Grid)
+                    && state.generation == ctx.generation
+            }),
+            ctx.rectangle_selection_frame,
         );
     }
 

@@ -491,7 +491,9 @@ impl ImageViewerApp {
             is_onedrive_folder,
             global_search_active: self.global_search.active,
             column_size_mode: self.explorer_preferences.column_size_mode,
-            hover_preview: self.explorer_preferences.hover_preview,
+            content_preview: self.explorer_preferences.hover_preview
+                .then(|| self.subtree_search.content_runs.get(&self.generation).cloned())
+                .flatten(),
             texture_cache: &mut self.cache_manager.texture_cache,
             attempted_thumbnail_bucket: &self.cache_manager.attempted_thumbnail_bucket,
             loading_set: &mut self.cache_manager.loading_set,
@@ -768,7 +770,6 @@ impl ImageViewerApp {
                 Some(list_view::ListViewAction::EmptyAreaSecondaryClick) if !is_renaming => {
                     let path = PathBuf::from(&self.navigation_state.current_path);
                     let pointer_pos = ui.ctx().pointer_latest_pos().unwrap_or(egui::Pos2::ZERO);
-                    self.populate_context_menu(ui.ctx(), std::slice::from_ref(&path), true, None);
                     self.context_menu.open(pointer_pos, None, vec![path], true);
                     self.capture_context_menu_panel_origin();
                 }

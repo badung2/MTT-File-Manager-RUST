@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_THICKFRAME,
 };
 
-pub(super) const WINDOW_TITLE: &str = "MTT Tab Drag Preview";
+pub(super) const WINDOW_TITLE: &str = "BD Explorer Tab Drag Preview";
 const BORDER_STYLES: isize = (WS_CAPTION.0 | WS_BORDER.0 | WS_THICKFRAME.0) as isize;
 const EDGE_STYLES: isize = (WS_EX_WINDOWEDGE.0 | WS_EX_CLIENTEDGE.0 | WS_EX_STATICEDGE.0) as isize;
 

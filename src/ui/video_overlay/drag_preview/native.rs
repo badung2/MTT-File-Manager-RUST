@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_THICKFRAME, WS_VISIBLE,
 };
 
-pub(super) const TITLE: &str = "MTT Window Drag Preview";
+pub(super) const TITLE: &str = "BD Explorer Window Drag Preview";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Phase {
