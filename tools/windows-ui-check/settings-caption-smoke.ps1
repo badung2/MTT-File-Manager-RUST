@@ -1,12 +1,13 @@
 ﻿# Real pointer regression on the verified release executable in disposable CI.
 param(
     [Parameter(Mandatory=$true)][string]$ReleaseDirectory,
-    [switch]$ExpectBroken
+    [switch]$ExpectBroken,
+    [string]$OutputDirectory=(Join-Path $env:GITHUB_WORKSPACE 'settings-caption-proof')
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Use only a disposable interactive CI VM.' }
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms, System.Drawing
 Add-Type @'
 using System;
 using System.Text;
@@ -27,6 +28,16 @@ public static class MttSettingsCaptionProbe {
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd,int command);
     public static string Title(IntPtr hwnd) { var title=new StringBuilder(512); GetWindowText(hwnd,title,title.Capacity); return title.ToString(); }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd,out Rect rect);
+    [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd,out Rect rect);
+    [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hwnd,ref Point p);
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point p);
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vk);
+    [DllImport("dwmapi.dll")] public static extern int DwmFlush();
+    public static Rect ClientBounds(IntPtr hwnd) {
+        Rect r; Point p=new Point();
+        if(!GetClientRect(hwnd,out r) || !ClientToScreen(hwnd,ref p)) throw new InvalidOperationException("Client geometry unavailable");
+        return new Rect { Left=p.X,Top=p.Y,Right=p.X+r.Right,Bottom=p.Y+r.Bottom };
+    }
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int w,int h,uint flags);
     [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd,uint flags);
@@ -72,14 +83,32 @@ public static class MttSettingsCaptionProbe {
     public static void Drag(IntPtr hwnd,int x,int y,int dx,int dy) {
         if(GetAncestor(WindowFromPoint(new Point {X=x,Y=y}),2)!=hwnd || GetForegroundWindow()!=hwnd)
             throw new InvalidOperationException("Settings drag target not verified.");
-        SetCursorPos(x,y); Thread.Sleep(150); mouse_event(2,0,0,0,UIntPtr.Zero);
+        if(!SetCursorPos(x,y)) throw new InvalidOperationException("Cannot position pointer");
+        Thread.Sleep(300);
+        if(GetForegroundWindow()!=hwnd || Hit(hwnd,x,y)!=1 || GetAsyncKeyState(1)<0)
+            throw new InvalidOperationException("Header did not retain client hit-test and unpressed input");
+        mouse_event(2,0,0,0,UIntPtr.Zero);
         try {
-            for(int i=1;i<=12;i++) { SetCursorPos(x+dx*i/12,y+dy*i/12); Thread.Sleep(40); }
+            // Keep the press at its verified origin through at least a rendered
+            // frame; do not send the first move in the same input batch as down.
+            Thread.Sleep(160);
+            if(GetAsyncKeyState(1)>=0) throw new InvalidOperationException("Mouse-down not held");
+            for(int i=1;i<=16;i++) {
+                if(GetForegroundWindow()!=hwnd || GetAsyncKeyState(1)>=0)
+                    throw new InvalidOperationException("Lost settings drag capture");
+                if(!SetCursorPos(x+dx*i/16,y+dy*i/16)) throw new InvalidOperationException("Drag pointer move failed");
+                Thread.Sleep(55);
+            }
+            Point actual;
+            if(!GetCursorPos(out actual) || actual.X!=x+dx || actual.Y!=y+dy)
+                throw new InvalidOperationException("Settings drag did not reach its input endpoint");
+            Thread.Sleep(180);
         } finally { mouse_event(4,0,0,0,UIntPtr.Zero); }
     }
 }
 '@
 $null = [MttSettingsCaptionProbe]::SetThreadDpiAwarenessContext([IntPtr](-4))
+$out=New-Item -ItemType Directory -Path $OutputDirectory -Force
 $matches = @(Get-ChildItem -LiteralPath $ReleaseDirectory -Filter 'mtt-file-manager.exe' -Recurse -File)
 if ($matches.Count -ne 1) { throw 'Expected one release executable.' }
 $state = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MTT-File-Manager\state\app_state.db'
@@ -131,6 +160,34 @@ try {
         if (-not [MttSettingsCaptionProbe]::GetWindowRect($hwnd,[ref]$rect)) { throw 'No window bounds.' }
         return $rect
     }
+    function Capture-Settings([string]$Name) {
+        if ([MttSettingsCaptionProbe]::GetForegroundWindow() -ne $hwnd) { throw 'Settings not foreground at capture.' }
+        $null=[MttSettingsCaptionProbe]::DwmFlush()
+        $client=[MttSettingsCaptionProbe]::ClientBounds($hwnd)
+        $screen=[Windows.Forms.Screen]::FromHandle($hwnd).Bounds
+        $visible=[Drawing.Rectangle]::Intersect($screen,[Drawing.Rectangle]::FromLTRB($client.Left,$client.Top,$client.Right,$client.Bottom))
+        if ($visible.IsEmpty) { throw 'Settings client not visible on desktop.' }
+        $bitmap=[Drawing.Bitmap]::new($visible.Width,$visible.Height)
+        $graphics=[Drawing.Graphics]::FromImage($bitmap)
+        try {
+            $graphics.CopyFromScreen($visible.Left,$visible.Top,0,0,$visible.Size)
+            $bitmap.Save((Join-Path $out.FullName ($Name+'.png')),[Drawing.Imaging.ImageFormat]::Png)
+        } finally { $graphics.Dispose(); $bitmap.Dispose() }
+    }
+    function Read-SettingsGeometry {
+        $code=@'
+import os,sqlite3
+from pathlib import Path
+uri=Path(os.environ['MTT_CAPTION_FIXTURE_STATE']).resolve().as_uri()+'?mode=ro'
+with sqlite3.connect(uri,uri=True) as db:
+    value=db.execute("SELECT value FROM user_preferences WHERE key='settings_window_geometry'").fetchone()
+    if not value: raise RuntimeError('missing persisted settings geometry')
+    print(value[0])
+'@
+        $json=$code | python -
+        if ($LASTEXITCODE) { throw 'Could not read fixture geometry.' }
+        return ($json | ConvertFrom-Json)
+    }
     function Get-SettingsClose {
         $root=[Windows.Automation.AutomationElement]::FromHandle($hwnd)
         $rootBounds=$root.Current.BoundingRectangle
@@ -169,6 +226,8 @@ try {
     }
     if (-not $captionPoints.Count) { throw 'Fixture has no native title-strip caption hit region.' }
     $close=Open-Settings
+    Start-Sleep -Milliseconds 500
+    Capture-Settings '01-overlap-before-close'
     $cx=[int]($close.Left+$close.Width/2)
     $cy=[int]($close.Top+$close.Height/2)
     $overlap=@($captionPoints | Where-Object {
@@ -199,15 +258,44 @@ try {
         throw 'Root native caption was not restored after settings closed.'
     }
     $close2=Open-Settings
+    # Let the reopen frame restore the saved geometry and the subsequent frame
+    # enable movement. Capture the actual position and client dimensions rather
+    # than assuming a fixed 65px of vertical room on every hosted desktop.
+    Start-Sleep -Milliseconds 900
+    $close2=Get-SettingsClose
+    if (-not $close2) { throw 'Settings reopened but no stable close control.' }
+    $g=Read-SettingsGeometry
+    $client=[MttSettingsCaptionProbe]::ClientBounds($hwnd)
+    $clientW=$client.Right-$client.Left; $clientH=$client.Bottom-$client.Top
+    Write-Host "Saved settings geometry x=$($g.x),y=$($g.y),w=$($g.width),h=$($g.height); client=${clientW}x${clientH}; close=$close2"
+    # Seed uses 100% UI scale. Get actual close position to sanity-check that
+    # the saved geometry describes the current window, not an older frame.
+    $gRight=$client.Left+$g.x+$g.width
+    if ([Math]::Abs($gRight-$close2.Right) -gt 100) { throw 'Persisted popup geometry is inconsistent with the visible control.' }
     $headX=[int]($close2.Left-160)
     $headY=[int]($close2.Top+$close2.Height/2)
     if ([MttSettingsCaptionProbe]::Hit($hwnd,$headX,$headY) -ne 1) { throw 'Settings title drag cannot receive normal client input.' }
-    [MttSettingsCaptionProbe]::Drag($hwnd,$headX,$headY,25,65)
-    Start-Sleep -Milliseconds 650
+    $dx=0; $dy=0
+    if ($clientW-($g.x+$g.width) -ge 50) { $dx=[int][Math]::Min(65,$clientW-($g.x+$g.width)-10) }
+    elseif ($g.x -ge 50) { $dx=-[int][Math]::Min(65,$g.x-10) }
+    if ($clientH-($g.y+$g.height) -ge 50) { $dy=[int][Math]::Min(65,$clientH-($g.y+$g.height)-10) }
+    elseif ($g.y -ge 50) { $dy=-[int][Math]::Min(65,$g.y-10) }
+    if ($dx -eq 0 -and $dy -eq 0) { throw 'Neither axis has room for a meaningful popup drag; fixture inconclusive.' }
+    Capture-Settings '02-before-drag'
+    Write-Host "Drag from $headX,$headY by $dx,$dy"
+    [MttSettingsCaptionProbe]::Drag($hwnd,$headX,$headY,$dx,$dy)
+    Start-Sleep -Milliseconds 750
     $rootAfter=Get-Bounds
     $moved=Get-SettingsClose
-    if (-not $moved -or $moved.Top-$close2.Top -lt 30) {
-        throw "Settings title drag failed to move the overlay: before $close2, after $moved."
+    Capture-Settings '03-after-drag'
+    $afterGeometry=Read-SettingsGeometry
+    [pscustomobject]@{Before=$g;After=$afterGeometry;Requested=[pscustomobject]@{X=$dx;Y=$dy};BeforeClose=$close2.ToString();AfterClose=if($moved){$moved.ToString()}else{'none'};Client=[pscustomobject]@{Width=$clientW;Height=$clientH}} | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $out.FullName 'geometry.json')
+    if (-not $moved) { throw 'Settings title drag hid the overlay.' }
+    $actualDx=$moved.Left-$close2.Left; $actualDy=$moved.Top-$close2.Top
+    Write-Host "Observed popup move=$actualDx,$actualDy"
+    if (($dx -ne 0 -and $actualDx*[Math]::Sign($dx) -lt 30) -or
+        ($dy -ne 0 -and $actualDy*[Math]::Sign($dy) -lt 30)) {
+        throw "Settings title drag failed: requested $dx,$dy; observed $actualDx,$actualDy; before $close2, after $moved."
     }
     if ($rootBefore.Left -ne $rootAfter.Left -or $rootBefore.Top -ne $rootAfter.Top -or
         $rootBefore.Right -ne $rootAfter.Right -or $rootBefore.Bottom -ne $rootAfter.Bottom) {

@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory=$true)][string]$Installer,
     [Parameter(Mandatory=$true)][string]$ReleaseDirectory,
-    [Parameter(Mandatory=$true)][switch]$DisposableCi
+    [Parameter(Mandatory=$true)][switch]$DisposableCi,
+    [switch]$CorrectedHelperDiagnostic
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -98,6 +99,68 @@ function Run-Setup([string]$Path,[string]$Phase,[bool]$ExpectSuccess=$true) {
         throw
     }
 }
+# Keep the original candidate assertion fail-closed. A diagnostic retry cannot
+# promote a failed installer registration to PASS, even if this retry succeeds.
+function Invoke-ExactHelper([ValidateSet('Enable','Disable','Uninstall')][string]$Mode,[string]$Phase,[bool]$ExpectSuccess) {
+    $scriptPath=Join-Path (Split-Path -Parent $PSScriptRoot) 'resident_startup.ps1'
+    $script=[IO.File]::ReadAllText($scriptPath).Replace("`r`n","`n")
+    $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+    if ($encoded.Length -gt 30000) { throw 'Exact helper exceeds the production argv bound.' }
+    $system=[Environment]::SystemDirectory
+    $psDir=Join-Path $system 'WindowsPowerShell\v1.0'
+    $psi=[Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName=Join-Path $psDir 'powershell.exe'
+    $psi.Arguments='-NoLogo -NoProfile -NonInteractive -EncodedCommand '+$encoded
+    $psi.WorkingDirectory=$system
+    $psi.UseShellExecute=$false
+    $psi.CreateNoWindow=$true
+    $psi.RedirectStandardOutput=$true
+    $psi.RedirectStandardError=$true
+    $psi.EnvironmentVariables['BD_EXPLORER_RESIDENT_MODE']=$Mode
+    $psi.EnvironmentVariables['BD_EXPLORER_RESIDENT_EXE']=$exe
+    $psi.EnvironmentVariables['PSModulePath']=Join-Path $psDir 'Modules'
+    $psi.EnvironmentVariables['PATH']=$system
+    $child=[Diagnostics.Process]::Start($psi)
+    $childOut=$child.StandardOutput.ReadToEndAsync()
+    $childErr=$child.StandardError.ReadToEndAsync()
+    if (-not $child.WaitForExit(18000)) { $child.Kill(); $child.WaitForExit(); throw 'Exact embedded helper timed out at 18 seconds.' }
+    $childOut.GetAwaiter().GetResult() | Set-Content -LiteralPath (Join-Path $out.FullName "$Phase-stdout.txt") -Encoding UTF8
+    $childErr.GetAwaiter().GetResult() | Set-Content -LiteralPath (Join-Path $out.FullName "$Phase-stderr.txt") -Encoding UTF8
+    Write-Host "Exact source helper $Mode diagnostic exit=$($child.ExitCode), encoded_chars=$($encoded.Length)"
+    Get-Content -LiteralPath (Join-Path $out.FullName "$Phase-stdout.txt") | Write-Host
+    Get-Content -LiteralPath (Join-Path $out.FullName "$Phase-stderr.txt") | Write-Host
+    if (($child.ExitCode -eq 0) -ne $ExpectSuccess) { throw "Source helper $Mode unexpected exit=$($child.ExitCode)" }
+}
+function Invoke-ResidentDiagnosis {
+    Write-Host 'Collecting exact candidate maintenance error and disposable runner identity.'
+    $diag=[ordered]@{ identity_sid=$sid; session=(Get-Process -Id $PID).SessionId;
+        installer_generation=(Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\MTT-File-Manager' -Name InstallGeneration -ErrorAction SilentlyContinue);
+        profile_present=(Test-Path -LiteralPath $state); executable=$exe; shell_owners=@(); tasks=@() }
+    foreach ($shell in Get-CimInstance Win32_Process -Filter "Name='explorer.exe'") {
+        $owner=Invoke-CimMethod -InputObject $shell -MethodName GetOwnerSid
+        $diag.shell_owners+=@([ordered]@{session=$shell.SessionId; sid=$owner.Sid; owner_result=$owner.ReturnValue})
+    }
+    foreach ($task in $folder.GetTasks(1)) {
+        if ($task.Name.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) {
+            $diag.tasks+=@([ordered]@{ name=$task.Name; enabled=$task.Enabled; xml=$task.Xml; dacl=$task.GetSecurityDescriptor(5) })
+        }
+    }
+    $diag | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $out.FullName '01-registration-state.json') -Encoding UTF8
+    $diag | ConvertTo-Json -Depth 6 | Write-Host
+    $stdout=Join-Path $out.FullName '01-app-sync-stdout.txt'
+    $stderr=Join-Path $out.FullName '01-app-sync-stderr.txt'
+    $p=Start-Process -FilePath $exe -ArgumentList @('--sync-resident-startup') -WorkingDirectory $install `
+        -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+    if (-not $p.WaitForExit(45000)) { $p.Kill(); $p.WaitForExit(); throw 'Candidate diagnostic timed out.' }
+    Write-Host "Exact installed candidate sync diagnostic exit=$($p.ExitCode)"
+    foreach ($stream in @($stdout,$stderr)) { if (Test-Path -LiteralPath $stream) { Get-Content -LiteralPath $stream | Write-Host } }
+    if ($p.ExitCode -ne 0 -and $null -eq (Find-Task $name)) {
+        # Same release-embedded script, same exact fixed path, same account and
+        # module path. Run only on this disposable VM to obtain a specific error
+        # when the original GUI-subsystem EXE cannot expose its stderr.
+        Invoke-ExactHelper 'Enable' '01-embedded-helper' $false
+    }
+}
 function Set-FixturePreference([ValidateSet('true','false')][string]$Value) {
     $env:BD_RESIDENT_TEST_VALUE=$Value
     @'
@@ -174,7 +237,36 @@ try {
     if ((Get-FileHash -LiteralPath $exe).Hash -cne (Get-FileHash -LiteralPath $releaseExe).Hash) {
         throw 'Installed task does not point to the verified candidate binary.'
     }
-    $null=Assert-Task $true '01-default-on'
+    if ($CorrectedHelperDiagnostic) {
+        # Preflight corrected SOURCE on the verified OLD installed binary.
+        # Never count this as installer/runtime wiring proof for a new build.
+        Write-Host 'DIAGNOSTIC-ONLY: testing exact corrected registrar source, not the old shipped EXE or Setup.'
+        Invoke-ExactHelper 'Enable' 'source-01-enable' $true
+        $null=Assert-Task $true 'source-01-registered'
+        Invoke-ExactHelper 'Disable' 'source-02-disable' $true
+        $null=Assert-Task $false 'source-02-disabled'
+        Invoke-ExactHelper 'Enable' 'source-03-enable' $true
+        $owned=Assert-Task $true 'source-03-reenabled'
+        $folder.DeleteTask($owned.Name,0)
+        $collision=New-ForeignFixture $name
+        $xml=$collision.Xml
+        Invoke-ExactHelper 'Enable' 'source-04-collision' $false
+        if ((Find-Task $name).Xml -cne $xml) { throw 'Source helper mutated foreign same-name task.' }
+        Remove-ForeignFixture $name
+        Invoke-ExactHelper 'Enable' 'source-05-recreate' $true
+        $null=Assert-Task $true 'source-05-recreated'
+        $foreign=New-ForeignFixture $foreignName
+        $foreignXml=$foreign.Xml
+        Invoke-ExactHelper 'Uninstall' 'source-06-remove' $true
+        if ($null -ne (Find-Task $name) -or (Find-Task $foreignName).Xml -cne $foreignXml) { throw 'Source helper ownership cleanup mismatch.' }
+        Write-Host 'PASS corrected registrar SOURCE only: actual secure enable, disable, re-enable, same-name foreign rejection, exact owned removal. Rebuild and installer proof still required.'
+        return
+    }
+    try { $null=Assert-Task $true '01-default-on' } catch {
+        $original=$_
+        try { Invoke-ResidentDiagnosis } catch { Write-Warning "Resident diagnostics failed: $_" }
+        throw $original
+    }
 
     Set-FixturePreference 'false'
     $hash=(Get-FileHash -LiteralPath $state).Hash

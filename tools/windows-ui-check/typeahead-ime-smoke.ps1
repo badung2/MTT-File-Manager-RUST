@@ -139,8 +139,14 @@ with sqlite3.connect(p) as db:
     layout={"files":cols(["Name","Date","Type","Size"]),"computer":cols(["Name","TotalSpace","FreeSpace"]),"recycle_bin":cols(["Name","Date","Type","Size"])}
     db.execute("INSERT INTO user_preferences VALUES ('list_columns',?)",(json.dumps(layout),))
 '@
-python -c $seed
-if ($LASTEXITCODE) { throw 'Could not seed fixture profile.' }
+# Windows PowerShell 5.1 strips embedded quotes from a multiline native
+# python -c argument. A temporary synthetic script avoids any argv parsing.
+$seedPath=Join-Path $env:RUNNER_TEMP ("BD-Explorer-IME-seed-"+[guid]::NewGuid().ToString("N")+".py")
+[IO.File]::WriteAllText($seedPath,$seed,[Text.UTF8Encoding]::new($false))
+try {
+    & python $seedPath
+    if ($LASTEXITCODE) { throw 'Could not seed fixture profile.' }
+} finally { Remove-Item -LiteralPath $seedPath -Force }
 $out=New-Item -ItemType Directory -Path (Join-Path $env:GITHUB_WORKSPACE 'typeahead-ime-proof') -Force
 $proof=[ordered]@{appSha256=(Get-FileHash -LiteralPath $exe).Hash; os=(Get-CimInstance Win32_OperatingSystem).Caption; dpi=$null; latin='not-run'; koreanLayout=$null; koreanImeVisible=$null; koreanImeMode=$null; nativeIme='not-run'; preeditEvents=0; commitEvents=0; selections=[ordered]@{}; handoff=[ordered]@{}; error=$null}
 $ws=New-Object -ComObject WScript.Shell
@@ -478,11 +484,20 @@ try {
     Save-Screen '13-search-after-handoff'
     Send-Key 0x1B
     Start-Sleep -Seconds 2
-    # A real click restores the file pane. Verify regular typing still works.
-    $row=Find-Visible $first
-    if (-not $row) {throw 'Expected file list after leaving search.'}
+    # The first Korean row is ALREADY selected. Clicking its name slowly can
+    # legitimately start inline rename (observed on the previous artifact run).
+    # Instead click a genuinely different visible row and check the actual
+    # editor focus before entering a file-list prefix.
+    $row=Find-Visible 'a0239.txt'
+    if (-not $row) {throw 'Expected a different visible file after leaving search.'}
     Click-Verified $row
+    Wait-Selected 'a0239.txt' '14a-file-list-focus'
     if (-not (Switch-Language 0x0409 '00000409')) {throw 'Could not restore English keyboard.'}
+    $focused=[Windows.Automation.AutomationElement]::FocusedElement
+    if ($focused -and $focused.Current.ProcessId -eq $app.Id -and
+        $focused.Current.ControlType -eq [Windows.Automation.ControlType]::Edit) {
+        throw 'File-list return did not leave the text editor; Latin prefix not sent.'
+    }
     Send-Key 0x41;Send-Key 0x42;Send-Key 0x43
     Wait-Selected $latin '14-return-to-file-prefix'
     Assert-CopyPath $latin

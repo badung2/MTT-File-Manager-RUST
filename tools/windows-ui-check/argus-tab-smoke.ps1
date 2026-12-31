@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory=$true)][string]$Candidate,
     [ValidateSet('picker','preselected','installed')][string]$Mode='picker',
-    [string]$BaselineCandidate
+    [string]$BaselineCandidate,
+    [switch]$CloseTimingDiagnostic
 )
 $ErrorActionPreference='Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'This proof is only for a disposable GitHub Actions runner.' }
@@ -124,6 +125,83 @@ public static class ArgusDesktopProbe {
         IntPtr result;
         return SendMessageTimeout(hwnd,0,IntPtr.Zero,IntPtr.Zero,2,120,out result)!=IntPtr.Zero;
     }
+    [DllImport("user32.dll",EntryPoint="PostMessageW",SetLastError=true)] private static extern bool PostMessage(IntPtr hwnd,uint msg,IntPtr wparam,IntPtr lparam);
+    public static long PostNativeClose(IntPtr hwnd,uint expectedPid) {
+        if(Pid(hwnd)!=expectedPid || !IsWindowVisible(hwnd)) throw new InvalidOperationException("Native close must target the verified visible app.");
+        long tick=Stopwatch.GetTimestamp();
+        if(!PostMessage(hwnd,0x0112,new IntPtr(0xF060),IntPtr.Zero)) throw new System.ComponentModel.Win32Exception();
+        return tick;
+    }
+    public class CloseSample {
+        public long StartTicks {get;set;}
+        public bool RootRawVisible {get;set;}
+        public bool RootVisual {get;set;}
+        public long RootTicks {get;set;}
+        public bool ChildRawVisible {get;set;}
+        public bool ChildVisual {get;set;}
+        public long ChildTicks {get;set;}
+        public string[] RootTop {get;set;}
+        public string[] ChildTop {get;set;}
+        public long TopTicks {get;set;}
+        public bool ProcessExited {get;set;}
+        public long ExitTicks {get;set;}
+    }
+    public class CloseSampler : IDisposable {
+        readonly IntPtr root,child;
+        readonly uint rootPid,childPid;
+        readonly Process process;
+        readonly System.Threading.Thread worker;
+        readonly System.Threading.ManualResetEventSlim ready=new System.Threading.ManualResetEventSlim(false);
+        readonly List<CloseSample> samples=new List<CloseSample>();
+        volatile bool stop;
+        Exception failure;
+        public CloseSampler(IntPtr root,IntPtr child,uint rootPid,uint childPid) {
+            if(Pid(root)!=rootPid || Pid(child)!=childPid || GetAncestor(child,2)!=root)
+                throw new InvalidOperationException("Close sampler may only observe the exact owned root and embedded child.");
+            this.root=root; this.child=child; this.rootPid=rootPid; this.childPid=childPid;
+            process=Process.GetProcessById((int)rootPid);
+            worker=new System.Threading.Thread(Collect); worker.IsBackground=true; worker.Start();
+            if(!ready.Wait(2000)) { stop=true; throw new InvalidOperationException("Native visibility observer did not initialize."); }
+            if(failure!=null) throw new InvalidOperationException("Visibility observation failed",failure);
+        }
+        static bool Visual(IntPtr win,uint expectedPid,out bool raw) {
+            raw=Pid(win)==expectedPid && IsWindowVisible(win);
+            if(!raw) return false;
+            uint cloak;
+            return !(DwmGetWindowAttribute(win,14,out cloak,4)==0 && cloak!=0);
+        }
+        void Collect() {
+            try {
+                // Separate the precise native visibility samples from the more
+                // expensive PowerShell process enumeration and DWM queries.
+                while(!stop) {
+                    var r=new CloseSample {StartTicks=Stopwatch.GetTimestamp()}; bool raw;
+                    r.RootVisual=Visual(root,rootPid,out raw); r.RootRawVisible=raw; r.RootTicks=Stopwatch.GetTimestamp();
+                    r.ChildVisual=Visual(child,childPid,out raw); r.ChildRawVisible=raw; r.ChildTicks=Stopwatch.GetTimestamp();
+                    var a=new List<string>(); var b=new List<string>();
+                    EnumWindows((hwnd,_)=> {
+                        uint owner=Pid(hwnd); bool v;
+                        if((owner==rootPid || owner==childPid) && Visual(hwnd,owner,out v)) {
+                            var cls=new StringBuilder(128); GetClassName(hwnd,cls,128);
+                            (owner==rootPid?a:b).Add(cls.ToString()+"@0x"+hwnd.ToInt64().ToString("X"));
+                        }
+                        return true;
+                    },IntPtr.Zero);
+                    r.RootTop=a.ToArray(); r.ChildTop=b.ToArray(); r.TopTicks=Stopwatch.GetTimestamp();
+                    r.ProcessExited=process.HasExited; r.ExitTicks=Stopwatch.GetTimestamp();
+                    lock(samples) samples.Add(r); ready.Set();
+                    System.Threading.Thread.Sleep(10);
+                }
+            } catch(Exception e) { failure=e; ready.Set(); }
+        }
+        public CloseSample[] Finish() {
+            stop=true;
+            if(!worker.Join(2000)) throw new InvalidOperationException("Visibility observation thread did not finish.");
+            if(failure!=null) throw new InvalidOperationException("Visibility observation failed",failure);
+            lock(samples) return samples.ToArray();
+        }
+        public void Dispose() { stop=true; if(worker.Join(2000)) { ready.Dispose(); process.Dispose(); } }
+    }
     public static void ClickMainClose(IntPtr hwnd) { ClickMainClose(hwnd,false); }
     public static long ClickMainClose(IntPtr hwnd,bool fast) {
         R client; P origin=new P();
@@ -242,16 +320,41 @@ public static class ArgusDesktopProbe {
         },IntPtr.Zero);
         return found;
     }
-    public static int VisibleTopLevelCount(uint target) {
+    [DllImport("user32.dll",EntryPoint="GetWindowLongPtrW",SetLastError=true)] private static extern IntPtr GetWindowLongPtr(IntPtr hwnd,int index);
+    private static readonly HashSet<string> ReportedWinitHelpers=new HashSet<string>();
+    private static bool IsVerifiedNonVisualWinitHelper(IntPtr hwnd,uint target) {
+        // In the vendored Winit source, this 0x0 layered/tool window is
+        // deliberately assigned WS_VISIBLE to receive thread WM_PAINT events.
+        // Its flag is not evidence that pixels or a taskbar icon are visible.
+        // See vendor/winit/src/platform_impl/windows/event_loop.rs.
+        var cls=new StringBuilder(128);
+        if(Pid(hwnd)!=target || GetClassName(hwnd,cls,cls.Capacity)<=0 || cls.ToString()!="Winit Thread Event Target") return false;
+        R rect;
+        if(!GetWindowRect(hwnd,out rect)) return false;
+        long exStyle=GetWindowLongPtr(hwnd,-20).ToInt64();
+        long style=GetWindowLongPtr(hwnd,-16).ToInt64();
+        long expectedEx=0x080800A0L; // noactivate|layered|toolwindow|transparent
+        long expectedStyle=0x90000000L; // popup|visible
+        bool safe=rect.Rt==rect.L && rect.B==rect.T && (exStyle&expectedEx)==expectedEx && (style&expectedStyle)==expectedStyle;
+        string key=target+":"+hwnd.ToInt64();
+        lock(ReportedWinitHelpers) if(ReportedWinitHelpers.Add(key)) Console.WriteLine(
+            "Observed Winit helper PID {0} HWND 0x{1:X}, geometry {2}x{3}, style 0x{4:X}, exstyle 0x{5:X}, excluded as verified nonvisual={6}",
+            target,hwnd.ToInt64(),rect.Rt-rect.L,rect.B-rect.T,style,exStyle,safe);
+        return safe;
+    }
+    private static int UserTopLevelCount(uint target,bool excludeVerifiedWinitHelper) {
         int count=0;
         EnumWindows((hwnd,_) => {
             uint cloak;
             if(Pid(hwnd)==target && IsWindowVisible(hwnd) &&
-                !(DwmGetWindowAttribute(hwnd,14,out cloak,4)==0 && cloak!=0)) count++;
+                !(DwmGetWindowAttribute(hwnd,14,out cloak,4)==0 && cloak!=0) &&
+                !(excludeVerifiedWinitHelper && IsVerifiedNonVisualWinitHelper(hwnd,target))) count++;
             return true;
         },IntPtr.Zero);
         return count;
     }
+    public static int VisibleTopLevelCount(uint target) { return UserTopLevelCount(target,false); }
+    public static int VisibleMttUserTopLevelCount(uint target) { return UserTopLevelCount(target,true); }
     public static uint Pid(IntPtr hwnd) { uint id; GetWindowThreadProcessId(hwnd,out id); return id; }
     public static IntPtr FindPicker(uint wanted) {
         IntPtr found=IntPtr.Zero;
@@ -602,19 +705,56 @@ function Open-FirstExplorer {
 }
 function Assert-ReopenedExplorer([string]$ExpectedPath) {
     Ensure-Foreground
-    $matched=$false
-    for ($attempt=0;$attempt -lt 6;$attempt++) {
-        [Windows.Forms.SendKeys]::SendWait('^l')
-        Start-Sleep -Milliseconds 350
-        [Windows.Forms.Clipboard]::SetText('MTT proof sentinel')
-        [Windows.Forms.SendKeys]::SendWait('^c')
-        Start-Sleep -Milliseconds 500
-        if ([ArgusDesktopProbe]::GetForegroundWindow() -ne $hwnd) { throw 'Explorer address lost verified focus.' }
-        $address=[string]([Windows.Forms.Clipboard]::GetText())
-        if ($address.TrimEnd('\') -eq $ExpectedPath.TrimEnd('\')) { $matched=$true; break }
-    }
-    if (-not $matched) { throw "Current-location Explorer tab did not restore prior actual path. '$address' vs '$ExpectedPath'." }
-    [Windows.Forms.SendKeys]::SendWait('{ESC}')
+    # The actual visible breadcrumb is generated from current_path, while the
+    # row widget exposes the name of a rendered listing item. A clipboard
+    # sentinel after Ctrl+L is not a valid folder probe when keyboard focus
+    # has not yet returned from the embedded native child. Verify the full
+    # path through the real accessible navigation controls instead of assuming
+    # that an unrelated keyboard shortcut changed the clipboard.
+    $drive=[IO.Path]::GetPathRoot($ExpectedPath).TrimEnd('\')
+    $segments=@($ExpectedPath.Substring($drive.Length).Trim('\').Split('\') | Where-Object { $_ })
+    $observed=Wait-Until {
+        try {
+            $root=[Windows.Automation.AutomationElement]::FromHandle($hwnd)
+            $buttons=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button)
+            $frame=Rect $hwnd
+            $scale=[ArgusDesktopProbe]::GetDpiForWindow($hwnd)/96.0
+            $breadcrumbs=@($root.FindAll([Windows.Automation.TreeScope]::Descendants,$buttons) | ForEach-Object {
+                $item=$_; $rect=$item.Current.BoundingRectangle
+                if ($item.Current.ProcessId -eq $app.Id -and -not $item.Current.IsOffscreen -and $rect.Width -gt 2 -and
+                    $rect.Top -ge ($frame.T+37*$scale) -and $rect.Bottom -le ($frame.T+86*$scale)) {
+                    [pscustomobject]@{name=$item.Current.Name;left=$rect.Left;top=$rect.Top;right=$rect.Right;bottom=$rect.Bottom}
+                }
+            } | Sort-Object left)
+            $leaf=$segments[-1]
+            # The tab title has the same text but is in the upper row, outside
+            # this breadcrumb band. Ensure drive letter and every component
+            # appear in order in the same row, with the final actual folder.
+            $driveItem=$breadcrumbs | Where-Object {$_.name -ieq $drive -or $_.name.EndsWith("($drive)",[StringComparison]::OrdinalIgnoreCase)} | Select-Object -First 1
+            if (-not $driveItem) { return }
+            $right=$driveItem.right
+            $matched=@($driveItem)
+            foreach ($segment in $segments) {
+                $part=$breadcrumbs | Where-Object {$_.left -ge ($right-2) -and $_.name -ieq $segment} | Select-Object -First 1
+                if (-not $part) { return }
+                $matched+= $part
+                $right=$part.right
+            }
+            if ($matched[-1].name -ine $leaf) { return }
+            $item=Find-Name 'synthetic.txt'
+            if (-not $item -or $item.Current.ProcessId -ne $app.Id -or $item.Current.BoundingRectangle.Top -lt ($frame.T+100*$scale)) { return }
+            $sentinel=$item.Current.BoundingRectangle
+            [pscustomobject]@{
+                expectedPath=$ExpectedPath; observedDrive=$driveItem.name
+                observedSegments=@($matched | ForEach-Object name)
+                breadcrumbBounds=$matched; visibleFixtureRow=$item.Current.Name
+                fixtureRowBounds=@($sentinel.Left,$sentinel.Top,$sentinel.Right,$sentinel.Bottom)
+                foregroundHwnd=$hwnd.ToInt64(); pid=$app.Id; explorerTabs=@(Explorer-Closes).Count
+            }
+        } catch { Write-Host "Breadcrumb observation pending: $($_.Exception.Message)" }
+    } 'real complete current-folder breadcrumb and visible fixture row' 10
+    $observed | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $shots 'restored-current-path-ui.json') -Encoding UTF8
+    Write-Host "PASS actual restored current path: $($observed.observedSegments -join ' > '), fixture row $($observed.visibleFixtureRow)"
     # Wait for the ordinary asynchronous preference writer, then check the
     # actual active view (not only the seeded global default) and preview flag.
     Start-Sleep -Milliseconds 1600
@@ -669,6 +809,43 @@ function Invoke-ExactMttTrayExit {
     [ArgusDesktopProbe]::Click($x,$y)
     $null=Wait-Until { -not [ArgusDesktopProbe]::IsWindowVisible($menu) } 'tray instance close command consumed' 5
 }
+$script:closeTimingFailures=@()
+$script:closeSampler=$null
+function Start-CloseSampler([IntPtr]$Child,[uint32]$ChildPid) {
+    $script:closeSampler=[ArgusDesktopProbe+CloseSampler]::new($hwnd,$Child,[uint32]$app.Id,$ChildPid)
+}
+function Report-CloseSampler([string]$Path,[long]$TriggerTicks) {
+    if (-not $script:closeSampler) { return }
+    try {
+        Start-Sleep -Milliseconds 100
+        $samples=@($script:closeSampler.Finish())
+        $frequency=[Diagnostics.Stopwatch]::Frequency
+        if ($samples.Count -lt 2 -or $samples[0].StartTicks -ge $TriggerTicks) { throw 'No native visibility baseline before close input.' }
+        $firstRoot=@($samples | Where-Object { $_.RootTicks -ge $TriggerTicks -and -not $_.RootVisual }) | Select-Object -First 1
+        $firstRootRaw=@($samples | Where-Object { $_.RootTicks -ge $TriggerTicks -and -not $_.RootRawVisible }) | Select-Object -First 1
+        $firstChild=@($samples | Where-Object { $_.ChildTicks -ge $TriggerTicks -and -not $_.ChildVisual }) | Select-Object -First 1
+        $firstTop=@($samples | Where-Object { $_.TopTicks -ge $TriggerTicks -and $_.RootTop.Count -eq 0 -and $_.ChildTop.Count -eq 0 }) | Select-Object -First 1
+        $firstExit=@($samples | Where-Object { $_.ExitTicks -ge $TriggerTicks -and $_.ProcessExited }) | Select-Object -First 1
+        $lastTop=@($samples | Where-Object { $_.TopTicks -ge $TriggerTicks -and ($_.RootTop.Count -or $_.ChildTop.Count) }) | Select-Object -Last 1
+        $maxGap=0.0
+        for ($i=1;$i -lt $samples.Count;$i++) { $maxGap=[Math]::Max($maxGap,($samples[$i].RootTicks-$samples[$i-1].RootTicks)*1000.0/$frequency) }
+        $summary=[ordered]@{
+            path=$Path; triggerTicks=$TriggerTicks; qpcFrequency=$frequency; samples=$samples.Count
+            rootVisualGone_ms=if($firstRoot){[Math]::Round(($firstRoot.RootTicks-$TriggerTicks)*1000.0/$frequency,1)}else{$null}
+            rootRawVisibilityGone_ms=if($firstRootRaw){[Math]::Round(($firstRootRaw.RootTicks-$TriggerTicks)*1000.0/$frequency,1)}else{$null}
+            childVisualGone_ms=if($firstChild){[Math]::Round(($firstChild.ChildTicks-$TriggerTicks)*1000.0/$frequency,1)}else{$null}
+            topLevelAllGone_ms=if($firstTop){[Math]::Round(($firstTop.TopTicks-$TriggerTicks)*1000.0/$frequency,1)}else{$null}
+            mainExitObserved_ms=if($firstExit){[Math]::Round(($firstExit.ExitTicks-$TriggerTicks)*1000.0/$frequency,1)}else{$null}
+            lastVisibleTopLevel=$lastTop
+            maximumRootSampleGap_ms=[Math]::Round($maxGap,1)
+            maximumSampleCallDuration_ms=[Math]::Round((@($samples | ForEach-Object { ($_.ExitTicks-$_.StartTicks)*1000.0/$frequency }) | Measure-Object -Maximum).Maximum,1)
+            note='Native independent 10ms polling; root and child visual means WS_VISIBLE through parents and not DWM-cloaked; each top-level list includes exact owned PID classes and handles. Individual observations are upper bounds.'
+        }
+        [ordered]@{summary=$summary; trace=$samples} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $shots ("close-timing-$Path.json")) -Encoding UTF8
+        Write-Host ("Native split observation " + ($summary | ConvertTo-Json -Depth 6 -Compress))
+        if ($null -eq $summary.rootVisualGone_ms -or $summary.rootVisualGone_ms -gt 500) { $script:closeTimingFailures+= "${Path}: root visual concealment $($summary.rootVisualGone_ms) ms" }
+    } finally { $script:closeSampler.Dispose(); $script:closeSampler=$null }
+}
 function Observe-Close([string]$Path,[long]$ReleaseTicks,[IntPtr]$OwnedWindow,[uint32]$OwnedPid) {
     $timer=[Diagnostics.Stopwatch]::StartNew()
     $hiddenTicks=0L
@@ -677,24 +854,29 @@ function Observe-Close([string]$Path,[long]$ReleaseTicks,[IntPtr]$OwnedWindow,[u
         $ownedVisible=$OwnedWindow -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::IsWindowVisible($OwnedWindow)
         $ownedPopupCount=if ($OwnedPid) { [ArgusDesktopProbe]::VisibleTopLevelCount($OwnedPid) } else { 0 }
         if (-not $hiddenTicks -and -not $rootVisible -and -not $ownedVisible -and
-            [ArgusDesktopProbe]::VisibleTopLevelCount([uint32]$app.Id) -eq 0 -and $ownedPopupCount -eq 0) {
+            [ArgusDesktopProbe]::VisibleMttUserTopLevelCount([uint32]$app.Id) -eq 0 -and $ownedPopupCount -eq 0) {
             $hiddenTicks=[Diagnostics.Stopwatch]::GetTimestamp()
         }
         if ($hiddenTicks -and $app.HasExited) { break }
         Start-Sleep -Milliseconds 15
     }
-    if (-not $hiddenTicks) { throw "$Path did not conceal the actual main/owned windows." }
-    if (-not $app.HasExited) { throw "$Path did not exit within 12 seconds." }
+    $exitObserved=$app.HasExited
     $exitedTicks=[Diagnostics.Stopwatch]::GetTimestamp()
+    if ($CloseTimingDiagnostic) { Report-CloseSampler $Path $ReleaseTicks }
+    if (-not $hiddenTicks) { throw "$Path did not conceal the actual main/owned windows." }
+    if (-not $exitObserved) { throw "$Path did not exit within 12 seconds." }
     $hideMs=[Math]::Round(($hiddenTicks-$ReleaseTicks)*1000.0/[Diagnostics.Stopwatch]::Frequency,1)
     $exitMs=[Math]::Round(($exitedTicks-$ReleaseTicks)*1000.0/[Diagnostics.Stopwatch]::Frequency,1)
     $telemetry.close_proof+= [ordered]@{
         path=$Path; mouseReleaseToAllWindowsHidden_ms=$hideMs; mouseReleaseToMttExit_ms=$exitMs
-        note='Observed upper bounds from real mouse release, 15 ms polling; windows hidden or destroyed; only exact owned PIDs counted.'
+        note='Observed upper bounds from real trigger, 15 ms polling; actual windows hidden or destroyed; only exact owned PIDs counted. Exclude solely the verified zero-size Winit event target with matching nonvisual styles from MTT user-visible windows; count every actual Argus window.'
     }
     Write-Telemetry
     Write-Host "$Path native windows hidden $hideMs ms; MTT exit observed $exitMs ms."
-    if ($hideMs -gt 500) { throw "$Path visual close exceeded the 500 ms bound ($hideMs ms)." }
+    if ($hideMs -gt 500) {
+        if ($CloseTimingDiagnostic) { $script:closeTimingFailures+= "${Path}: original all-window 500 ms bound failed ($hideMs ms)" }
+        else { throw "$Path visual close exceeded the 500 ms bound ($hideMs ms)." }
+    }
 }
 function Assert-ResidentHide([long]$ReleaseTicks,[IntPtr]$Child,[uint32]$ChildPid) {
     $timer=[Diagnostics.Stopwatch]::StartNew()
@@ -704,7 +886,7 @@ function Assert-ResidentHide([long]$ReleaseTicks,[IntPtr]$Child,[uint32]$ChildPi
         }
         if (-not [ArgusDesktopProbe]::IsWindowVisible($hwnd) -and
             -not [ArgusDesktopProbe]::IsWindowVisible($Child) -and
-            [ArgusDesktopProbe]::VisibleTopLevelCount([uint32]$app.Id) -eq 0 -and
+            [ArgusDesktopProbe]::VisibleMttUserTopLevelCount([uint32]$app.Id) -eq 0 -and
             [ArgusDesktopProbe]::VisibleTopLevelCount($ChildPid) -eq 0) {
             $ms=[Math]::Round(([Diagnostics.Stopwatch]::GetTimestamp()-$ReleaseTicks)*1000.0/[Diagnostics.Stopwatch]::Frequency,1)
             if ($ms -gt 500) { throw "Resident X took $ms ms to hide actual windows." }
@@ -988,11 +1170,13 @@ try {
         $child=Close-ExplorerTabs $id3
         Capture '07a-argus-only'
         $telemetry.argus_only_proof+= [ordered]@{stage='all-explorer-tabs-closed'; explorerTabs=0; sameArgusPid=$id3; visible=$true}
+        Write-Telemetry
         Open-FirstExplorer
         Assert-ReopenedExplorer $fixture.FullName
         Capture '07b-explorer-restored'
         if (-not (Get-Process -Id $id3 -ErrorAction SilentlyContinue)) { throw 'Reopening Explorer stopped the hidden Argus.' }
         $telemetry.argus_only_proof+= [ordered]@{stage='plus-explorer-restored'; explorerTabs=1; sameArgusPid=$id3; argusHidden=$true; currentPathRestored=$true; actualSavedView='list'; actualSavedPreview=$false}
+        Write-Telemetry
         Click-Name 'Close Task Manager'
         $null=Wait-Until { -not (Find-Name 'Close Task Manager') -and @(Explorer-Closes).Count -eq 1 -and -not (Probe-Child) } 'closing Argus preserves the reopened Explorer' 5
         Open-Argus
@@ -1011,6 +1195,7 @@ try {
         Ensure-Foreground
         Capture '08-mtt-before-main-X'
         $owned=Get-Process -Id $id3
+        if ($CloseTimingDiagnostic) { Start-CloseSampler $child $id3 }
         $release=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
         Observe-Close 'actual-main-X-visible-Argus' $release $child $id3
         if (-not $owned.WaitForExit(10000)) { throw 'Owned Argus survived actual MTT top-right X.' }
@@ -1019,6 +1204,32 @@ try {
         $telemetry.close_proof+= [ordered]@{ path='actual-main-X-visible-Argus'; ownedExited=$true; externalAlive=$true }
         Write-Telemetry
 
+        if ($CloseTimingDiagnostic) {
+            # Compare native SC_CLOSE on a fresh same-version OFF instance.
+            # No substitute for a real X: distinguish message delivery from
+            # custom tab-bar click handling and the separate exit cleanup.
+            if ((Read-ResidentPreference) -ne 'false') { throw 'Native close comparison requires the explicit OFF fixture.' }
+            $app=Start-Process -FilePath $Candidate -ArgumentList @('--open-folder',('"' + $fixture.FullName + '"')) -WorkingDirectory (Split-Path $Candidate) -PassThru
+            $hwnd=Wait-Until { $h=[ArgusDesktopProbe]::FindMtt([uint32]$app.Id); if ($h -and [ArgusDesktopProbe]::Responds($h)) { $h } } 'native close instance ready' 55
+            $null=Wait-Until { [ArgusDesktopProbe]::EmbeddedArgus($hwnd) } 'native close instance prewarmed' 20
+            [ArgusDesktopProbe]::ShowWindowAsync($hwnd,3) | Out-Null
+            Start-Sleep -Milliseconds 700
+            Ensure-Foreground
+            Open-Argus
+            $child=Wait-Until { Probe-Child } 'native close comparison visible embedded Argus' 12
+            $owned=Get-Process -Id ([ArgusDesktopProbe]::Pid($child))
+            $ownedGuid=Get-OwnedArgusGuid $owned.Id
+            Capture '08n-before-native-SC_CLOSE'
+            Start-CloseSampler $child $owned.Id
+            $release=[ArgusDesktopProbe]::PostNativeClose($hwnd,[uint32]$app.Id)
+            Observe-Close 'native-SC_CLOSE-visible-Argus' $release $child $owned.Id
+            if (-not $owned.WaitForExit(10000) -or $externalFixture.Process.HasExited) { throw 'Native SC_CLOSE did not clean only the owned Argus.' }
+            Assert-NoOwnedTray 'native-SC_CLOSE-after-exit' $ownedGuid
+            Write-Telemetry
+            if ($script:closeTimingFailures.Count) { throw ('Native close diagnostic retained failures: ' + ($script:closeTimingFailures -join '; ')) }
+            Write-Host 'PASS physical X and native SC_CLOSE independent visibility/exit bounds on exact artifact.'
+            return
+        }
         # Exercise the other shutdown path too: prewarm hidden, do not open
         # Task Manager, close the actual MTT window with its own X button.
         $app=Start-Process -FilePath $Candidate -ArgumentList @('--open-folder',('"' + $fixture.FullName + '"')) -WorkingDirectory (Split-Path $Candidate) -PassThru
@@ -1259,7 +1470,7 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
         do {
             if ($app.HasExited) { throw 'Protected resident-startup command unexpectedly exited.' }
             $samples++
-            if ([ArgusDesktopProbe]::VisibleTopLevelCount([uint32]$app.Id) -ne 0 -or
+            if ([ArgusDesktopProbe]::VisibleMttUserTopLevelCount([uint32]$app.Id) -ne 0 -or
                 [ArgusDesktopProbe]::Pid([ArgusDesktopProbe]::GetForegroundWindow()) -eq $app.Id) {
                 throw 'Logon startup exposed a window or stole keyboard focus.'
             }
@@ -1314,6 +1525,7 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
     if ($hwnd) { try { Capture 'failed-stage' } catch {} }
     throw
 } finally {
+    if ($script:closeSampler) { $script:closeSampler.Dispose(); $script:closeSampler=$null }
     if (-not $app.HasExited) {
         $null=$app.CloseMainWindow()
         if (-not $app.WaitForExit(3500)) { $app.Kill() }
