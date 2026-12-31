@@ -112,6 +112,7 @@ fn handle_delete_permanently_shortcut(
 }
 
 pub fn handle_input(app: &mut ImageViewerApp, ctx: &egui::Context) {
+    let file_ime_events = super::quick_search::protect_ime_input(app, ctx);
     // Settings owns Space and the arrows even when the player polls the
     // hardware keys directly, before egui processes the focused control.
     if app.command_palette.active
@@ -456,7 +457,7 @@ pub fn handle_input(app: &mut ImageViewerApp, ctx: &egui::Context) {
         if handle_preview_shortcut_action(app, ctx) {
             user_active = true;
         } else if !type_to_search {
-            super::quick_search::handle_quick_search(app, ctx);
+            super::quick_search::handle_quick_search(app, ctx, file_ime_events.as_deref());
         }
     } else if app.pending_drag_move_confirmation.is_some() && app.batch_rename_state.is_none() {
         if crate::ui::components::drag_move_confirmation_modal::consume_escape(ctx) {

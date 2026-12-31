@@ -52,6 +52,7 @@ mod physical_drive_protocol;
 pub mod process_snapshot;
 pub mod recycle_bin;
 pub(crate) mod relative_file;
+pub mod resident_autostart;
 pub mod shell_folder;
 pub mod shell_new;
 pub mod shell_operations;

@@ -178,6 +178,19 @@ public static class MttElevationProbe {
     }
     Write-Host 'Standard-user CreateProcessWithLogonW failed with ERROR_ELEVATION_REQUIRED (740).'
 
+    # This lifecycle fixture tests real X/upgrade cleanup, not the default
+    # resident behavior (covered by the separate actual installed Argus proof).
+    $env:BD_INSTALLER_EXIT_PROFILE=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MTT-File-Manager/state/app_state.db'
+    $seedExit=@'
+import os,sqlite3
+from pathlib import Path
+p=Path(os.environ['BD_INSTALLER_EXIT_PROFILE']); p.parent.mkdir(parents=True,exist_ok=True)
+with sqlite3.connect(p) as db:
+    db.execute('CREATE TABLE IF NOT EXISTS user_preferences (key TEXT PRIMARY KEY, value TEXT)')
+    db.execute("INSERT OR REPLACE INTO user_preferences VALUES ('minimize_to_tray','false')")
+'@
+    $seedExit | & python.exe '-'
+    if ($LASTEXITCODE) { throw 'Could not seed installer exit-mode test profile.' }
     $app = Start-Process @appArgs
     & (Join-Path $PSScriptRoot 'search-installed-ui.ps1') -AppId $app.Id -SearchName $testName -ExpectedFolder $target -ExpectElevated
     $null = $app.CloseMainWindow()

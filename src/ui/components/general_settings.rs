@@ -65,9 +65,32 @@ pub fn render_general_settings_section(
             }
         });
         minimize_to_tray_changed = card.row(|ui| {
-            SettingRow::new(&t!("settings.minimize_to_tray"))
-                .icon(SettingsIcon::Minimize)
-                .toggle(ui, &mut app.minimize_to_tray)
+            let refresh_id = egui::Id::new("resident_setting_refresh");
+            let now = std::time::Instant::now();
+            let refresh = ui.ctx().data_mut(|data| {
+                let due = data.get_temp::<std::time::Instant>(refresh_id)
+                    .is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_secs(2));
+                if due { data.insert_temp(refresh_id, now); }
+                due
+            });
+            if refresh { app.refresh_resident_setting(); }
+            let mut enabled = app.minimize_to_tray;
+            let pending = app.resident_change_pending.is_some();
+            let description = if pending {
+                t!("settings.resident_change_pending")
+            } else if app.resident_autostart_supported {
+                t!("settings.always_resident_description")
+            } else {
+                t!("settings.always_resident_portable_description")
+            };
+            let changed = ui.add_enabled_ui(!pending, |ui| {
+                SettingRow::new(&t!("settings.minimize_to_tray"))
+                    .icon(SettingsIcon::Minimize)
+                    .description(&description)
+                    .toggle(ui, &mut enabled)
+            }).inner;
+            if changed { app.request_resident_setting(enabled, ui.ctx()); }
+            changed
         });
         card.row(|ui| {
             let changed = SettingRow::new(&t!("settings.always_on_top"))

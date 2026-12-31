@@ -81,6 +81,22 @@ try {
 $repaired = Verify-Only 0
 Write-Host ('Restored valid fixture verified: {0:N3}s' -f $repaired)
 if ($LaunchApp) {
+    # In the disposable CI VM, this independent icon/cache fixture closes
+    # the application rather than testing resident mode. Never edit a live
+    # user's portable profile when they run a local smoke command.
+    if ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_TEMP) {
+        $env:BD_PORTABLE_EXIT_PROFILE=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MTT-File-Manager/state/app_state.db'
+        $seedExit=@'
+import os,sqlite3
+from pathlib import Path
+p=Path(os.environ['BD_PORTABLE_EXIT_PROFILE']);p.parent.mkdir(parents=True,exist_ok=True)
+with sqlite3.connect(p) as db:
+    db.execute('CREATE TABLE IF NOT EXISTS user_preferences (key TEXT PRIMARY KEY, value TEXT)')
+    db.execute("INSERT OR REPLACE INTO user_preferences VALUES ('minimize_to_tray','false')")
+'@
+        $seedExit | & python.exe '-'
+        if ($LASTEXITCODE) { throw 'Could not seed disposable portable exit-mode fixture.' }
+    }
     Add-Type -AssemblyName System.Drawing
     Add-Type -TypeDefinition @'
 using System;

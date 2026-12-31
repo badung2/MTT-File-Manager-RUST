@@ -252,6 +252,8 @@ impl eframe::App for ImageViewerApp {
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let _diagnostic_logic = crate::infrastructure::diagnostic_logger::SlowScope::new("logic");
+        // Complete an explicit resident-preference change before acting on a queued close.
+        self.poll_resident_setting(ctx);
         // Handle a native close before any GPU wait or background work.
         self.handle_pending_window_close(ctx);
         if self.window_exit_committed {
@@ -288,12 +290,23 @@ impl eframe::App for ImageViewerApp {
         // "Open in main app" requests from the disk analyzer (WM_COPYDATA
         // queue or DB fallback); no-op until startup completes.
         crate::app::operations::external_open::process_external_open_requests(self, ctx);
+        #[cfg(all(windows, feature = "argus-experiment"))]
+        if self.resident_hidden && !self.exit_after_file_operations
+            && self.startup_tick >= app::lifecycle::STARTUP_REVEAL_TICK
+            && self.native_hwnd.is_some_and(|hwnd| !unsafe {
+                windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd)
+            }.as_bool())
+        {
+            self.argus_tab.schedule_resident_prewarm(ctx);
+            self.argus_tab.prepare_hidden(ctx, self.native_hwnd, &self.app_state_db);
+            self.argus_tab.hide();
+        }
         let viewport_visible = ctx.input(|input| input.viewport().visible().unwrap_or(true));
         let minimized = is_minimized_for_updates(
             self.layout.saved_is_minimized,
             layout_phase() == WindowLayoutPhase::Minimized,
         );
-        if should_run_hidden_updates(viewport_visible, minimized) {
+        if self.resident_hidden || should_run_hidden_updates(viewport_visible, minimized) {
             self.run_background_updates(ctx, false);
         } else {
             self.run_deferred_post_load_visual_work();
@@ -302,7 +315,7 @@ impl eframe::App for ImageViewerApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        if self.window_exit_committed {
+        if self.window_exit_committed || self.resident_hidden {
             return;
         }
         // Vulkan and Glow explicitly opt out of DWM blending at startup.
@@ -334,6 +347,7 @@ impl eframe::App for ImageViewerApp {
             self.layout.saved_is_minimized,
             layout_phase() == WindowLayoutPhase::Minimized,
         ) {
+            app::clear_file_typeahead_ime(ui.ctx());
             self.last_ui_exit = Some(std::time::Instant::now());
             return;
         }
@@ -712,8 +726,10 @@ impl eframe::App for ImageViewerApp {
             }.as_bool());
         #[cfg(all(windows, feature = "argus-experiment"))]
         {
-            self.argus_tab.schedule_prewarm(ctx, argus_ui_ready);
-            self.argus_tab.prepare(ctx, self.native_hwnd, &self.app_state_db);
+            if !self.resident_hidden {
+                self.argus_tab.schedule_prewarm(ctx, argus_ui_ready);
+                self.argus_tab.prepare(ctx, self.native_hwnd, &self.app_state_db);
+            }
         }
 
         #[cfg(all(windows, feature = "argus-experiment"))]
@@ -749,6 +765,7 @@ impl eframe::App for ImageViewerApp {
 
         #[cfg(all(windows, feature = "argus-experiment"))]
         if self.argus_tab.selected {
+            app::clear_file_typeahead_ime(ctx);
             if self.exit_after_file_operations {
                 // The progress renderer's return value only describes global
                 // search occlusion; it is not a visibility test. Hide the
@@ -851,8 +868,7 @@ impl eframe::App for ImageViewerApp {
                 self.save_preferences_async();
             }
             if output.minimize_to_tray_changed {
-                self.save_preferences();
-                self.save_preferences_async();
+                ctx.request_repaint(); // The dedicated setting worker owns persistence/registration.
             }
             if output.diagnostic_mode_changed {
                 self.set_diagnostic_mode(self.diagnostic_mode);
@@ -1022,6 +1038,7 @@ impl eframe::App for ImageViewerApp {
             self.execute_palette_command(command, ctx);
         }
 
+        app::sync_file_typeahead_ime(self, ctx);
         diagnostic_frame.checkpoint("frame_overlays_and_actions");
         // PERF: Log total frame time when slow (helps diagnose post-inactivity freezes)
         let frame_total_ms = t_frame_start.elapsed().as_secs_f32() * 1000.0;

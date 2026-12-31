@@ -222,6 +222,14 @@ impl ArgusTab {
     // The automatic launch is deliberately delayed until MTT has shown and
     // completed a frame. An explicit task-manager action can start it at once.
     pub fn schedule_prewarm(&mut self, ctx: &egui::Context, ui_ready: bool) {
+        self.schedule_prewarm_inner(ctx, ui_ready, "MTT visible");
+    }
+
+    pub fn schedule_resident_prewarm(&mut self, ctx: &egui::Context) {
+        self.schedule_prewarm_inner(ctx, true, "MTT resident hidden");
+    }
+
+    fn schedule_prewarm_inner(&mut self, ctx: &egui::Context, ui_ready: bool, readiness: &str) {
         if self.checked_bundle {
             return;
         }
@@ -231,7 +239,7 @@ impl ArgusTab {
         }
         let now = Instant::now();
         let due = *self.prewarm_at.get_or_insert_with(|| {
-            log::info!("[Argus] MTT visible; prewarming after {} ms", PREWARM_DELAY.as_millis());
+            log::info!("[Argus] {}; prewarming after {} ms", readiness, PREWARM_DELAY.as_millis());
             now + PREWARM_DELAY
         });
         if now < due {
@@ -296,6 +304,25 @@ impl ArgusTab {
         parent: Option<HWND>,
         db: &crate::infrastructure::app_state_db::AppStateDb,
     ) {
+        self.prepare_inner(ctx, parent, db, true);
+    }
+
+    pub fn prepare_hidden(
+        &mut self,
+        ctx: &egui::Context,
+        parent: Option<HWND>,
+        db: &crate::infrastructure::app_state_db::AppStateDb,
+    ) {
+        self.prepare_inner(ctx, parent, db, false);
+    }
+
+    fn prepare_inner(
+        &mut self,
+        ctx: &egui::Context,
+        parent: Option<HWND>,
+        db: &crate::infrastructure::app_state_db::AppStateDb,
+        repaint_selected: bool,
+    ) {
         if !self.selected && self.deadline.is_none() {
             return;
         }
@@ -342,7 +369,7 @@ impl ArgusTab {
         }
         if self.deadline.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
-        } else if self.selected && self.child.is_some() {
+        } else if repaint_selected && self.selected && self.child.is_some() {
             ctx.request_repaint_after(Duration::from_millis(750));
         }
     }

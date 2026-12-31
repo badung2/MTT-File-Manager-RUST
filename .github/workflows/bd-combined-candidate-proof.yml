@@ -9,14 +9,14 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 defaults:
   run:
     shell: pwsh
 
 env:
-  CARGO_BUILD_JOBS: '1'
+  CARGO_BUILD_JOBS: '4'
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_RELEASE_LTO: thin
 
@@ -101,8 +101,15 @@ jobs:
           Copy-Item -LiteralPath $env:MTT_TEST_MPV_DLL -Destination $debug
           Copy-Item -LiteralPath $env:MTT_TEST_MPV_DLL -Destination $deps
           $env:PATH = "$debug;$env:PATH"
-          cargo +1.99.0-x86_64-pc-windows-msvc test --locked --workspace --features argus-experiment
-          if ($LASTEXITCODE) { throw 'Workspace tests failed' }
+          ./.github/scripts/cargo-resource-retry.ps1 -Mode test
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Cargo-Test-Resource-Proof
+          path: cargo-resource-proof-test/
+          if-no-files-found: warn
+          retention-days: 7
 
   release-build:
     name: Windows release build (test artifact)
@@ -115,8 +122,15 @@ jobs:
 
       - name: Build x64 release
         run: |
-          cargo +1.99.0-x86_64-pc-windows-msvc build --locked --workspace --release --features argus-experiment
-          if ($LASTEXITCODE) { throw 'Release build failed' }
+          ./.github/scripts/cargo-resource-retry.ps1 -Mode build
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Cargo-Build-Resource-Proof
+          path: cargo-resource-proof-build/
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Stage portable build and notices
         run: |
@@ -245,7 +259,7 @@ jobs:
           retention-days: 7
 
   argus-lifecycle:
-    name: Actual installed Argus-only tab closure, native concealment, in-flight file work and tray Exit
+    name: Actual installed Argus lifecycle, resident hide/reopen, true Exit and hidden login
     runs-on: windows-2025
     needs: [release-build, installer-package]
     timeout-minutes: 25
@@ -397,5 +411,49 @@ jobs:
         with:
           name: BD-Explorer-Column-Resize-Proof
           path: column-resize-proof/
+          if-no-files-found: warn
+          retention-days: 7
+  korean-typeahead-proof:
+    name: Verify actual Korean IME prefix selection and text-editor ownership
+    runs-on: windows-2025
+    needs: release-build
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Windows-x64
+          path: tested-release
+      - name: Exercise real Korean IME keystrokes and focus transitions
+        run: |
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/typeahead-ime-smoke.ps1 -Candidate tested-release
+          if ($LASTEXITCODE) { throw 'Native Korean typeahead proof failed or IME unavailable' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Korean-Typeahead-Proof
+          path: typeahead-ime-proof/
+          if-no-files-found: warn
+          retention-days: 7
+
+  resident-registration-proof:
+    name: Verify protected per-user Windows logon registration, opt-out and uninstall
+    runs-on: windows-2025
+    needs: [release-build, installer-package]
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *release_artifact
+      - *setup_artifact
+      - *verify_artifacts
+      - name: Exercise actual Task Scheduler metadata, ownership, upgrade and cleanup
+        run: |
+          powershell.exe -NoProfile -Sta -File installer/tests/resident-startup-smoke.ps1 -Installer installer-output/BD-Explorer-Setup-x64.exe -ReleaseDirectory "$env:BD_RELEASE_DIR" -DisposableCi
+          if ($LASTEXITCODE) { throw 'Protected per-user logon registration proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Resident-Startup-Registration-Proof
+          path: resident-startup-proof/
           if-no-files-found: warn
           retention-days: 7

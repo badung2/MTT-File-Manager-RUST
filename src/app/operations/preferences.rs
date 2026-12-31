@@ -314,15 +314,6 @@ impl ImageViewerApp {
             })
             .to_string(),
         ));
-        prefs.push((
-            "minimize_to_tray",
-            if self.minimize_to_tray {
-                "true"
-            } else {
-                "false"
-            }
-            .to_string(),
-        ));
         prefs.extend(
             self.explorer_preferences
                 .preferences(self.command_bar_visibility_dirty),

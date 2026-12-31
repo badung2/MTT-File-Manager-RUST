@@ -1,0 +1,220 @@
+//! Installed-only, current-user resident login registration.
+//!
+//! The scheduler action and script are compiled into the elevated app. No
+//! downloaded script, mutable settings path or portable payload can become a
+//! privileged logon command.
+use base64::Engine;
+use rusqlite::OptionalExtension;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+
+mod lock;
+
+const SCRIPT: &str = include_str!("../../../installer/resident_startup.ps1");
+const TIMEOUT: Duration = Duration::from_secs(18);
+static TASK_OPERATION: Mutex<()> = Mutex::new(());
+
+fn installed_executable() -> Option<PathBuf> {
+    let raw =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None).ok()? };
+    if raw.0.is_null() {
+        return None;
+    }
+    let program_files = unsafe {
+        let mut len = 0;
+        while *raw.0.add(len) != 0 {
+            len += 1;
+        }
+        let value = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(raw.0, len)));
+        CoTaskMemFree(Some(raw.0.cast()));
+        value
+    };
+    Some(program_files.join("MTT File Manager").join("mtt-file-manager.exe"))
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+fn exact_install() -> Option<PathBuf> {
+    // Written only after the installer has validated its protected directory.
+    super::installer_language::read_installer_installation_generation()
+        .filter(|value| !value.trim().is_empty())?;
+    let expected = installed_executable()?;
+    let current = std::env::current_exe().ok()?;
+    if !same_path(&expected, &current) {
+        return None;
+    }
+    let actual = current.canonicalize().ok()?;
+    if !same_path(&actual, &expected.canonicalize().ok()?) {
+        return None;
+    }
+    // The embedded administrative helper also audits all owners and ACLs
+    // before registering a task. The lightweight launch check rejects even
+    // an exact-looking executable reached through a reparse point.
+    for ancestor in expected.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if std::fs::symlink_metadata(ancestor).ok()?.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
+    Some(expected)
+}
+
+/// Fast installation identity check for GUI startup/toggles. The task operation
+/// independently validates protection and the caller's exact interactive user.
+pub fn is_protected_install() -> bool {
+    exact_install().is_some()
+}
+
+fn run(mode: &'static str) -> Result<(), String> {
+    let executable = exact_install()
+        .ok_or_else(|| "Resident login startup is available only for the installed BD Explorer.".to_string())?;
+    let _serial = TASK_OPERATION.lock().map_err(|error| error.to_string())?;
+    let system = super::command_prompt::system_directory().map_err(|error| error.to_string())?;
+    let powershell_dir = system.join("WindowsPowerShell").join("v1.0");
+    let powershell = powershell_dir.join("powershell.exe");
+    // Git on Windows may check the script out with CRLF endings. Normalize
+    // them so the same verified helper remains inside the argv limit.
+    let script = SCRIPT.replace("\r\n", "\n");
+    let encoded = base64::engine::general_purpose::STANDARD.encode(
+        script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>(),
+    );
+    if encoded.len() > 30_000 {
+        return Err("Resident startup helper exceeds the safe process argument limit.".into());
+    }
+    let mut process = Command::new(powershell)
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+        .env("BD_EXPLORER_RESIDENT_MODE", mode)
+        .env("BD_EXPLORER_RESIDENT_EXE", executable)
+        // Never auto-load a PowerShell module or executable from a user's path.
+        .env("PSModulePath", powershell_dir.join("Modules"))
+        .env("PATH", system.as_os_str())
+        .current_dir(&system)
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match process.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = process.kill();
+                let _ = process.wait();
+                return Err("Windows Task Scheduler did not respond within 18 seconds.".into());
+            }
+            Err(error) => {
+                let _ = process.kill();
+                let _ = process.wait();
+                return Err(error.to_string());
+            }
+        }
+    }
+    let output = process.wait_with_output().map_err(|error| error.to_string())?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = stderr.trim().lines().chain(stdout.trim().lines())
+        .filter(|line| !line.is_empty())
+        .take(3).collect::<Vec<_>>().join(" ");
+    Err(format!("Resident login startup failed ({:?}): {}",
+        output.status.code(), detail.chars().take(600).collect::<String>()))
+}
+
+/// Blocking. The GUI must call this on a worker, not its window thread.
+/// Disabling unregisters future logon activation by disabling the owned task;
+/// it does not stop a currently running resident process.
+pub fn set_enabled(enabled: bool) -> Result<(), String> {
+    run(if enabled { "Enable" } else { "Disable" })
+}
+
+fn installed_preference_at(path: &Path) -> Result<bool, String> {
+    if !path.try_exists().map_err(|error| error.to_string())? {
+        return Ok(true); // Fresh installation: always resident by default.
+    }
+    let db = rusqlite::Connection::open_with_flags(
+        path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ).map_err(|error| error.to_string())?;
+    db.busy_timeout(Duration::from_secs(2)).map_err(|error| error.to_string())?;
+    // Do not turn on an auto-start when a present database could not be read.
+    let value: Option<String> = db.query_row(
+        "SELECT value FROM user_preferences WHERE key='minimize_to_tray'",
+        [], |row| row.get(0),
+    ).optional().map_err(|error| error.to_string())?;
+    Ok(value.as_deref().is_none_or(|value| value == "true"))
+}
+
+/// Strict startup preference check: a missing choice is ON; unreadable data is an error.
+pub fn installed_preference_enabled() -> Result<bool, String> {
+    let path = dirs::data_local_dir()
+        .ok_or_else(|| "Local app data directory is unavailable.".to_string())?
+        .join("MTT-File-Manager").join("state").join("app_state.db");
+    installed_preference_at(&path)
+}
+
+/// Hold the exact user's protected, cross-process mutex around preference read,
+/// scheduler update and DB write/rollback. Do not call the installer wrappers
+/// while holding it; they acquire the same lock themselves.
+pub fn with_preference_lock<T>(operation: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _lock = lock::PreferenceLock::acquire()?;
+    operation()
+}
+
+/// Installer-only headless operation; honor a previous explicit OFF preference.
+pub fn sync_installed_preference() -> Result<(), String> {
+    with_preference_lock(|| set_enabled(installed_preference_enabled()?))
+}
+
+/// The elevated uninstaller removes only registrations that match the product,
+/// exact protected action, and owning SID.
+pub fn remove_installed_tasks() -> Result<(), String> {
+    with_preference_lock(|| run("Uninstall"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resident_startup_defaults_on_preserves_off_and_fails_closed_on_corrupt_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.db");
+        assert!(installed_preference_at(&path).unwrap());
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute("CREATE TABLE user_preferences (key TEXT PRIMARY KEY, value TEXT)", []).unwrap();
+            assert!(installed_preference_at(&path).unwrap());
+            db.execute("INSERT INTO user_preferences VALUES ('minimize_to_tray','false')", []).unwrap();
+            assert!(!installed_preference_at(&path).unwrap());
+            db.execute("UPDATE user_preferences SET value='true'", []).unwrap();
+            assert!(installed_preference_at(&path).unwrap());
+        }
+        std::fs::write(&path, b"not a database").unwrap();
+        assert!(installed_preference_at(&path).is_err());
+    }
+
+    #[test]
+    fn embedded_login_helper_fits_bounded_windows_command_line() {
+        let encoded_len = SCRIPT.replace("\r\n", "\n").encode_utf16().count().saturating_mul(2).div_ceil(3) * 4;
+        assert!(encoded_len <= 30_000);
+    }
+}

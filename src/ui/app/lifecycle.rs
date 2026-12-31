@@ -69,13 +69,13 @@ pub fn handle_startup_sequence(
 
             // Frame 1: Apply saved geometry while window is hidden. Maximizing
             // a hidden window shows it, so cloak it first.
-            if let Some(hwnd) = app.native_hwnd {
+            if let Some(hwnd) = app.native_hwnd.filter(|_| !app.resident_hidden) {
                 app.startup_cloak = crate::ui::app::startup_cloak::StartupCloak::begin(
                     hwnd,
                     app.layout.saved_is_maximized,
                 );
             }
-            if app.layout.saved_is_maximized {
+            if app.layout.saved_is_maximized && !app.resident_hidden {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::Vec2::new(
@@ -86,9 +86,22 @@ pub fn handle_startup_sequence(
         }
 
         if app.startup_tick == STARTUP_REVEAL_TICK {
-            // Reveal after one hidden frame has applied theme and geometry.
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            // A trusted login launch is tray-only, without stealing focus.
+            // If a manual open already arrived or the tray failed, reveal it.
+            let keep_hidden = app.resident_hidden && app.native_hwnd.is_some_and(|hwnd| {
+                !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool()
+                    && crate::infrastructure::windows::system_tray::coordinator::available(hwnd)
+            });
+            if keep_hidden {
+                if let Some(hwnd) = app.native_hwnd {
+                    crate::infrastructure::windows::system_tray::hide_window(hwnd);
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                app.reveal_resident_window_geometry(ctx);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
 
             // Remove pinned folders that were deleted while the app was closed
             app.cleanup_deleted_pinned_folders();
@@ -141,10 +154,11 @@ pub fn handle_startup_sequence(
                 app.tray_exit_requested = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            log::info!(
-                "[STARTUP-TIMELINE] tick 2 (Visible sent) t_ms={}",
-                crate::app::startup_timeline::elapsed_ms()
-            );
+            if app.resident_hidden {
+                log::info!("[STARTUP-TIMELINE] tick 2 (resident hidden) t_ms={}", crate::app::startup_timeline::elapsed_ms());
+            } else {
+                log::info!("[STARTUP-TIMELINE] tick 2 (Visible sent) t_ms={}", crate::app::startup_timeline::elapsed_ms());
+            }
         }
 
         // Keep the loop running fast during startup
@@ -188,7 +202,7 @@ pub fn track_window_state(app: &mut ImageViewerApp, ctx: &egui::Context) {
 
         if let Some(size) = valid_inner_size {
             // Only save size when the window is visible, valid, and not maximized.
-            if !minimized && !is_maximized {
+            if !app.resident_hidden && !minimized && !is_maximized {
                 if (app.layout.saved_window_width - size.x).abs() > 1.0
                     || (app.layout.saved_window_height - size.y).abs() > 1.0
                 {
@@ -199,10 +213,12 @@ pub fn track_window_state(app: &mut ImageViewerApp, ctx: &egui::Context) {
             }
         }
 
-        if is_maximized != app.layout.saved_is_maximized {
-            maximized_changed = true;
+        if !app.resident_hidden {
+            if is_maximized != app.layout.saved_is_maximized {
+                maximized_changed = true;
+            }
+            app.layout.saved_is_maximized = is_maximized;
         }
-        app.layout.saved_is_maximized = is_maximized;
 
         let new_fullscreen = viewport.fullscreen.unwrap_or(false);
         let fullscreen_changed = new_fullscreen != app.layout.saved_is_fullscreen;
@@ -230,6 +246,7 @@ pub fn track_window_state(app: &mut ImageViewerApp, ctx: &egui::Context) {
     let is_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
     let mut restored_from_background = false;
     if is_focused && !app.was_focused {
+        app.refresh_resident_setting();
         app.resume_periodic_drive_refresh();
         let idle_secs = app
             .focus_lost_at
