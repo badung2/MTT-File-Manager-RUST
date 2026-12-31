@@ -2,11 +2,12 @@ param(
     [Parameter(Mandatory=$true)][string]$Candidate,
     [ValidateSet('picker','preselected','installed')][string]$Mode='picker',
     [string]$BaselineCandidate,
-    [switch]$CloseTimingDiagnostic
+    [switch]$CloseTimingDiagnostic,
+    [ValidateSet('Full','ResidentOnly','ConflictSetup')][string]$ProofScope='Full'
 )
 $ErrorActionPreference='Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'This proof is only for a disposable GitHub Actions runner.' }
-Add-Type -AssemblyName System.Drawing,System.Windows.Forms,UIAutomationClient,UIAutomationTypes
+Add-Type -AssemblyName System.Drawing,System.Windows.Forms,UIAutomationClient,UIAutomationTypes,WindowsBase
 Add-Type @'
 using System;
 using System.Collections.Generic;
@@ -290,6 +291,16 @@ public static class ArgusDesktopProbe {
         long released=Stopwatch.GetTimestamp();
         mouse_event(4,0,0,0,UIntPtr.Zero);
         return released;
+    }
+    [DllImport("user32.dll")] private static extern void keybd_event(byte vk,byte scan,uint flags,UIntPtr extra);
+    public static void HeldCtrlPaste() {
+        keybd_event(0x11,0,0,UIntPtr.Zero);
+        try {
+            System.Threading.Thread.Sleep(60);
+            keybd_event(0x56,0,0,UIntPtr.Zero);
+            try { System.Threading.Thread.Sleep(220); }
+            finally { keybd_event(0x56,0,2,UIntPtr.Zero); }
+        } finally { keybd_event(0x11,0,2,UIntPtr.Zero); }
     }
     public static void Drag(int x,int y,int end) {
         SetCursorPos(x,y);
@@ -804,29 +815,48 @@ function Invoke-ExactMttTrayExit {
     # Shell rectangle, not a global icon-name search or synthetic IPC exit.
     $mttTrayGuid=[Guid]'664bb25c-9eef-47ef-9459-15ad93815cd8'
     $null=Wait-Until { [ArgusDesktopProbe]::TrayResult($mttTrayGuid) -eq 0 } 'exact BD Explorer tray GUID registered' 10
-    for ($attempt=0;$attempt -lt 2;$attempt++) {
+    $bar=[ArgusDesktopProbe]::FindWindow('Shell_TrayWnd',$null)
+    $menu=[IntPtr]::Zero
+    for ($attempt=0;$attempt -lt 3;$attempt++) {
         $r=[ArgusDesktopProbe]::TrayRect($mttTrayGuid)
         $x=[int](($r.L+$r.Rt)/2); $y=[int](($r.T+$r.B)/2)
         $hit=[ArgusDesktopProbe]::At($x,$y)
         $root=[ArgusDesktopProbe]::GetAncestor($hit,2)
-        $bar=[ArgusDesktopProbe]::FindWindow('Shell_TrayWnd',$null)
         $overflow=Find-VisibleTrayOverflow
-        if ($root -eq $bar -or ($overflow -and $root -eq $overflow)) { break }
-        if ($attempt -ne 0) { throw 'Exact BD Explorer tray rectangle is not visibly inside the tray or overflow.' }
+        $name=''; $uiaMatched=$false
+        try {
+            $el=[Windows.Automation.AutomationElement]::FromPoint([System.Windows.Point]::new($x,$y))
+            for ($k=0;$el -and $k -lt 5;$k++) {
+                $name=$el.Current.Name
+                if ($name -match '^BD Explorer(?:\s|$)') { $uiaMatched=$true;break }
+                $el=[Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($el)
+            }
+        } catch {}
+        $shellOwned=($bar -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::Pid($root) -eq [ArgusDesktopProbe]::Pid($bar))
+        $valid=($r.Rt -gt $r.L -and $r.B -gt $r.T -and $shellOwned -and ($root -eq $bar -or ($overflow -and $root -eq $overflow) -or $uiaMatched))
+        Write-Host "Exact MTT tray GUID rect $($r.L),$($r.T),$($r.Rt),$($r.B); hit root=$($root.ToInt64()), shellOwned=$shellOwned, accessibleName=$name, valid=$valid"
+        if ($valid) {
+            [ArgusDesktopProbe]::SetCursorPos($x,$y) | Out-Null
+            Start-Sleep -Milliseconds 150
+            [ArgusDesktopProbe]::mouse_event(8,0,0,0,[UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 110
+            [ArgusDesktopProbe]::mouse_event(16,0,0,0,[UIntPtr]::Zero)
+            try {
+                $menu=Wait-Until {
+                    $h=[ArgusDesktopProbe]::FindWindow('MTT.FileManager.TrayPopup',$null)
+                    if ($h -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::Pid($h) -eq $app.Id -and [ArgusDesktopProbe]::IsWindowVisible($h)) { $h }
+                } 'actual tray instance menu for the verified MTT PID' 5
+            } catch { $menu=[IntPtr]::Zero; Write-Warning "Actual verified product menu not yet visible: $($_.Exception.Message)" }
+            if ($menu -ne [IntPtr]::Zero) { break }
+        }
+        if ($attempt -eq 2) { throw 'Could not reach actual tray menu for the exact BD Explorer GUID and PID.' }
         $button=Find-TrayOverflowButton
-        if (-not $button) { throw 'Cannot expose the notification overflow containing BD Explorer.' }
-        $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-        $null=Wait-Until { Find-VisibleTrayOverflow } 'actual tray overflow visible' 5
+        if (-not $button -or $button.Current.IsOffscreen -or -not $button.Current.IsEnabled) { throw 'Cannot expose actual notification overflow containing BD Explorer.' }
+        $b=$button.Current.BoundingRectangle;$bx=[int]($b.Left+$b.Width/2);$by=[int]($b.Top+$b.Height/2)
+        if ([ArgusDesktopProbe]::GetAncestor([ArgusDesktopProbe]::At($bx,$by),2) -ne $bar) { throw 'Refusing overflow click outside actual shell tray.' }
+        [ArgusDesktopProbe]::Click($bx,$by)
+        Start-Sleep -Milliseconds 500
     }
-    [ArgusDesktopProbe]::SetCursorPos($x,$y) | Out-Null
-    Start-Sleep -Milliseconds 150
-    [ArgusDesktopProbe]::mouse_event(8,0,0,0,[UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 110
-    [ArgusDesktopProbe]::mouse_event(16,0,0,0,[UIntPtr]::Zero)
-    $menu=Wait-Until {
-        $h=[ArgusDesktopProbe]::FindWindow('MTT.FileManager.TrayPopup',$null)
-        if ($h -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::Pid($h) -eq $app.Id -and [ArgusDesktopProbe]::IsWindowVisible($h)) { $h }
-    } 'actual tray instance menu for the verified MTT PID' 8
     # One disposable MTT instance: its row begins at the source layout's
     # 52 logical pixel header, is 52 pixels high, and has a 36-pixel close
     # area at the right. Confirm actual popup hit/ownership before clicking.
@@ -992,6 +1022,22 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"], timeout=2) as db:
     if ($LASTEXITCODE) { throw 'Could not read resident fixture preference.' }
     return ($value -join '')
 }
+function Assert-ResidentTaskState([bool]$Enabled) {
+    $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $scheduler=New-Object -ComObject 'Schedule.Service'
+    $scheduler.Connect()
+    $task=$scheduler.GetFolder('\').GetTask('BDExplorer-Resident-'+$sid)
+    $def=$task.Definition
+    if ($task.Enabled -ne $Enabled -or $def.Actions.Count -ne 1 -or $def.Triggers.Count -ne 1 -or
+        $def.Actions.Item(1).Path -ine $Candidate -or $def.Actions.Item(1).Arguments -cne '--resident-startup' -or
+        $def.Principal.LogonType -ne 3 -or $def.Principal.RunLevel -ne 1 -or $def.Triggers.Item(1).Type -ne 9) {
+        throw "Installed resident registration does not match expected Enabled=$Enabled and exact protected login command."
+    }
+    $user=$def.Principal.UserId
+    if ($user -notmatch '^S-1-') { $user=([Security.Principal.NTAccount]::new($user).Translate([Security.Principal.SecurityIdentifier])).Value }
+    if ($user -cne $sid) { throw 'Registered login task is not owned by the exact interactive user.' }
+    Write-Host "Verified actual installed current-user resident task Enabled=$Enabled, exact --resident-startup action, SID=$sid"
+}
 function Open-Argus {
     Click-Name 'New tab' 418 18
     Start-Sleep -Milliseconds 700
@@ -1000,6 +1046,171 @@ function Open-Argus {
     # change with the number of Explorer tabs. A single human-like click
     # must consume the popup and open the tab.
     Click-Name 'Task Manager' -MeasureRelease
+}
+$residentProof={
+        # Fresh/missing preference is resident ON; older explicitly saved OFF
+        # was covered by the earlier true-exit cases. Keep the exact installed
+        # executable and independently running Argus positive control.
+        Assert-ResidentTaskState $true
+        $clearResident=@'
+import os,sqlite3
+with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
+    db.execute("DELETE FROM user_preferences WHERE key='minimize_to_tray'")
+'@
+        $clearResident | & python.exe '-'
+        if ($LASTEXITCODE -or (Read-ResidentPreference) -ne 'missing') { throw 'Could not establish fresh default resident setting.' }
+        $app=Start-Process -FilePath $Candidate -ArgumentList @('--open-folder',('"'+$fixture.FullName+'"')) -WorkingDirectory (Split-Path $Candidate) -PassThru
+        $hwnd=Wait-Until { [ArgusDesktopProbe]::FindMtt([uint32]$app.Id) } 'default resident visible startup' 55
+        $hidden=Wait-Until { [ArgusDesktopProbe]::EmbeddedArgus($hwnd) } 'default resident prepared Argus' 20
+        $owned=Get-Process -Id ([ArgusDesktopProbe]::Pid($hidden));$ownedGuid=Get-OwnedArgusGuid $owned.Id
+        Ensure-Foreground
+        Open-Argus
+        $child=Wait-Until { Probe-Child } 'default resident real visible Argus tab' 12
+        if ([ArgusDesktopProbe]::Pid($child) -ne $owned.Id) { throw 'Default resident tab started another Argus.' }
+        Capture '12-default-resident-before-X'
+        Start-CloseSampler $child $owned.Id
+        $release=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
+        $hiddenMs=Assert-ResidentHide $release $child $owned.Id
+        Report-CloseSampler 'resident-X-visible-Argus' $release
+        Assert-NoOwnedTray 'resident-hidden-X' $ownedGuid
+        $null=Wait-Until { [ArgusDesktopProbe]::TrayResult([Guid]'664bb25c-9eef-47ef-9459-15ad93815cd8') -eq 0 } 'resident product tray icon'
+        $sameMain=$app.Id;$sameChild=$owned.Id
+        $reopenMs=Reopen-Resident $sameChild
+        $visible=Wait-Until { Probe-Child } 'same prepared Argus tab visible after resident reopen' 10
+        if ([ArgusDesktopProbe]::Pid($visible) -ne $sameChild) { throw 'Resident reopen did not preserve the selected Task Manager.' }
+        Ensure-Foreground
+        Capture '13-default-resident-same-process-reopen'
+        $telemetry.resident_proof+= [ordered]@{stage='missing-preference-default-on'; mainPid=$sameMain; argusPid=$sameChild; mouseReleaseToHide_ms=$hiddenMs; relaunchToVisible_ms=$reopenMs; sameMainAndArgus=$true; noDuplicate=$true}
+        Write-Telemetry
+        $release=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
+        $null=Assert-ResidentHide $release $visible $sameChild
+        Invoke-ExactMttTrayExit
+        if (-not $app.WaitForExit(12000) -or -not $owned.WaitForExit(10000)) { throw 'Explicit resident tray Exit did not terminate main and owned Argus.' }
+        Verify-TrayWithControl 'resident-explicit-tray-exit' $ownedGuid $externalFixture.Guid
+        $telemetry.resident_proof+= [ordered]@{stage='resident-tray-exit'; mainExited=$true; ownedArgusExited=$true; externalArgusAlive=(-not $externalFixture.Process.HasExited)}
+        Write-Telemetry
+        Assert-ResidentTaskState $true
+
+        # Invoke the installed scheduler's exact command line as a real process.
+        # This tests runtime logon behavior, not a simulated Windows logon event.
+        $app=Start-Process -FilePath $Candidate -ArgumentList '--resident-startup' -WorkingDirectory (Split-Path $Candidate) -PassThru
+        $watch=[Diagnostics.Stopwatch]::StartNew();$hwnd=[IntPtr]::Zero;$hidden=[IntPtr]::Zero;$samples=0
+        do {
+            if ($app.HasExited) { throw 'Protected resident-startup command unexpectedly exited.' }
+            $samples++
+            if ([ArgusDesktopProbe]::VisibleMttUserTopLevelCount([uint32]$app.Id) -ne 0 -or
+                [ArgusDesktopProbe]::Pid([ArgusDesktopProbe]::GetForegroundWindow()) -eq $app.Id) {
+                throw 'Logon startup exposed a window or stole keyboard focus.'
+            }
+            $hwnd=[ArgusDesktopProbe]::FindMttAny([uint32]$app.Id)
+            if ($hwnd -ne [IntPtr]::Zero) { $hidden=[ArgusDesktopProbe]::EmbeddedArgus($hwnd) }
+            if ($hidden -ne [IntPtr]::Zero) { break }
+            Start-Sleep -Milliseconds 25
+        } while ($watch.Elapsed.TotalSeconds -lt 65)
+        if ($hidden -eq [IntPtr]::Zero) { throw 'Hidden logon startup did not prepare a real embedded Argus HWND.' }
+        $owned=Get-Process -Id ([ArgusDesktopProbe]::Pid($hidden));$ownedGuid=Get-OwnedArgusGuid $owned.Id
+        if ([ArgusDesktopProbe]::IsWindowVisible($hwnd) -or [ArgusDesktopProbe]::IsWindowVisible($hidden) -or
+            [ArgusDesktopProbe]::VisibleTopLevelCount([uint32]$owned.Id) -ne 0) { throw 'Prepared hidden logon app exposed its window.' }
+        Assert-NoOwnedTray 'logon-hidden-prewarm' $ownedGuid
+        $telemetry.resident_proof+= [ordered]@{stage='real-installed-resident-startup-command'; mainPid=$app.Id; argusPid=$owned.Id; startupToPrepared_ms=$watch.ElapsedMilliseconds; samples=$samples; visibleOrForegroundSamples=0; sampling='observed at approximately 25 ms, not an actual Windows sign-out/sign-in'}
+        $reopenMs=Reopen-Resident $owned.Id
+        Ensure-Foreground
+        Capture '14-logon-resident-manual-reopen'
+        $telemetry.resident_proof+= [ordered]@{stage='logon-resident-reopen'; relaunchToVisible_ms=$reopenMs; sameMainAndArgus=$true; noDuplicate=$true}
+        Write-Telemetry
+
+        # Toggle OFF through the actual accessible settings control; do not
+        # inject a preference or task-registration event for this case.
+        [Windows.Forms.SendKeys]::SendWait('^,')
+        $null=Wait-Until { Find-Name 'Search settings' } 'actual settings search field' 8
+        Click-Name 'Search settings'
+        [Windows.Forms.SendKeys]::SendWait('Always resident')
+        Start-Sleep -Milliseconds 800
+        [Windows.Forms.SendKeys]::SendWait('{ENTER}')
+        $toggle=Wait-Until { Get-ResidentToggle } 'visible Always resident checkbox after actual settings search' 10
+        $r=$toggle.Current.BoundingRectangle;$frame=Rect $hwnd
+        Capture '15-resident-setting-on'
+        Click-Client ([int]($r.Left+$r.Width/2-$frame.L)) ([int]($r.Top+$r.Height/2-$frame.T))
+        $null=Wait-Until { (Read-ResidentPreference) -eq 'false' -and (Get-ResidentToggle) } 'actual OFF preference persisted after task operation' 30
+        Assert-ResidentTaskState $false
+        Capture '16-resident-setting-off'
+        [Windows.Forms.SendKeys]::SendWait('{ESC}')
+        $null=Wait-Until { -not (Find-Name 'Search settings') } 'settings dismissed before true X' 8
+        Ensure-Foreground
+        $release=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
+        Observe-Close 'resident-toggle-off-actual-main-X' $release $hidden $owned.Id
+        if (-not $owned.WaitForExit(10000)) { throw 'Actual OFF X left the owned Argus running.' }
+        Verify-TrayWithControl 'resident-toggle-off-exit' $ownedGuid $externalFixture.Guid
+        $telemetry.resident_proof+= [ordered]@{stage='actual-settings-off-and-X'; savedPreference='false'; mainExited=$true; ownedArgusExited=$true; externalArgusAlive=(-not $externalFixture.Process.HasExited)}
+        Write-Telemetry
+        Write-Host 'PASS default resident X hides both surfaces; same-instance reopen; tray Exit; hidden protected logon startup; actual settings OFF exits both owned processes.'
+}
+if ($ProofScope -ne 'Full') {
+    if ($Mode -ne 'installed' -or -not $BaselineCandidate -or
+        (Get-FileHash -LiteralPath $BaselineCandidate -Algorithm SHA256).Hash -ne $telemetry.binarySha256) {
+        throw 'Focused proof requires exact installed release and identical unbundled candidate.'
+    }
+    $app=$null; $hwnd=[IntPtr]::Zero; $externalFixture=$null
+    try {
+        if ($ProofScope -eq 'ResidentOnly') {
+            Write-Host 'Focused resident runtime proof: no prior close, search or copy-conflict fixture.'
+            $externalFixture=Start-ExternalArgusFixture
+            $externalWindow=Wait-Until { [ArgusDesktopProbe]::VisibleStandaloneArgus([uint32]$externalFixture.Process.Id) } 'independent Argus control visible'
+            [ArgusDesktopProbe]::ShowWindowAsync($externalWindow,0) | Out-Null
+            . $residentProof
+        } else {
+            # Independent setup-only check. Synthetic files; physical held
+            # Ctrl+V instead of a microsecond SendKeys pulse, and exact CF_HDROP.
+            Write-Host 'Independent synthetic copy-conflict setup only; does not gate resident proof.'
+            $source=New-Item -ItemType Directory -Path (Join-Path $fixture.FullName 'conflict-source') -Force
+            $dest=New-Item -ItemType Directory -Path (Join-Path $fixture.FullName 'conflict-destination') -Force
+            $from=Join-Path $source.FullName 'same-name.txt';$to=Join-Path $dest.FullName 'same-name.txt'
+            Set-Content -LiteralPath $from -Value 'synthetic source';Set-Content -LiteralPath $to -Value 'synthetic destination'
+            $fromHash=(Get-FileHash -LiteralPath $from).Hash;$toHash=(Get-FileHash -LiteralPath $to).Hash
+            $app=Start-Process -FilePath $Candidate -ArgumentList @('--open-folder',('"'+$dest.FullName+'"')) -WorkingDirectory (Split-Path $Candidate) -PassThru
+            $hwnd=Wait-Until { $h=[ArgusDesktopProbe]::FindMtt([uint32]$app.Id);if($h -and [ArgusDesktopProbe]::Responds($h)){$h} } 'focused copy setup actual main visible' 55
+            Ensure-Foreground
+            $null=Wait-Until { Find-Name 'same-name.txt' } 'actual destination listing contains same-name fixture' 12
+            $null=Wait-Until { Find-Name $dest.Name } 'actual destination tab/breadcrumb' 12
+            Capture 'conflict-setup-before-physical-paste'
+            Click-Client 500 450
+            $sources=[Collections.Specialized.StringCollection]::new();$null=$sources.Add($from)
+            $data=[Windows.Forms.DataObject]::new();$data.SetFileDropList($sources)
+            $data.SetData('Preferred DropEffect',[IO.MemoryStream]::new([BitConverter]::GetBytes([int]1)))
+            [Windows.Forms.Clipboard]::SetDataObject($data,$true)
+            $seen=@([Windows.Forms.Clipboard]::GetFileDropList())
+            if ($seen.Count -ne 1 -or $seen[0] -ine $from) { throw 'Exact fixture CF_HDROP readback failed.' }
+            if ([ArgusDesktopProbe]::GetForegroundWindow() -ne $hwnd) { throw 'Refusing physical paste outside verified MTT.' }
+            [ArgusDesktopProbe]::HeldCtrlPaste()
+            $skip=Wait-Until { Find-Name 'Skip' } 'actual same-name conflict after held physical Ctrl+V' 20
+            Capture 'conflict-setup-actual-prompt'
+            Click-Name 'Skip'
+            Start-Sleep -Milliseconds 1200
+            if ((Get-FileHash -LiteralPath $from).Hash -ne $fromHash -or (Get-FileHash -LiteralPath $to).Hash -ne $toHash) { throw 'Synthetic files changed during skipped conflict.' }
+            $telemetry.file_operation_close_proof+= [ordered]@{input='setup-only-held-native-paste';actualConflictVisible=$true;resolvedWith='Skip';sourceUnchanged=$true;destinationUnchanged=$true;closeDuringConflictNotTested=$true}
+            Write-Telemetry
+            Write-Host 'PASS actual same-name copy conflict created from verified held physical Ctrl+V, Skip preserved both synthetic files. Close-during-conflict is not claimed by this setup-only check.'
+        }
+    } catch {
+        # Save actual screen even when foreground unexpectedly changes; this
+        # is a disposable CI desktop, not a live user desktop.
+        try {
+            $screen=[Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bm=[Drawing.Bitmap]::new($screen.Width,$screen.Height)
+            try { $g=[Drawing.Graphics]::FromImage($bm);try{$g.CopyFromScreen($screen.Left,$screen.Top,0,0,$bm.Size)}finally{$g.Dispose()};$bm.Save((Join-Path $shots 'focused-proof-failed-screen.png'),[Drawing.Imaging.ImageFormat]::Png) } finally { $bm.Dispose() }
+            $fg=[ArgusDesktopProbe]::GetForegroundWindow(); Write-Host "Failure foreground HWND=$($fg.ToInt64()) PID=$([ArgusDesktopProbe]::Pid($fg)) verified MTT HWND=$($hwnd.ToInt64())"
+        } catch { Write-Warning "Could not capture focused proof failure: $_" }
+        Write-Telemetry
+        throw
+    } finally {
+        if ($script:closeSampler) { $script:closeSampler.Dispose();$script:closeSampler=$null }
+        if ($app -and -not $app.HasExited) { $null=$app.CloseMainWindow();if(-not $app.WaitForExit(3500)){ $app.Kill();$app.WaitForExit() } }
+        if ($externalFixture -and -not $externalFixture.Process.HasExited) {
+            if (Get-Variable externalWindow -ErrorAction SilentlyContinue) { [ArgusDesktopProbe]::ShowWindowAsync($externalWindow,5) | Out-Null }
+            $null=$externalFixture.Process.CloseMainWindow();if(-not $externalFixture.Process.WaitForExit(4000)){ $externalFixture.Process.Kill();$externalFixture.Process.WaitForExit() }
+        }
+    }
+    return
 }
 if ($Mode -eq 'installed') {
     if (-not $BaselineCandidate) { throw 'Installed resource comparison requires the exact unbundled release executable.' }
@@ -1487,99 +1698,7 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
             Write-Host "PASS $closeMode actual close preserved accessible filework; $resolution led to exit with both file hashes unchanged."
         }
 
-        # Fresh/missing preference is resident ON; older explicitly saved OFF
-        # was covered by the earlier true-exit cases. Keep the exact installed
-        # executable and independently running Argus positive control.
-        $clearResident=@'
-import os,sqlite3
-with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
-    db.execute("DELETE FROM user_preferences WHERE key='minimize_to_tray'")
-'@
-        $clearResident | & python.exe '-'
-        if ($LASTEXITCODE -or (Read-ResidentPreference) -ne 'missing') { throw 'Could not establish fresh default resident setting.' }
-        $app=Start-Process -FilePath $Candidate -ArgumentList @('--open-folder',('"'+$fixture.FullName+'"')) -WorkingDirectory (Split-Path $Candidate) -PassThru
-        $hwnd=Wait-Until { [ArgusDesktopProbe]::FindMtt([uint32]$app.Id) } 'default resident visible startup' 55
-        $hidden=Wait-Until { [ArgusDesktopProbe]::EmbeddedArgus($hwnd) } 'default resident prepared Argus' 20
-        $owned=Get-Process -Id ([ArgusDesktopProbe]::Pid($hidden));$ownedGuid=Get-OwnedArgusGuid $owned.Id
-        Ensure-Foreground
-        Open-Argus
-        $child=Wait-Until { Probe-Child } 'default resident real visible Argus tab' 12
-        if ([ArgusDesktopProbe]::Pid($child) -ne $owned.Id) { throw 'Default resident tab started another Argus.' }
-        Capture '12-default-resident-before-X'
-        Start-CloseSampler $child $owned.Id
-        $release=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
-        $hiddenMs=Assert-ResidentHide $release $child $owned.Id
-        Report-CloseSampler 'resident-X-visible-Argus' $release
-        Assert-NoOwnedTray 'resident-hidden-X' $ownedGuid
-        $null=Wait-Until { [ArgusDesktopProbe]::TrayResult([Guid]'664bb25c-9eef-47ef-9459-15ad93815cd8') -eq 0 } 'resident product tray icon'
-        $sameMain=$app.Id;$sameChild=$owned.Id
-        $reopenMs=Reopen-Resident $sameChild
-        $visible=Wait-Until { Probe-Child } 'same prepared Argus tab visible after resident reopen' 10
-        if ([ArgusDesktopProbe]::Pid($visible) -ne $sameChild) { throw 'Resident reopen did not preserve the selected Task Manager.' }
-        Ensure-Foreground
-        Capture '13-default-resident-same-process-reopen'
-        $telemetry.resident_proof+= [ordered]@{stage='missing-preference-default-on'; mainPid=$sameMain; argusPid=$sameChild; mouseReleaseToHide_ms=$hiddenMs; relaunchToVisible_ms=$reopenMs; sameMainAndArgus=$true; noDuplicate=$true}
-        Write-Telemetry
-        $release=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
-        $null=Assert-ResidentHide $release $visible $sameChild
-        Invoke-ExactMttTrayExit
-        if (-not $app.WaitForExit(12000) -or -not $owned.WaitForExit(10000)) { throw 'Explicit resident tray Exit did not terminate main and owned Argus.' }
-        Verify-TrayWithControl 'resident-explicit-tray-exit' $ownedGuid $externalFixture.Guid
-        $telemetry.resident_proof+= [ordered]@{stage='resident-tray-exit'; mainExited=$true; ownedArgusExited=$true; externalArgusAlive=(-not $externalFixture.Process.HasExited)}
-        Write-Telemetry
-
-        # Invoke the installed scheduler's exact command line as a real process.
-        # This tests runtime logon behavior, not a simulated Windows logon event.
-        $app=Start-Process -FilePath $Candidate -ArgumentList '--resident-startup' -WorkingDirectory (Split-Path $Candidate) -PassThru
-        $watch=[Diagnostics.Stopwatch]::StartNew();$hwnd=[IntPtr]::Zero;$hidden=[IntPtr]::Zero;$samples=0
-        do {
-            if ($app.HasExited) { throw 'Protected resident-startup command unexpectedly exited.' }
-            $samples++
-            if ([ArgusDesktopProbe]::VisibleMttUserTopLevelCount([uint32]$app.Id) -ne 0 -or
-                [ArgusDesktopProbe]::Pid([ArgusDesktopProbe]::GetForegroundWindow()) -eq $app.Id) {
-                throw 'Logon startup exposed a window or stole keyboard focus.'
-            }
-            $hwnd=[ArgusDesktopProbe]::FindMttAny([uint32]$app.Id)
-            if ($hwnd -ne [IntPtr]::Zero) { $hidden=[ArgusDesktopProbe]::EmbeddedArgus($hwnd) }
-            if ($hidden -ne [IntPtr]::Zero) { break }
-            Start-Sleep -Milliseconds 25
-        } while ($watch.Elapsed.TotalSeconds -lt 65)
-        if ($hidden -eq [IntPtr]::Zero) { throw 'Hidden logon startup did not prepare a real embedded Argus HWND.' }
-        $owned=Get-Process -Id ([ArgusDesktopProbe]::Pid($hidden));$ownedGuid=Get-OwnedArgusGuid $owned.Id
-        if ([ArgusDesktopProbe]::IsWindowVisible($hwnd) -or [ArgusDesktopProbe]::IsWindowVisible($hidden) -or
-            [ArgusDesktopProbe]::VisibleTopLevelCount([uint32]$owned.Id) -ne 0) { throw 'Prepared hidden logon app exposed its window.' }
-        Assert-NoOwnedTray 'logon-hidden-prewarm' $ownedGuid
-        $telemetry.resident_proof+= [ordered]@{stage='real-installed-resident-startup-command'; mainPid=$app.Id; argusPid=$owned.Id; startupToPrepared_ms=$watch.ElapsedMilliseconds; samples=$samples; visibleOrForegroundSamples=0; sampling='observed at approximately 25 ms, not an actual Windows sign-out/sign-in'}
-        $reopenMs=Reopen-Resident $owned.Id
-        Ensure-Foreground
-        Capture '14-logon-resident-manual-reopen'
-        $telemetry.resident_proof+= [ordered]@{stage='logon-resident-reopen'; relaunchToVisible_ms=$reopenMs; sameMainAndArgus=$true; noDuplicate=$true}
-        Write-Telemetry
-
-        # Toggle OFF through the actual accessible settings control; do not
-        # inject a preference or task-registration event for this case.
-        [Windows.Forms.SendKeys]::SendWait('^,')
-        $null=Wait-Until { Find-Name 'Search settings' } 'actual settings search field' 8
-        Click-Name 'Search settings'
-        [Windows.Forms.SendKeys]::SendWait('Always resident')
-        Start-Sleep -Milliseconds 800
-        [Windows.Forms.SendKeys]::SendWait('{ENTER}')
-        $toggle=Wait-Until { Get-ResidentToggle } 'visible Always resident checkbox after actual settings search' 10
-        $r=$toggle.Current.BoundingRectangle;$frame=Rect $hwnd
-        Capture '15-resident-setting-on'
-        Click-Client ([int]($r.Left+$r.Width/2-$frame.L)) ([int]($r.Top+$r.Height/2-$frame.T))
-        $null=Wait-Until { (Read-ResidentPreference) -eq 'false' -and (Get-ResidentToggle) } 'actual OFF preference persisted after task operation' 30
-        Capture '16-resident-setting-off'
-        [Windows.Forms.SendKeys]::SendWait('{ESC}')
-        $null=Wait-Until { -not (Find-Name 'Search settings') } 'settings dismissed before true X' 8
-        Ensure-Foreground
-        $release=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
-        Observe-Close 'resident-toggle-off-actual-main-X' $release $hidden $owned.Id
-        if (-not $owned.WaitForExit(10000)) { throw 'Actual OFF X left the owned Argus running.' }
-        Verify-TrayWithControl 'resident-toggle-off-exit' $ownedGuid $externalFixture.Guid
-        $telemetry.resident_proof+= [ordered]@{stage='actual-settings-off-and-X'; savedPreference='false'; mainExited=$true; ownedArgusExited=$true; externalArgusAlive=(-not $externalFixture.Process.HasExited)}
-        Write-Telemetry
-        Write-Host 'PASS default resident X hides both surfaces; same-instance reopen; tray Exit; hidden protected logon startup; actual settings OFF exits both owned processes.'
+        . $residentProof
 
     } else {
         $null=$app.CloseMainWindow()
