@@ -195,6 +195,10 @@ public static class MttResponseProbe {
 '@
 $null=[MttResponseProbe]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $out=New-Item -ItemType Directory -Path $OutputDirectory -Force
+trap {
+    ($_ | Out-String) + "`n" + $_.ScriptStackTrace | Set-Content -Encoding UTF8 (Join-Path $out.FullName 'fatal-error.txt')
+    break
+}
 $fixture=New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('MTT-Response-'+[Guid]::NewGuid().ToString('N')))
 $dragPath=Join-Path $fixture.FullName 'Drag'
 $wheelPath=Join-Path $fixture.FullName 'Wheel'
@@ -212,7 +216,7 @@ if($SearchMiB -gt 0){
     # total bytes and leave them as ordinary text; no loops on a live disk tree.
     $payload=[Text.Encoding]::ASCII.GetBytes(('ordinary nonmatching text ' * 10923).Substring(0,262144))
     for($i=0;$i -lt $SearchMiB*4;$i++) {
-        $d=Join-Path $searchPath ('Miss-{0:D2}' -f [Math]::Floor($i/100))
+        $d=Join-Path $searchPath ('Miss-{0:D2}' -f [int][Math]::Floor($i/100))
         if($i % 100 -eq 0){$null=New-Item -ItemType Directory -Path $d -Force}
         [IO.File]::WriteAllBytes((Join-Path $d ('Nonmatch-{0:D4}.txt'-f $i)),$payload)
     }
