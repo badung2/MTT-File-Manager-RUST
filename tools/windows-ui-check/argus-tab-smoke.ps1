@@ -141,6 +141,7 @@ public static class ArgusDesktopProbe {
         public bool ChildVisual {get;set;}
         public long ChildTicks {get;set;}
         public string[] RootTop {get;set;}
+        public string[] RootUserTop {get;set;}
         public string[] ChildTop {get;set;}
         public long TopTicks {get;set;}
         public bool ProcessExited {get;set;}
@@ -178,16 +179,18 @@ public static class ArgusDesktopProbe {
                     var r=new CloseSample {StartTicks=Stopwatch.GetTimestamp()}; bool raw;
                     r.RootVisual=Visual(root,rootPid,out raw); r.RootRawVisible=raw; r.RootTicks=Stopwatch.GetTimestamp();
                     r.ChildVisual=Visual(child,childPid,out raw); r.ChildRawVisible=raw; r.ChildTicks=Stopwatch.GetTimestamp();
-                    var a=new List<string>(); var b=new List<string>();
+                    var a=new List<string>(); var b=new List<string>(); var user=new List<string>();
                     EnumWindows((hwnd,_)=> {
                         uint owner=Pid(hwnd); bool v;
                         if((owner==rootPid || owner==childPid) && Visual(hwnd,owner,out v)) {
                             var cls=new StringBuilder(128); GetClassName(hwnd,cls,128);
-                            (owner==rootPid?a:b).Add(cls.ToString()+"@0x"+hwnd.ToInt64().ToString("X"));
+                            string item=cls.ToString()+"@0x"+hwnd.ToInt64().ToString("X");
+                            (owner==rootPid?a:b).Add(item);
+                            if(owner==rootPid && !IsVerifiedNonVisualWinitHelper(hwnd,rootPid)) user.Add(item);
                         }
                         return true;
                     },IntPtr.Zero);
-                    r.RootTop=a.ToArray(); r.ChildTop=b.ToArray(); r.TopTicks=Stopwatch.GetTimestamp();
+                    r.RootTop=a.ToArray(); r.RootUserTop=user.ToArray(); r.ChildTop=b.ToArray(); r.TopTicks=Stopwatch.GetTimestamp();
                     r.ProcessExited=process.HasExited; r.ExitTicks=Stopwatch.GetTimestamp();
                     lock(samples) samples.Add(r); ready.Set();
                     System.Threading.Thread.Sleep(10);
@@ -321,12 +324,17 @@ public static class ArgusDesktopProbe {
         return found;
     }
     [DllImport("user32.dll",EntryPoint="GetWindowLongPtrW",SetLastError=true)] private static extern IntPtr GetWindowLongPtr(IntPtr hwnd,int index);
+    [DllImport("user32.dll",SetLastError=true)] private static extern bool GetLayeredWindowAttributes(IntPtr hwnd,out uint key,out byte alpha,out uint flags);
     private static readonly HashSet<string> ReportedWinitHelpers=new HashSet<string>();
     private static bool IsVerifiedNonVisualWinitHelper(IntPtr hwnd,uint target) {
-        // In the vendored Winit source, this 0x0 layered/tool window is
-        // deliberately assigned WS_VISIBLE to receive thread WM_PAINT events.
-        // Its flag is not evidence that pixels or a taskbar icon are visible.
-        // See vendor/winit/src/platform_impl/windows/event_loop.rs.
+        // Exact vendored Winit create_event_target_window creates an initially
+        // zero-size LAYERED|TOOLWINDOW|NOACTIVATE|TRANSPARENT message target
+        // and explicitly sets WS_VISIBLE solely for WM_PAINT. Windows may
+        // enlarge the native rectangle to 16x16. Its callback never supplies
+        // a layered surface or alpha attributes; the renderer cannot display
+        // such an uninitialized layered HWND (Microsoft Window Features).
+        // Refuse unfamiliar classes/PIDs/titles, dimensions, styles or any
+        // observed nonzero initialized alpha. Keep every actual user window.
         var cls=new StringBuilder(128);
         if(Pid(hwnd)!=target || GetClassName(hwnd,cls,cls.Capacity)<=0 || cls.ToString()!="Winit Thread Event Target") return false;
         R rect;
@@ -335,12 +343,30 @@ public static class ArgusDesktopProbe {
         long style=GetWindowLongPtr(hwnd,-16).ToInt64();
         long expectedEx=0x080800A0L; // noactivate|layered|toolwindow|transparent
         long expectedStyle=0x90000000L; // popup|visible
-        bool safe=rect.Rt==rect.L && rect.B==rect.T && (exStyle&expectedEx)==expectedEx && (style&expectedStyle)==expectedStyle;
+        var title=new StringBuilder(128); GetWindowText(hwnd,title,title.Capacity);
+        uint color,flags; byte alpha;
+        bool initialized=GetLayeredWindowAttributes(hwnd,out color,out alpha,out flags);
+        int error=initialized?0:Marshal.GetLastWin32Error();
+        int bound=(int)Math.Ceiling(16.0*Math.Max(96u,GetDpiForWindow(hwnd))/96.0);
+        int width=rect.Rt-rect.L,height=rect.B-rect.T;
+        bool tiny=width>=0 && width<=bound && height>=0 && height<=bound && Math.Abs(rect.L)<=bound && Math.Abs(rect.T)<=bound;
+        bool transparent=!initialized || ((flags&2u)!=0 && alpha==0);
+        bool safe=title.Length==0 && tiny && (exStyle&expectedEx)==expectedEx && (style&expectedStyle)==expectedStyle && transparent;
         string key=target+":"+hwnd.ToInt64();
         lock(ReportedWinitHelpers) if(ReportedWinitHelpers.Add(key)) Console.WriteLine(
-            "Observed Winit helper PID {0} HWND 0x{1:X}, geometry {2}x{3}, style 0x{4:X}, exstyle 0x{5:X}, excluded as verified nonvisual={6}",
-            target,hwnd.ToInt64(),rect.Rt-rect.L,rect.B-rect.T,style,exStyle,safe);
+            "Observed exact Winit event target PID {0} HWND 0x{1:X}, rect {2},{3},{4},{5} ({6}x{7}), style 0x{8:X}, exstyle 0x{9:X}, titleLen {10}, layered attributes initialized={11}, alpha={12}, flags=0x{13:X}, lastError={14}, excluded as verified nonvisual={15}",
+            target,hwnd.ToInt64(),rect.L,rect.T,rect.Rt,rect.B,width,height,style,exStyle,title.Length,initialized,alpha,flags,error,safe);
         return safe;
+    }
+    public static R VerifiedWinitHelperRect(uint target) {
+        R result=new R();
+        EnumWindows((hwnd,_)=> {
+            if(Pid(hwnd)==target && IsWindowVisible(hwnd) && IsVerifiedNonVisualWinitHelper(hwnd,target)) {
+                R rect; if(GetWindowRect(hwnd,out rect)) {result=rect;return false;}
+            }
+            return true;
+        },IntPtr.Zero);
+        return result;
     }
     private static int UserTopLevelCount(uint target,bool excludeVerifiedWinitHelper) {
         int count=0;
@@ -390,6 +416,11 @@ public static class ArgusDesktopProbe {
 }
 '@
 $null=[ArgusDesktopProbe]::SetThreadDpiAwarenessContext([IntPtr](-4))
+if ($Mode -eq 'installed') {
+    $winitBlob=(& git.exe -C (Join-Path $PSScriptRoot '../..') rev-parse 'HEAD:vendor/winit/src/platform_impl/windows/event_loop.rs') -join ''
+    if ($LASTEXITCODE -or $winitBlob -cne 'b708be2a8ad6463281c7b33e14f09f5424ae2f57') { throw 'Unexpected vendored Winit event-target source; refusing helper classification.' }
+    Write-Host "Verified exact vendored Winit event-target source blob $winitBlob"
+}
 $fixture=New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'mtt-argus-actual-fixture') -Force
 $shots=New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'mtt-argus-actual-shots') -Force
 Set-Content -LiteralPath (Join-Path $fixture 'synthetic.txt') -Value 'MTT Argus candidate test'
@@ -825,6 +856,7 @@ function Report-CloseSampler([string]$Path,[long]$TriggerTicks) {
         $firstRootRaw=@($samples | Where-Object { $_.RootTicks -ge $TriggerTicks -and -not $_.RootRawVisible }) | Select-Object -First 1
         $firstChild=@($samples | Where-Object { $_.ChildTicks -ge $TriggerTicks -and -not $_.ChildVisual }) | Select-Object -First 1
         $firstTop=@($samples | Where-Object { $_.TopTicks -ge $TriggerTicks -and $_.RootTop.Count -eq 0 -and $_.ChildTop.Count -eq 0 }) | Select-Object -First 1
+        $firstUserTop=@($samples | Where-Object { $_.TopTicks -ge $TriggerTicks -and $_.RootUserTop.Count -eq 0 -and $_.ChildTop.Count -eq 0 }) | Select-Object -First 1
         $firstExit=@($samples | Where-Object { $_.ExitTicks -ge $TriggerTicks -and $_.ProcessExited }) | Select-Object -First 1
         $lastTop=@($samples | Where-Object { $_.TopTicks -ge $TriggerTicks -and ($_.RootTop.Count -or $_.ChildTop.Count) }) | Select-Object -Last 1
         $maxGap=0.0
@@ -835,6 +867,7 @@ function Report-CloseSampler([string]$Path,[long]$TriggerTicks) {
             rootRawVisibilityGone_ms=if($firstRootRaw){[Math]::Round(($firstRootRaw.RootTicks-$TriggerTicks)*1000.0/$frequency,1)}else{$null}
             childVisualGone_ms=if($firstChild){[Math]::Round(($firstChild.ChildTicks-$TriggerTicks)*1000.0/$frequency,1)}else{$null}
             topLevelAllGone_ms=if($firstTop){[Math]::Round(($firstTop.TopTicks-$TriggerTicks)*1000.0/$frequency,1)}else{$null}
+            userTopLevelAllGone_ms=if($firstUserTop){[Math]::Round(($firstUserTop.TopTicks-$TriggerTicks)*1000.0/$frequency,1)}else{$null}
             mainExitObserved_ms=if($firstExit){[Math]::Round(($firstExit.ExitTicks-$TriggerTicks)*1000.0/$frequency,1)}else{$null}
             lastVisibleTopLevel=$lastTop
             maximumRootSampleGap_ms=[Math]::Round($maxGap,1)
@@ -843,12 +876,32 @@ function Report-CloseSampler([string]$Path,[long]$TriggerTicks) {
         }
         [ordered]@{summary=$summary; trace=$samples} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $shots ("close-timing-$Path.json")) -Encoding UTF8
         Write-Host ("Native split observation " + ($summary | ConvertTo-Json -Depth 6 -Compress))
-        if ($null -eq $summary.rootVisualGone_ms -or $summary.rootVisualGone_ms -gt 500) { $script:closeTimingFailures+= "${Path}: root visual concealment $($summary.rootVisualGone_ms) ms" }
+        if ($null -eq $summary.rootVisualGone_ms -or $summary.rootVisualGone_ms -gt 500 -or
+            $null -eq $summary.childVisualGone_ms -or $summary.childVisualGone_ms -gt 500 -or
+            $null -eq $summary.userTopLevelAllGone_ms -or $summary.userTopLevelAllGone_ms -gt 500) {
+            $detail="${Path}: native user visual concealment bound failed (root=$($summary.rootVisualGone_ms), child=$($summary.childVisualGone_ms), all user windows=$($summary.userTopLevelAllGone_ms) ms)"
+            if ($CloseTimingDiagnostic) { $script:closeTimingFailures+= $detail } else { throw $detail }
+        }
     } finally { $script:closeSampler.Dispose(); $script:closeSampler=$null }
+}
+function Save-HelperRegion([ArgusDesktopProbe+R]$Rect,[string]$Name) {
+    $w=$Rect.Rt-$Rect.L; $h=$Rect.B-$Rect.T
+    if ($w -le 0 -or $h -le 0) { return }
+    $screen=[Windows.Forms.Screen]::PrimaryScreen.Bounds
+    if ($Rect.L -lt $screen.Left -or $Rect.T -lt $screen.Top -or $Rect.Rt -gt $screen.Right -or $Rect.B -gt $screen.Bottom) { return }
+    $bitmap=[Drawing.Bitmap]::new($w,$h)
+    try {
+        $g=[Drawing.Graphics]::FromImage($bitmap)
+        try { $g.CopyFromScreen($Rect.L,$Rect.T,0,0,$bitmap.Size) } finally { $g.Dispose() }
+        $path=Join-Path $shots "$Name.png"
+        $bitmap.Save($path,[Drawing.Imaging.ImageFormat]::Png)
+        return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+    } finally { $bitmap.Dispose() }
 }
 function Observe-Close([string]$Path,[long]$ReleaseTicks,[IntPtr]$OwnedWindow,[uint32]$OwnedPid) {
     $timer=[Diagnostics.Stopwatch]::StartNew()
     $hiddenTicks=0L
+    $helperRect=$null; $helperBefore=$null
     while ($timer.Elapsed.TotalSeconds -lt 12) {
         $rootVisible=[ArgusDesktopProbe]::IsWindowVisible($hwnd)
         $ownedVisible=$OwnedWindow -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::IsWindowVisible($OwnedWindow)
@@ -856,20 +909,30 @@ function Observe-Close([string]$Path,[long]$ReleaseTicks,[IntPtr]$OwnedWindow,[u
         if (-not $hiddenTicks -and -not $rootVisible -and -not $ownedVisible -and
             [ArgusDesktopProbe]::VisibleMttUserTopLevelCount([uint32]$app.Id) -eq 0 -and $ownedPopupCount -eq 0) {
             $hiddenTicks=[Diagnostics.Stopwatch]::GetTimestamp()
+            if ($script:closeSampler -and $Path -eq 'actual-main-X-visible-Argus') {
+                $helperRect=[ArgusDesktopProbe]::VerifiedWinitHelperRect([uint32]$app.Id)
+                $helperBefore=Save-HelperRegion $helperRect '08-winit-composited-while-present'
+                $live=[ArgusDesktopProbe]::VerifiedWinitHelperRect([uint32]$app.Id)
+                if ($live.Rt -le $live.L -or $live.B -le $live.T) { $helperBefore=$null }
+            }
         }
         if ($hiddenTicks -and $app.HasExited) { break }
         Start-Sleep -Milliseconds 15
     }
     $exitObserved=$app.HasExited
     $exitedTicks=[Diagnostics.Stopwatch]::GetTimestamp()
-    if ($CloseTimingDiagnostic) { Report-CloseSampler $Path $ReleaseTicks }
+    if ($script:closeSampler) { Report-CloseSampler $Path $ReleaseTicks }
+    if ($helperBefore -and $exitObserved) {
+        $helperAfter=Save-HelperRegion $helperRect '08-winit-composited-after-exit'
+        Write-Host "Supplemental physical screen-pixel crop while helper remained WS_VISIBLE vs after exit: before=$helperBefore after=$helperAfter identical=$($helperBefore -ceq $helperAfter)."
+    }
     if (-not $hiddenTicks) { throw "$Path did not conceal the actual main/owned windows." }
     if (-not $exitObserved) { throw "$Path did not exit within 12 seconds." }
     $hideMs=[Math]::Round(($hiddenTicks-$ReleaseTicks)*1000.0/[Diagnostics.Stopwatch]::Frequency,1)
     $exitMs=[Math]::Round(($exitedTicks-$ReleaseTicks)*1000.0/[Diagnostics.Stopwatch]::Frequency,1)
     $telemetry.close_proof+= [ordered]@{
         path=$Path; mouseReleaseToAllWindowsHidden_ms=$hideMs; mouseReleaseToMttExit_ms=$exitMs
-        note='Observed upper bounds from real trigger, 15 ms polling; actual windows hidden or destroyed; only exact owned PIDs counted. Exclude solely the verified zero-size Winit event target with matching nonvisual styles from MTT user-visible windows; count every actual Argus window.'
+        note='Observed upper bounds from real trigger, 15 ms polling; actual windows hidden or destroyed; only exact owned PIDs counted. Exclude solely the verified tiny layered Winit event target with matching nonvisual styles and alpha state from MTT user-visible windows; count every actual Argus window.'
     }
     Write-Telemetry
     Write-Host "$Path native windows hidden $hideMs ms; MTT exit observed $exitMs ms."
@@ -1195,7 +1258,7 @@ try {
         Ensure-Foreground
         Capture '08-mtt-before-main-X'
         $owned=Get-Process -Id $id3
-        if ($CloseTimingDiagnostic) { Start-CloseSampler $child $id3 }
+        Start-CloseSampler $child $id3
         $release=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
         Observe-Close 'actual-main-X-visible-Argus' $release $child $id3
         if (-not $owned.WaitForExit(10000)) { throw 'Owned Argus survived actual MTT top-right X.' }
@@ -1443,8 +1506,10 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
         $child=Wait-Until { Probe-Child } 'default resident real visible Argus tab' 12
         if ([ArgusDesktopProbe]::Pid($child) -ne $owned.Id) { throw 'Default resident tab started another Argus.' }
         Capture '12-default-resident-before-X'
+        Start-CloseSampler $child $owned.Id
         $release=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
         $hiddenMs=Assert-ResidentHide $release $child $owned.Id
+        Report-CloseSampler 'resident-X-visible-Argus' $release
         Assert-NoOwnedTray 'resident-hidden-X' $ownedGuid
         $null=Wait-Until { [ArgusDesktopProbe]::TrayResult([Guid]'664bb25c-9eef-47ef-9459-15ad93815cd8') -eq 0 } 'resident product tray icon'
         $sameMain=$app.Id;$sameChild=$owned.Id
