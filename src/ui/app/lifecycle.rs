@@ -87,10 +87,13 @@ pub fn handle_startup_sequence(
 
         if app.startup_tick == STARTUP_REVEAL_TICK {
             // A trusted login launch is tray-only, without stealing focus.
-            // If a manual open already arrived or the tray failed, reveal it.
-            let keep_hidden = app.resident_hidden && app.native_hwnd.is_some_and(|hwnd| {
-                !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool()
-                    && crate::infrastructure::windows::system_tray::coordinator::available(hwnd)
+            // Eframe's first-paint auto-show is not evidence of user intent.
+            // The exact HWND's initial-visibility hold is released only by
+            // a real restore. A missing hold or unavailable tray fails open.
+            use crate::infrastructure::windows::{resident_autostart, system_tray};
+            let keep_hidden = should_keep_resident_startup_hidden(app.resident_hidden, || {
+                app.native_hwnd.is_some_and(|hwnd| resident_autostart::initial_visibility_held(hwnd)
+                    && system_tray::coordinator::available(hwnd))
             });
             if keep_hidden {
                 if let Some(hwnd) = app.native_hwnd {
@@ -164,6 +167,10 @@ pub fn handle_startup_sequence(
         // Keep the loop running fast during startup
         ctx.request_repaint();
     }
+}
+
+fn should_keep_resident_startup_hidden(requested: bool, held_and_tray_available: impl FnOnce() -> bool) -> bool {
+    requested && held_and_tray_available()
 }
 
 fn should_hold_startup_reveal(startup_tick: usize, startup_fonts_ready: bool) -> bool {
@@ -619,7 +626,14 @@ pub fn handle_exit(app: &mut ImageViewerApp) {
 
 #[cfg(test)]
 mod tests {
-    use super::{should_flush_gpu_textures_after_focus_restore, should_hold_startup_reveal};
+    use super::{should_flush_gpu_textures_after_focus_restore, should_hold_startup_reveal, should_keep_resident_startup_hidden};
+
+    #[test]
+    fn resident_startup_stays_hidden_only_while_exact_hold_and_tray_are_available() {
+        assert!(should_keep_resident_startup_hidden(true, || true));
+        assert!(!should_keep_resident_startup_hidden(true, || false));
+        assert!(!should_keep_resident_startup_hidden(false, || panic!("ordinary startup must not query the resident hold or tray")));
+    }
 
     #[test]
     fn startup_waits_for_fonts_only_before_the_reveal_tick() {

@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::WindowsAndMessaging::{GetPropW, IsWindowVisible, RemovePropW, SetPropW};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 
@@ -22,6 +25,36 @@ mod lock;
 const SCRIPT: &str = include_str!("../../../installer/resident_startup.ps1");
 const TIMEOUT: Duration = Duration::from_secs(18);
 static TASK_OPERATION: Mutex<()> = Mutex::new(());
+
+// Shared with the local Windows Winit set_visible hook. Scope this marker
+// to one HWND, not a process or a global setting. The OS removes properties
+// with their window; we release explicitly on actual user-initiated show.
+const INITIAL_VISIBILITY_HOLD: PCWSTR = w!("MTT.FileManager.ResidentInitialVisibilityHold");
+
+/// Install only while the protected login root is still natively hidden.
+pub fn hold_initial_visibility(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() || unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return false;
+    }
+    unsafe {
+        SetPropW(
+            hwnd,
+            INITIAL_VISIBILITY_HOLD,
+            Some(HANDLE(std::ptr::dangling_mut::<u8>().cast())),
+        )
+        .is_ok()
+    }
+}
+
+pub(crate) fn initial_visibility_held(hwnd: HWND) -> bool {
+    !hwnd.is_invalid() && !unsafe { GetPropW(hwnd, INITIAL_VISIBILITY_HOLD) }.is_invalid()
+}
+
+pub(crate) fn release_initial_visibility(hwnd: HWND) {
+    if initial_visibility_held(hwnd) {
+        unsafe { let _ = RemovePropW(hwnd, INITIAL_VISIBILITY_HOLD); }
+    }
+}
 
 fn installed_executable() -> Option<PathBuf> {
     let raw =
@@ -210,6 +243,34 @@ mod tests {
         }
         std::fs::write(&path, b"not a database").unwrap();
         assert!(installed_preference_at(&path).is_err());
+    }
+
+    #[test]
+    fn initial_visibility_hold_is_exact_window_scoped_and_releases() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, IsWindowVisible, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        };
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.0); } }
+        }
+        let make = || TestWindow(unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(), w!("STATIC"), w!("Resident visibility test"),
+                WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, None, None, None, None,
+            ).unwrap()
+        });
+        let a = make();
+        let b = make();
+        assert!(!unsafe { IsWindowVisible(a.0) }.as_bool());
+        assert!(!initial_visibility_held(a.0));
+        assert!(hold_initial_visibility(a.0));
+        assert!(initial_visibility_held(a.0));
+        assert!(!initial_visibility_held(b.0));
+        release_initial_visibility(a.0);
+        release_initial_visibility(a.0);
+        assert!(!initial_visibility_held(a.0));
+        assert!(!initial_visibility_held(b.0));
     }
 
     #[test]

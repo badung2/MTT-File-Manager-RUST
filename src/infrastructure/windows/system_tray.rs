@@ -125,6 +125,10 @@ pub(crate) fn hide_window(hwnd: HWND) {
 }
 
 pub(crate) fn show_window(hwnd: HWND) {
+    // Native user-initiated restore can arrive before the UI's second
+    // startup tick. Drop the exact HWND's first-paint show hold before
+    // making that requested window visible.
+    super::resident_autostart::release_initial_visibility(hwnd);
     coordinator::mark_visible();
     // Stop an in-flight background trim before the window pages back in.
     crate::app::state::cancel_pending_working_set_trim_for_native_restore();

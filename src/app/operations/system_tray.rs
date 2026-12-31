@@ -122,8 +122,13 @@ impl ImageViewerApp {
     }
 
     pub(crate) fn reveal_resident_window_geometry(&mut self, ctx: &egui::Context) {
-        if std::mem::take(&mut self.resident_hidden) && self.layout.saved_is_maximized {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        if std::mem::take(&mut self.resident_hidden) {
+            if let Some(hwnd) = self.native_hwnd {
+                crate::infrastructure::windows::resident_autostart::release_initial_visibility(hwnd);
+            }
+            if self.layout.saved_is_maximized {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
         }
     }
 

@@ -327,12 +327,16 @@ fn run_main_app_attempt(
             options,
             Box::new(move |cc| {
                 app_started_in_creator.set(true);
+                let mut resident_hidden = false;
                 #[cfg(windows)]
                 {
                     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
                     if let Ok(handle) = cc.window_handle() {
                         if let RawWindowHandle::Win32(handle) = handle.as_raw() {
                             let hwnd = windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _);
+                            if resident_startup {
+                                resident_hidden = mtt_file_manager::infrastructure::windows::resident_autostart::hold_initial_visibility(hwnd);
+                            }
                             *icon_owner.borrow_mut() =
                                 windows_app_icon::ExplorerWindowIcons::install(hwnd);
                         }
@@ -351,7 +355,10 @@ fn run_main_app_attempt(
                         .take()
                         .expect("only one renderer can create the app"),
                 );
-                app.set_resident_startup_hidden(resident_startup);
+                if resident_startup && !resident_hidden {
+                    log::warn!("[RESIDENT] Could not retain initial hidden HWND; opening normally");
+                }
+                app.set_resident_startup_hidden(resident_hidden);
                 log::info!(
                     "[STARTUP] ImageViewerApp initialization elapsed_ms={}",
                     app_new_start.elapsed().as_millis()
