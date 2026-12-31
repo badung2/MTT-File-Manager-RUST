@@ -1120,7 +1120,7 @@ settings:
   remember_column_widths_description: "Salva e restaura as larguras manuais de cada pasta, de Este Computador e da Lixeira. A ordem e a visibilidade das colunas continuam globais."
   auto_resize_columns_description: "Ajusta as colunas ao conteúdo, com rolagem horizontal quando necessário."
   hover_preview: "Mostrar prévia ao passar o mouse"
-  hover_preview_description: "Mostra miniaturas e informações de arquivos/pastas ao passar o mouse em listas, grades e resultados da busca global."
+  hover_preview_description: "Mostra as linhas correspondentes ao passar o mouse apenas nos resultados da busca de conteúdo."
   copy_path_quotes: "Copiar caminho: colocar os caminhos entre aspas"
   copy_path_forward_slashes: "Copiar caminho: usar barras normais (/)"
   copy_path_description: "Define o formato dos caminhos copiados por Copiar caminho (Ctrl+Shift+C). Aspas e barras invertidas seguem o Explorador de Arquivos."
@@ -2306,6 +2306,14 @@ copy_engine:
 search_view:
   title: "Resultados da busca em %{folder}"
   truncated: "Mostrando os primeiros %{count} resultados. Refine a busca para restringi-los."
+  scanning: "Buscando… %{count} arquivos verificados"
+  cancel: "Cancelar"
+  cancelled: "Busca cancelada; resultados parciais"
+  timed_out: "Tempo limite da busca; resultados parciais"
+  failed: "Falha na busca; resultados parciais"
+  incomplete: "%{count} arquivos ou pastas ilegíveis ignorados"
+  no_matches: "Nenhum arquivo correspondente"
+  source_preview: "Linha %{line} · %{count} linhas correspondentes"
 cleanup:
   title: "Limpar arquivos"
   scanning: "Procurando arquivos que podem ser limpos…"

@@ -352,7 +352,9 @@ impl ImageViewerApp {
             is_computer_view: self.navigation_state.is_computer_view,
             is_recycle_bin_view: self.navigation_state.is_recycle_bin_view,
             global_search_active: self.global_search.active,
-            hover_preview: self.explorer_preferences.hover_preview,
+            content_preview: self.explorer_preferences.hover_preview
+                .then(|| self.subtree_search.content_runs.get(&self.generation).cloned())
+                .flatten(),
             texture_cache: &mut self.cache_manager.texture_cache,
             attempted_thumbnail_bucket: &self.cache_manager.attempted_thumbnail_bucket,
             loading_set: &mut self.cache_manager.loading_set,
@@ -389,9 +391,6 @@ impl ImageViewerApp {
             drag_hovered_item: &mut drag_hovered_item,
             rectangle_selection_state,
             rectangle_selection_frame: &mut rectangle_selection_frame,
-            live_file_size_cache: &mut self.live_file_size_cache,
-            live_file_size_loading: &mut self.live_file_size_loading,
-            live_file_size_req_sender: &self.live_file_size_req_sender,
             computer_local_indices: &self.navigation_state.computer_view_local_indices,
             computer_network_indices: &self.navigation_state.computer_view_network_indices,
             frame_time_peak_ms: self.frame_time_peak_ms,

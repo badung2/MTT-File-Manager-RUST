@@ -1,6 +1,7 @@
 //! Folder searches shown as "search results in <folder>" views.
 
 use rustc_hash::FxHashMap;
+use crate::infrastructure::windows::subtree_walk::ContentSearchRun;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
@@ -21,6 +22,7 @@ pub(crate) struct SubtreeSearch {
 
 pub(crate) struct SubtreeSearchState {
     pub searches: FxHashMap<u64, SubtreeSearch>,
+    pub content_runs: FxHashMap<usize, Arc<ContentSearchRun>>,
     pub next_id: u64,
     /// When and in which active folder-load generation the query is due.
     pub due: Option<(Instant, usize)>,
@@ -36,6 +38,7 @@ impl Default for SubtreeSearchState {
             .unwrap_or_default();
         Self {
             searches: FxHashMap::default(),
+            content_runs: FxHashMap::default(),
             next_id,
             due: None,
         }

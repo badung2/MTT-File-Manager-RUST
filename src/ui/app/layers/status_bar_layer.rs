@@ -215,6 +215,10 @@ pub(crate) fn render_status_bar_layer(app: &mut ImageViewerApp, root_ui: &mut eg
                     && app.item_drag_origin != crate::app::drag_drop_state::ItemDragOrigin::Shelf,
             };
             let search_truncated = app.search_view_truncated();
+            let content_search_message = app.content_search_message();
+            let content_search_running = app.content_search_run().is_some_and(|run| {
+                run.status() == crate::infrastructure::windows::subtree_walk::ContentSearchStatus::Scanning
+            });
             let (mut action, shelf_response) = render_status_bar(
                 &mut status_ui,
                 &mut app.svg_icon_manager,
@@ -227,6 +231,8 @@ pub(crate) fn render_status_bar_layer(app: &mut ImageViewerApp, root_ui: &mut eg
                 video_preview_active,
                 active_tag_filter_name.as_deref(),
                 search_truncated,
+                content_search_message.as_deref(),
+                content_search_running,
                 compact_status_layout,
                 &app.shortcuts,
             );
@@ -265,6 +271,9 @@ pub(crate) fn render_status_bar_layer(app: &mut ImageViewerApp, root_ui: &mut eg
                 StatusBarAction::BulkThumbnailScan => app.start_bulk_thumbnail_scan(),
                 StatusBarAction::ShowHiddenChanged => app.apply_show_hidden_change(),
                 StatusBarAction::ClearTagFilter => app.set_tag_filter(None),
+                StatusBarAction::CancelContentSearch => app.stop_content_search(
+                    crate::infrastructure::windows::subtree_walk::ContentSearchStatus::Cancelled,
+                ),
                 StatusBarAction::SelectAll => {
                     app.select_all_current_items();
                 }

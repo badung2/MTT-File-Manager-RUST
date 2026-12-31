@@ -91,6 +91,22 @@ impl ImageViewerApp {
         ));
     }
 
+    fn check_content_search_timeout(&mut self, ctx: &egui::Context) -> bool {
+        let Some(run) = self.content_search_run() else {
+            return false;
+        };
+        if self.is_loading_folder && run.status() == crate::infrastructure::windows::subtree_walk::ContentSearchStatus::Scanning {
+            if run.stalled() {
+                self.stop_content_search(crate::infrastructure::windows::subtree_walk::ContentSearchStatus::TimedOut);
+            } else {
+                // The scan may be busy with no matches. Update the count and
+                // provide a timeout even without any batch notifications.
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
+        true
+    }
+
     pub(super) fn check_stream_timeouts(
         &mut self,
         ctx: &egui::Context,
@@ -102,19 +118,26 @@ impl ImageViewerApp {
             .as_ref()
             .filter(|_| self.dual_panel_enabled);
         retain_live(ctx, self.generation, inactive.map(|p| p.generation));
-        let active_stalled = stalled(
+        let inactive_stalled = inactive
+            .is_some_and(|p| stalled(p.is_loading_folder, p.loading_started_at, now, backlog));
+        let check_inactive = inactive_stalled || inactive.is_some_and(|p| {
+            p.is_loading_folder && self.subtree_search.content_runs.contains_key(&p.generation)
+        });
+        let active_stalled = !self.check_content_search_timeout(ctx) && stalled(
             self.is_loading_folder,
             self.loading_started_at,
             now,
             backlog,
         );
-        let inactive_stalled = inactive
-            .is_some_and(|p| stalled(p.is_loading_folder, p.loading_started_at, now, backlog));
         if active_stalled {
             self.pause_stalled_stream(ctx);
         }
-        if inactive_stalled {
-            self.with_inactive_panel(|app| app.pause_stalled_stream(ctx));
+        if check_inactive {
+            self.with_inactive_panel(|app| {
+                if !app.check_content_search_timeout(ctx) && inactive_stalled {
+                    app.pause_stalled_stream(ctx);
+                }
+            });
         }
         if active_stalled || inactive_stalled {
             self.maybe_clear_pending_deletions();

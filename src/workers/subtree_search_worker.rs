@@ -20,7 +20,9 @@ use rayon::prelude::*;
 use crate::domain::file_entry::FileEntry;
 use crate::infrastructure::global_search::{subtree_search, SearchPage};
 use crate::infrastructure::windows::file_entry_probe::probe_file_entry;
-use crate::infrastructure::windows::subtree_walk::{walk_content_subtree, walk_subtree, WalkEnd};
+use crate::infrastructure::windows::subtree_walk::{
+    walk_content_subtree, walk_subtree, ContentSearchRun, ContentSearchStatus, WalkEnd,
+};
 use crate::workers::global_search_worker::{FolderSearchRequest, GlobalSearchRequest};
 
 /// Most results one folder search shows.
@@ -38,7 +40,7 @@ pub struct SubtreeSearchJob {
     pub generation: usize,
     pub base: PathBuf,
     pub query: String,
-    pub search_contents: bool,
+    pub content_run: Option<Arc<ContentSearchRun>>,
     pub show_hidden: bool,
     /// The panel's folder-load generation; the search stops once it moves on.
     pub generation_tracker: Arc<AtomicUsize>,
@@ -60,16 +62,26 @@ enum IndexEnd {
 }
 
 pub fn spawn(job: SubtreeSearchJob) {
+    let failure_run = job.content_run.clone();
+    let sender = job.sender.clone();
+    let ui_ctx = job.ui_ctx.clone();
+    let generation = job.generation;
     let spawned = std::thread::Builder::new()
         .name("subtree-search".into())
         .spawn(move || run(job));
     if let Err(error) = spawned {
         log::error!("[SUBTREE_SEARCH] Failed to start the search thread: {error}");
+        if let Some(run) = failure_run {
+            run.finish(ContentSearchStatus::Failed);
+        }
+        let _ = sender.send((generation, Vec::new()));
+        ui_ctx.request_repaint();
     }
 }
 
 fn run(job: SubtreeSearchJob) {
-    let cancelled = || job.generation_tracker.load(Ordering::Relaxed) != job.generation;
+    let cancelled = || job.generation_tracker.load(Ordering::Relaxed) != job.generation
+        || job.content_run.as_ref().is_some_and(|run| run.stopped());
     let send = |entries: Vec<FileEntry>| {
         if !entries.is_empty() && !cancelled() {
             let _ = job.sender.send((job.generation, entries));
@@ -78,7 +90,7 @@ fn run(job: SubtreeSearchJob) {
     };
 
     let mut index_end = IndexEnd::Unavailable;
-    if job.search_contents {
+    if let Some(run) = &job.content_run {
         // The elevated service indexes names only; file content is read under
         // this unelevated app's own permissions.
         let end = walk_content_subtree(
@@ -87,11 +99,20 @@ fn run(job: SubtreeSearchJob) {
             job.show_hidden,
             SUBTREE_SEARCH_LIMIT,
             cancelled,
+            run,
             send,
         );
-        job.truncated.store(end == WalkEnd::Truncated, Ordering::Relaxed);
-        let _ = job.sender.send((job.generation, Vec::new()));
-        job.ui_ctx.request_repaint();
+        let status = match end {
+            WalkEnd::Complete => ContentSearchStatus::Complete,
+            WalkEnd::Truncated => ContentSearchStatus::Truncated,
+            WalkEnd::Cancelled => ContentSearchStatus::Cancelled,
+            WalkEnd::Failed => ContentSearchStatus::Failed,
+        };
+        if run.finish(status) {
+            job.truncated.store(end == WalkEnd::Truncated, Ordering::Relaxed);
+            let _ = job.sender.send((job.generation, Vec::new()));
+            job.ui_ctx.request_repaint();
+        }
         return;
     }
     if !is_remote(&job.base) {

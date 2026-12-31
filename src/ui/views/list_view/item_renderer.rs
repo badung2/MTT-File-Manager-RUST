@@ -101,6 +101,16 @@ pub(super) fn render_list_item(
     ui.push_id(i, |ui| {
         let opacity = if item.is_hidden { 0.5 } else { 1.0 };
         let response = ui.interact(rect, ui.id().with(i), Sense::click_and_drag());
+        // A painter-drawn row still needs its real name in the accessibility tree.
+        response.widget_info(|| egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            crate::ui::views::common::effective_item_selection(
+                ctx.multi_selection.contains(&item.path),
+                ctx.rectangle_selection_state.map(|state| state.preview_contains(i)),
+            ),
+            item.name.as_str(),
+        ));
         crate::ui::new_tab_request::item_middle_click(&response, item, ctx.is_recycle_bin_view);
         if response.clicked() {
             *clicked_item = Some(i);
@@ -230,19 +240,15 @@ pub(super) fn render_list_item(
             crate::ui::theme::secondary_text_color(ui.ctx())
         }
         .gamma_multiply(opacity);
-        let icon = super::name_cell::render(
+        super::name_cell::render(
             ui, i, item, rect, col_widths, ctx, ops, &response, text_color, opacity,
         );
-        // The card is drawn on the tooltip layer; it runs after the row so it
-        // can reuse the icon the row just drew.
         if !ctx.is_item_dragging && !rectangle_active {
             super::item_renderer_details::render_item_tooltip(
                 ui,
                 &response,
                 item,
                 ctx,
-                ctx.is_recycle_bin_view,
-                icon.as_ref(),
             );
         }
         if !ctx.compact {

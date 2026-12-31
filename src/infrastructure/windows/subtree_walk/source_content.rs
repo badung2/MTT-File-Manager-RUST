@@ -1,7 +1,8 @@
 //! Match filenames or literal text in ordinary source/config/text files.
 //! Content is read by the UI process, never the privileged index service.
 
-use super::{visit_folder, WalkEnd, EMIT_BATCH};
+use super::{visit_folder, ContentSearchRun, SourcePreview, WalkEnd, EMIT_BATCH};
+use std::time::{Duration, Instant};
 use crate::domain::file_entry::FileEntry;
 use crate::infrastructure::onedrive;
 use crate::infrastructure::windows::shell_operations::{comparable_path, final_path_from_file};
@@ -35,6 +36,7 @@ pub(crate) fn walk_content_subtree(
     show_hidden: bool,
     limit: usize,
     is_cancelled: impl Fn() -> bool,
+    run: &ContentSearchRun,
     mut emit: impl FnMut(Vec<FileEntry>),
 ) -> WalkEnd {
     if is_cancelled() {
@@ -51,16 +53,19 @@ pub(crate) fn walk_content_subtree(
     let text_query = query.to_lowercase();
     let is_onedrive = onedrive::is_cloud_sync_path(root);
     // Check the actual open file is still below the resolved folder before
-    // reading bytes. A failed resolution permits filename matches only.
-    let resolved_prefix = root.canonicalize().ok().map(|path| {
-        let mut prefix = comparable_path(&path);
-        prefix.push('\\');
-        prefix
-    });
+    // reading bytes. If this fails, report an incomplete search rather
+    // than silently claiming there was no matching content.
+    let Ok(resolved_root) = root.canonicalize() else {
+        return WalkEnd::Failed;
+    };
+    let mut resolved_prefix = comparable_path(&resolved_root);
+    resolved_prefix.push('\\');
     let mut pending = vec![root.to_path_buf()];
     let mut batch = Vec::new();
     let mut found = 0;
     let mut end = WalkEnd::Complete;
+    let mut last_emit = Instant::now();
+    let flush_interval = Duration::from_millis(100);
     // Reuse one input buffer, growing only to the explicit maximum.
     let mut bytes = Vec::new();
 
@@ -69,10 +74,17 @@ pub(crate) fn walk_content_subtree(
             end = WalkEnd::Cancelled;
             break;
         }
-        visit_folder(&folder, is_onedrive, show_hidden, |entry, descend, attrs| {
+        run.heartbeat(false);
+        let enumerated = visit_folder(&folder, is_onedrive, show_hidden, |entry, descend, attrs| {
             if is_cancelled() {
                 end = WalkEnd::Cancelled;
                 return false;
+            }
+            run.heartbeat(false);
+            // Flush matches before the next blocking filesystem call.
+            if !batch.is_empty() && last_emit.elapsed() >= flush_interval {
+                emit(std::mem::take(&mut batch));
+                last_emit = Instant::now();
             }
             if let Some(child) = descend {
                 // Never traverse any reparse or recalled directory in this
@@ -86,22 +98,34 @@ pub(crate) fn walk_content_subtree(
             if attrs & DIRECTORY != 0 {
                 return true;
             }
-            let matches = name_query.matches(&entry.name)
-                || (attrs & CONTENT_SKIP_ATTRIBUTES == 0
-                    && entry.size <= MAX_CONTENT_BYTES
-                    && supported_text_name(&entry.path)
-                    && resolved_prefix.as_ref().is_some_and(|prefix| {
-                        file_contains(&entry.path, prefix, &text_query, &is_cancelled, &mut bytes)
-                    }));
+            let preview = if attrs & CONTENT_SKIP_ATTRIBUTES == 0
+                && entry.size <= MAX_CONTENT_BYTES && supported_text_name(&entry.path)
+            {
+                match file_preview(&entry.path, &resolved_prefix, &text_query, &is_cancelled, run, &mut bytes) {
+                    Ok(preview) => preview,
+                    Err(()) => {
+                        run.skip_unreadable();
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            run.heartbeat(true);
+            let matches = name_query.matches(&entry.name) || preview.is_some();
             if is_cancelled() {
                 end = WalkEnd::Cancelled;
                 return false;
             }
             if matches {
+                if let Some(preview) = preview {
+                    run.store_preview(&entry, preview);
+                }
                 batch.push(entry);
                 found += 1;
-                if batch.len() >= EMIT_BATCH {
+                if found <= 16 || batch.len() >= EMIT_BATCH || last_emit.elapsed() >= flush_interval {
                     emit(std::mem::take(&mut batch));
+                    last_emit = Instant::now();
                 }
                 if found >= limit {
                     end = WalkEnd::Truncated;
@@ -110,8 +134,19 @@ pub(crate) fn walk_content_subtree(
             }
             true
         });
+        if !enumerated {
+            if folder == root {
+                end = WalkEnd::Failed;
+            } else {
+                run.skip_unreadable();
+            }
+        }
         if end != WalkEnd::Complete {
             break;
+        }
+        if !batch.is_empty() && last_emit.elapsed() >= flush_interval {
+            emit(std::mem::take(&mut batch));
+            last_emit = Instant::now();
         }
     }
     if !batch.is_empty() && end != WalkEnd::Cancelled {
@@ -157,73 +192,75 @@ fn supported_text_name(path: &Path) -> bool {
     )
 }
 
-fn file_contains(
+fn file_preview(
     path: &Path,
     root_prefix: &str,
     lower_query: &str,
     cancelled: &impl Fn() -> bool,
+    run: &ContentSearchRun,
     bytes: &mut Vec<u8>,
-) -> bool {
+) -> Result<Option<SourcePreview>, ()> {
     if cancelled() {
-        return false;
+        return Ok(None);
     }
     let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
+        return Err(());
     };
     if !meta.is_file() || meta.file_attributes() & CONTENT_SKIP_ATTRIBUTES != 0
         || meta.len() > MAX_CONTENT_BYTES
     {
-        return false;
+        return Ok(None);
     }
     let Ok(mut file) = OpenOptions::new()
         .read(true)
         .custom_flags(OPEN_REPARSE_POINT | OPEN_NO_RECALL)
         .open(path)
     else {
-        return false;
+        return Err(());
     };
     let Ok(meta) = file.metadata() else {
-        return false;
+        return Err(());
     };
     if !meta.is_file() || meta.file_attributes() & CONTENT_SKIP_ATTRIBUTES != 0
         || meta.len() > MAX_CONTENT_BYTES
     {
-        return false;
+        return Ok(None);
     }
     // Don't read through a parent directory which was swapped for a junction
     // since enumeration. If Windows cannot resolve the handle, fail closed.
     let Ok(actual) = final_path_from_file(&file) else {
-        return false;
+        return Err(());
     };
     if !comparable_path(&actual).starts_with(root_prefix) {
-        return false;
+        return Ok(None);
     }
     bytes.clear();
     let mut chunk = [0u8; READ_CHUNK];
     loop {
         if cancelled() {
-            return false;
+            return Ok(None);
         }
         let Ok(count) = file.read(&mut chunk) else {
-            return false;
+            return Err(());
         };
         if count == 0 {
             break;
         }
         if bytes.len() as u64 + count as u64 > MAX_CONTENT_BYTES {
-            return false;
+            return Ok(None);
         }
         bytes.extend_from_slice(&chunk[..count]);
+        run.heartbeat(false);
     }
-    !cancelled() && content_contains(bytes, lower_query)
+    Ok(if cancelled() { None } else { content_preview(bytes, lower_query) })
 }
 
-fn content_contains(bytes: &[u8], lower_query: &str) -> bool {
+fn content_preview(bytes: &[u8], lower_query: &str) -> Option<SourcePreview> {
     if bytes.is_empty() || lower_query.is_empty() {
-        return false;
+        return None;
     }
     let Ok(text) = decode_text(bytes, false) else {
-        return false;
+        return None;
     };
     // A source extension is not proof of text. Reject unexpected control
     // data and malformed/replacement-heavy decodes across the entire file.
@@ -237,10 +274,10 @@ fn content_contains(bytes: &[u8], lower_query: &str) -> bool {
         invalid += usize::from(c == '\u{fffd}');
     }
     if controls > 4 || invalid > 4.max(chars / 100) {
-        return false;
+        return None;
     }
-    if text.text.to_lowercase().contains(lower_query) {
-        return true;
+    if let Some(preview) = SourcePreview::from_text(&text.text, lower_query) {
+        return Some(preview);
     }
     // The legacy viewer guesses encoding from the document as a whole.
     // Where a Korean search string is present, disambiguate valid CP949
@@ -252,15 +289,19 @@ fn content_contains(bytes: &[u8], lower_query: &str) -> bool {
         if let Some(korean) = encoding_rs::EUC_KR
             .decode_without_bom_handling_and_without_replacement(bytes)
         {
-            return korean.to_lowercase().contains(lower_query);
+            return SourcePreview::from_text(&korean, lower_query);
         }
     }
-    false
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn content_contains(bytes: &[u8], query: &str) -> bool {
+        content_preview(bytes, query).is_some()
+    }
 
     #[test]
     fn supported_source_extensions_exclude_binary_formats() {
@@ -310,6 +351,53 @@ mod tests {
     }
 
     #[test]
+    fn decoded_preview_uses_actual_matching_text_and_context() {
+        let source = "첫줄\n다음\n검색어 SELECT select\n끝";
+        let (cp949, _, errors) = encoding_rs::EUC_KR.encode(source);
+        assert!(!errors);
+        let preview = content_preview(&cp949, "검색어").unwrap();
+        assert_eq!(preview.match_line, 3);
+        assert_eq!(preview.lines[2].text, "검색어 SELECT select");
+        let utf16 = [0xff, 0xfe].into_iter().chain(source.encode_utf16().flat_map(u16::to_le_bytes)).collect::<Vec<_>>();
+        let preview = content_preview(&utf16, "select").unwrap();
+        assert_eq!(preview.match_line, 3);
+        assert_eq!(preview.lines[2].highlights.len(), 2);
+    }
+
+    #[test]
+    fn first_hit_is_emitted_and_previews_are_path_and_version_specific() {
+        use crate::domain::file_entry::FileVersion;
+        let root = tempfile::tempdir().unwrap();
+        for (folder, line) in [("one", "needle first"), ("two", "needle second")] {
+            std::fs::create_dir(root.path().join(folder)).unwrap();
+            std::fs::write(root.path().join(folder).join("same.asp"), line).unwrap();
+        }
+        let run = ContentSearchRun::new(1);
+        let mut batch_lengths = Vec::new();
+        let mut emitted = Vec::new();
+        let end = walk_content_subtree(root.path(), "needle", true, 10, || false, &run, |batch| {
+            batch_lengths.push(batch.len());
+            for file in batch {
+                let preview = run.preview(&file.path, FileVersion::from(&file)).unwrap().unwrap();
+                emitted.push(preview.lines[0].text.clone());
+            }
+        });
+        assert_eq!(end, WalkEnd::Complete);
+        assert_eq!(batch_lengths.first(), Some(&1));
+        emitted.sort();
+        assert_eq!(emitted, ["needle first", "needle second"]);
+        assert_eq!(run.scanned(), 2);
+        assert!(ContentSearchRun::new(2).preview(&root.path().join("one/same.asp"), FileVersion::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn missing_root_is_failed_not_an_empty_success() {
+        let root = tempfile::tempdir().unwrap();
+        let run = ContentSearchRun::new(1);
+        assert_eq!(walk_content_subtree(&root.path().join("missing"), "needle", true, 10, || false, &run, |_| {}), WalkEnd::Failed);
+    }
+
+    #[test]
     fn actual_recursive_or_search_and_limit() {
         let root = tempfile::tempdir().unwrap();
         let nested = root.path().join("query-directory");
@@ -326,17 +414,17 @@ mod tests {
         big.set_len(MAX_CONTENT_BYTES + 1).unwrap();
         drop(big);
         let mut hits = Vec::new();
-        let end = walk_content_subtree(root.path(), "query", true, 10, || false,
+        let end = walk_content_subtree(root.path(), "query", true, 10, || false, &ContentSearchRun::new(1),
             |batch| hits.extend(batch.into_iter().map(|file| file.name)));
         hits.sort();
         assert_eq!(hits, ["legacy.asp", "module.php", "query-both.txt", "query-name.bin"]);
         assert_eq!(end, WalkEnd::Complete);
         let mut count = 0;
-        let end = walk_content_subtree(root.path(), "query", true, 1, || false,
+        let end = walk_content_subtree(root.path(), "query", true, 1, || false, &ContentSearchRun::new(1),
             |batch| count += batch.len());
         assert_eq!(end, WalkEnd::Truncated);
         assert_eq!(count, 1);
-        let end = walk_content_subtree(root.path(), "query", true, 10, || true,
+        let end = walk_content_subtree(root.path(), "query", true, 10, || true, &ContentSearchRun::new(1),
             |_| panic!("cancelled search emitted results"));
         assert_eq!(end, WalkEnd::Cancelled);
     }
