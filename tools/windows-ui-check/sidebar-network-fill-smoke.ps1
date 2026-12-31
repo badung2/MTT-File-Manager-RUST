@@ -114,15 +114,26 @@ public static class SidebarFillProbe {
         }while(DateTime.UtcNow<deadline);
         throw new InvalidOperationException("Unsafe/obscured pointer parking point: "+last);
     }
+    private static void AssertScreenPointer(IntPtr hwnd,int x,int y) {
+        Point actual;
+        if(!GetCursorPos(out actual) || actual.X!=x || actual.Y!=y ||
+            GetForegroundWindow()!=hwnd || !OwnPoint(hwnd,x,y))
+            throw new InvalidOperationException("Physical pointer no longer at verified app point");
+    }
+    public static void AssertPointer(IntPtr hwnd,int x,int y) {
+        Rect r=Client(hwnd);AssertScreenPointer(hwnd,x+r.Left,y+r.Top);
+    }
     public static void Hover(IntPtr hwnd,int x,int y) {
         Rect r=Client(hwnd);x+=r.Left;y+=r.Top;
         if(GetForegroundWindow()!=hwnd || !OwnPoint(hwnd,x,y))throw new InvalidOperationException("Unsafe/obscured hover point");
-        SetCursorPos(x,y);
+        if(!SetCursorPos(x,y))throw new InvalidOperationException("Physical hover movement failed");
+        AssertScreenPointer(hwnd,x,y);
     }
     public static void Click(IntPtr hwnd,int x,int y) {
         Rect r=Client(hwnd);x+=r.Left;y+=r.Top;
         if(GetForegroundWindow()!=hwnd || !OwnPoint(hwnd,x,y))throw new InvalidOperationException("Unsafe/obscured click point");
-        SetCursorPos(x,y);Thread.Sleep(160);
+        if(!SetCursorPos(x,y))throw new InvalidOperationException("Physical click movement failed");
+        Thread.Sleep(160);AssertScreenPointer(hwnd,x,y);
         mouse_event(2,0,0,0,UIntPtr.Zero);Thread.Sleep(90);mouse_event(4,0,0,0,UIntPtr.Zero);Thread.Sleep(180);Park(hwnd);
     }
     public static void Wheel(IntPtr hwnd,int x,int y,int delta){
@@ -321,6 +332,43 @@ function Get-ChildBands([int]$from){
     try{@([SidebarFillProbe]::Bands($bmp,$false,$from,$bmp.Height-22))}
     finally{$bmp.Dispose()}
 }
+# Wheel interpolation and the sidebar's hover/scrollbar viewport can shift
+# the tail after parking outside the sidebar. Keep the real pointer inside
+# the target row and require consecutive identical live glyph-band geometry
+# before clicking the last child or the following remote root.
+function Wait-StableTailPoint([bool]$secondRoot){
+    $deadline=[DateTime]::UtcNow.AddSeconds(12)
+    $lastSignature=$null;$stable=0
+    do{
+        $before=@(Get-ChildBands 130)
+        if($before.Count -ge 1){
+            $r=[SidebarFillProbe]::Client($hwnd)
+            $height=$r.Bottom-$r.Top
+            $point=[int]$before[-1].Center
+            if($secondRoot){$point+=31}
+            if($point -ge 130 -and $point -lt $height-22){
+                [SidebarFillProbe]::Hover($hwnd,100,$point)
+                Start-Sleep -Milliseconds 300
+                $after=@(Get-ChildBands 130)
+                [SidebarFillProbe]::AssertPointer($hwnd,100,$point)
+                $beforeSignature=($before | ForEach-Object { '{0}:{1}' -f $_.Top,$_.Bottom }) -join ','
+                $afterSignature=($after | ForEach-Object { '{0}:{1}' -f $_.Top,$_.Bottom }) -join ','
+                if($after.Count -eq $before.Count -and $beforeSignature -eq $afterSignature){
+                    if($afterSignature -eq $lastSignature){$stable++}
+                    else{$lastSignature=$afterSignature;$stable=1}
+                    if($stable -ge 4){
+                        Write-Host "Stable physical sidebar tail: secondRoot=$secondRoot, visibleRows=$($after.Count), childCenter=$($after[-1].Center), clickY=$point"
+                        return $point
+                    }
+                    continue
+                }
+            }
+        }
+        $lastSignature=$null;$stable=0
+        Start-Sleep -Milliseconds 250
+    }while([DateTime]::UtcNow -lt $deadline)
+    throw 'Actual sidebar tail did not settle at a visible click point.'
+}
 function Wait-Expansion([string]$phase,[bool]$expanded){
     $until=[DateTime]::UtcNow.AddSeconds(16)
     do{
@@ -449,7 +497,10 @@ with sqlite3.connect(p) as db:
     Save-Shot '07-scrolled-bottom'
     $children=@(Get-ChildBands 130)
     if($children.Count -lt 3){throw 'Could not observe real scrolled folder icon rows.'}
-    [SidebarFillProbe]::Click($hwnd,100,[int]$children[-1].Center)
+    $childY=Wait-StableTailPoint $false
+    Save-Shot '07-stable-hover-before-last-child'
+    [SidebarFillProbe]::AssertPointer($hwnd,100,$childY)
+    [SidebarFillProbe]::Click($hwnd,100,$childY)
     $null=Wait-File 'ChildProof-19.txt'
     $proof.LastChildNavigation=$true
     Save-Shot '08-real-last-child-navigation'
@@ -457,8 +508,9 @@ with sqlite3.connect(p) as db:
     # physical row click by the unique actual file in the second share.
     $children=@(Get-ChildBands 130)
     if($children.Count -lt 1){throw 'Expected the last child still visible.'}
-    $zY=[int]($children[-1].Center+31)
-    if($zY -ge $clientHeight-22){throw 'Second remote root is not visible after scrolling to bottom.'}
+    $zY=Wait-StableTailPoint $true
+    Save-Shot '08-stable-hover-before-second-drive'
+    [SidebarFillProbe]::AssertPointer($hwnd,100,$zY)
     [SidebarFillProbe]::Click($hwnd,100,$zY)
     $null=Wait-File 'ProofOnZ.txt'
     $proof.SecondDriveNavigation=$true
