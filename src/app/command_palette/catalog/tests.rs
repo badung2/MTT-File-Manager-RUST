@@ -108,6 +108,12 @@ fn every_variant_is_declared_in_exactly_one_category() {
         assert!(is_listed(command));
         let _ = (command.label_key(), command.category_key());
     }
+    assert_eq!(
+        COMMANDS
+            .iter()
+            .any(|command| command.label_key() == "command_palette.check_updates"),
+        cfg!(feature = "online-updates")
+    );
 }
 
 #[test]

@@ -1,7 +1,11 @@
-# Browser-based application updates
+# Upstream browser-based application updates
 
-The standard edition keeps update checks and release notes without installer
-downloads, automatic installation, or a separate update executable.
+BD Explorer's standard and no-update distribution builds omit the entire
+`online-updates` feature. The existing preference is not read or deleted.
+The settings section, search result, notification, download link, and network
+check are absent. The following describes the retained upstream implementation
+only, when a developer explicitly enables `online-updates` outside distribution
+builds.
 
 ## Release requirements
 
@@ -34,8 +38,8 @@ installation is left untouched and is not invoked.
 
 ## Manual Windows validation
 
-1. Run the standard edition and confirm **Settings > About** shows startup checks
-   and manual checks, without an automatic-install toggle.
+1. Run an explicitly enabled upstream development build and confirm
+   **Settings > About** shows startup/manual checks without automatic install.
 2. Check against a newer normal release. Confirm the notes and version appear;
    no browser opens automatically.
 3. Click **Download update**. Confirm the browser opens the matching official
@@ -45,7 +49,9 @@ installation is left untouched and is not invoked.
 5. Confirm startup-check preferences persist across restarts. A previously saved
    automatic-install setting must not cause a download or installation.
 6. Confirm network errors leave the UI responsive and permit a later retry.
-7. Test the no-update edition and confirm all update controls are absent.
+7. Test both BD Explorer distribution editions with a previously saved
+   `updates_check_on_startup=true`: all update controls and the network
+   client are absent, and the saved preference remains untouched.
 
 Use `installer/tests/test_update_variants.ps1` to validate packaging without
 installing MTT. Scan the exact final installer and record its hash;

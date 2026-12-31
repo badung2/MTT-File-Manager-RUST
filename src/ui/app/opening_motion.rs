@@ -20,8 +20,8 @@ pub(crate) fn start_if_allowed(app: &ImageViewerApp, hwnd: HWND) -> bool {
     root_eligible(app) && opening_motion::start(hwnd)
 }
 
-/// Rapid entry into a separate native surface during the 120 ms effect should
-/// restore full opacity before that surface becomes visible. No normal-frame
+/// Rapid entry into a separate native surface during the 180 ms effect should
+/// restore full scale and opacity before that surface becomes visible. No normal-frame
 /// enumeration or compositor calls once the short opening effect has ended.
 pub(crate) fn finish_before_independent_surface(app: &ImageViewerApp) {
     if let Some(hwnd) = app.native_hwnd.filter(|hwnd| opening_motion::active(*hwnd)) {

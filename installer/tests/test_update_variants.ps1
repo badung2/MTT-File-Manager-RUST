@@ -8,6 +8,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $installerRoot = Split-Path -Parent $PSScriptRoot
 $repoRoot = Split-Path -Parent $installerRoot
+. (Join-Path $installerRoot 'assert-no-upstream-updates.ps1')
 if (-not $CompilerPath) {
     $fromPath = Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue
     $CompilerPath = @(
@@ -24,7 +25,7 @@ $WorkDirectory = (New-Item -ItemType Directory -Path $WorkDirectory).FullName
 function Invoke-CompileCase([string]$Name, [string[]]$Defines, [string]$ExpectedSuffix) {
     # ISCC still removes an existing installer from OutputDir with /O-.
     # Keep both the real script and the filename probe inside the fixture.
-    $arguments = @('/O-', "/O$WorkDirectory", "/DBuildOutputDir=$WorkDirectory") + $Defines
+    $arguments = @('/O-', "/O$WorkDirectory", "/DBuildOutputDir=$WorkDirectory", "/DArgusBundleDir=$WorkDirectory") + $Defines
     $previousPreference = $ErrorActionPreference
     try {
         # Windows PowerShell wraps expected native stderr as ErrorRecords.
@@ -65,9 +66,29 @@ Uninstallable=no
 
 try {
     # Inno Setup validates these file inputs but output/installation is disabled.
-    foreach ($name in @('mtt-file-manager.exe', 'mtt-search-service.exe', 'pdfium.dll')) {
+    foreach ($name in @('mtt-file-manager.exe', 'mtt-search-service.exe', 'pdfium.dll',
+        'Argus.exe', 'Argus-0.10.1-source.zip', 'Argus-bundle.json', 'LICENSE.txt', 'THIRD-PARTY-NOTICES.txt')) {
         Set-Content -LiteralPath (Join-Path $WorkDirectory $name) -Value 'fixture'
     }
+    # Packaging an old release must fail even when the fixed endpoint spans reads.
+    Assert-BdNoUpstreamUpdateClient (Join-Path $WorkDirectory 'mtt-file-manager.exe')
+    $endpointFixture = Join-Path $WorkDirectory 'endpoint-test.exe'
+    foreach ($needle in @('https://api.github.com/repos/MTTamurex/MTT-File-Manager-RUST/releases/latest','https://github.com/MTTamurex/MTT-File-Manager-RUST/releases/tag/')) {
+        $payload = [IO.File]::Create($endpointFixture)
+        try {
+            $payload.Position = 1MB - 5
+            $bytes = [Text.Encoding]::ASCII.GetBytes($needle)
+            $payload.Write($bytes,0,$bytes.Length)
+        } finally { $payload.Dispose() }
+        $rejected = $false
+        try { Assert-BdNoUpstreamUpdateClient $endpointFixture }
+        catch {
+            if ($_.Exception.Message -notlike 'BD Explorer package contains an upstream update endpoint*') { throw }
+            $rejected = $true
+        }
+        if (-not $rejected) { throw 'Old update-enabled executable was not rejected.' }
+    }
+    Write-Output 'Exact upstream endpoint guard passed absent and split-read tests.'
     Copy-Item -LiteralPath (Join-Path $installerRoot 'search_service_guard.ps1') -Destination $WorkDirectory
     Invoke-CompileCase 'No-update installer excludes a missing helper' @('/DNoOnlineUpdates=1') '-no-update'
     Invoke-CompileCase 'Standard installer excludes a missing helper and keeps its asset name' @() ''
@@ -88,7 +109,8 @@ try {
         $json = cargo metadata --format-version 1 --no-deps --locked
         if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed.' }
         $package = ($json | ConvertFrom-Json).packages | Where-Object name -eq 'mtt-file-manager'
-        if ($package.features.default -notcontains 'online-updates') { throw 'Standard build must enable online-updates.' }
+        if ($package.features.default -contains 'online-updates') { throw 'BD Explorer must not enable upstream update checks.' }
+        if ($package.features.default -notcontains 'notify-watcher') { throw 'Standard build must preserve filesystem watching.' }
         $helper = $package.targets | Where-Object name -eq 'mtt-updater'
         if ($helper) { throw 'The browser-update build must not define an updater binary.' }
         foreach ($name in @('reqwest', 'semver')) {
@@ -101,16 +123,19 @@ try {
             $markdown.features -contains 'load-images' -or $markdown.features -contains 'fetch') {
             throw 'Both editions must keep Markdown rendering without external image or HTTP loaders.'
         }
-        Write-Output 'Cargo feature and browser-only update configuration passed.'
+        Write-Output 'Cargo feature and BD Explorer update-free configuration passed.'
 
-        $tree = cargo tree -p mtt-file-manager --depth 1 --prefix none --edges normal --locked --no-default-features --features notify-watcher
-        if ($LASTEXITCODE -ne 0) { throw 'No-update dependency resolution failed.' }
-        if ($tree -match '^(reqwest|semver) v') {
-            throw 'No-update build still enables an update-only direct dependency.'
+        foreach ($flags in @(@{Name='Standard';Args=@('--features','argus-experiment')}, @{Name='NoUpdate';Args=@('--no-default-features','--features','notify-watcher,argus-experiment')})) {
+            $featureArgs = $flags.Args
+            $tree = cargo tree -p mtt-file-manager --depth 1 --prefix none --edges normal --locked @featureArgs
+            if ($LASTEXITCODE -ne 0) { throw "$($flags.Name) dependency resolution failed." }
+            if ($tree -match '^(reqwest|semver) v') {
+                throw "$($flags.Name) build still enables an update-only direct dependency."
+            }
+            if (-not ($tree -match '^egui_commonmark v')) { throw "$($flags.Name) build must retain Markdown rendering." }
+            if (-not ($tree -match '^notify v')) { throw "$($flags.Name) build must retain filesystem watching." }
+            Write-Output "$($flags.Name) no-update dependency selection passed."
         }
-        if (-not ($tree -match '^egui_commonmark v')) { throw 'No-update build must retain Markdown rendering.' }
-        if (-not ($tree -match '^notify v')) { throw 'No-update build must retain filesystem watching.' }
-        Write-Output 'No-update dependency selection passed.'
     } finally {
         Pop-Location
     }

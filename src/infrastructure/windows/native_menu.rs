@@ -108,6 +108,7 @@ const KNOWN_VERBS: &[&str] = &[
     "opennew",
     "opencontaining",
     "pintohome",
+    "unpinfromhome",
     "rversions",
     "copyaspath",
     "link",
@@ -765,6 +766,9 @@ mod tests {
     #[test]
     fn folder_with_selection_replaces_only_the_equivalent_shell_action() {
         assert!(is_known_verb("TeraCopy.Folder"));
+        assert!(is_known_verb("PINTOHOME"));
+        assert!(is_known_verb("UnpinFromHome"));
+        assert!(!is_known_verb("pintostart"));
         assert!(is_known_verb("newFolderWithSelection"));
         assert!(is_filtered_shell_text("New folder with selection…\tCtrl+F"));
         assert!(is_filtered_shell_text("Nova pasta com a seleção"));

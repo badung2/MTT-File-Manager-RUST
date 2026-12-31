@@ -6,7 +6,7 @@ use crate::application::context_menu::{
 };
 use crate::infrastructure::windows::{
     is_drive_root_path, native_menu::selection_has_single_parent,
-    shell_operations::{show_shell_context_menu, AppMenuVerb, PopupOutcome, PopupTarget},
+    shell_operations::{show_shell_context_menu, AppMenuVerb, FavoriteMenuCommand, PopupOutcome, PopupTarget},
 };
 use eframe::egui;
 use rust_i18n::t;
@@ -148,7 +148,6 @@ fn try_popup(
                 .is_some_and(crate::domain::file_entry::is_archive_extension) =>
         {
             app.quick_access_context_item(paths, state.item_index)
-                .map(|item| (item.id, format!("{} (BD Explorer)", item.text)))
         }
         _ => None,
     };
@@ -157,7 +156,11 @@ fn try_popup(
         target,
         screen,
         allow_rename,
-        favorite.as_ref().map(|(id, label)| (*id, label.as_str())),
+        favorite.as_ref().map(|item| FavoriteMenuCommand {
+            command: item.id,
+            label: &item.text,
+            remove: item.id == -61,
+        }),
         |verb| {
             // Native file Open honors Windows associations, including on multiple
             // selected files. A single folder should open in this MTT pane.

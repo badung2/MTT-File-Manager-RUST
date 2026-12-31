@@ -4,15 +4,22 @@
 //! resident root only until its real queued rendering and DWM work completes.
 
 use windows::core::BOOL;
-use std::{cell::RefCell, sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering}}, time::{Duration, Instant}};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use std::{cell::{Cell, RefCell}, sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering}}, time::{Duration, Instant}};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetClientRect, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, KillTimer, PostMessageW, SetForegroundWindow, SetTimer, WM_APP,
+    EnumChildWindows, EnumWindows, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, KillTimer, PostMessageW, SetForegroundWindow, SetTimer, WM_APP,
     SystemParametersInfoW, ANIMATIONINFO, GW_OWNER, GWL_EXSTYLE,
     SPI_GETANIMATION, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_NOREDIRECTIONBITMAP, GetWindowRect, SWP_NOSIZE, WINDOWPOS,
+    WM_MOUSEMOVE, WM_NCMOUSEMOVE, WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_XBUTTONDOWN, WM_LBUTTONDBLCLK, WM_RBUTTONDBLCLK, WM_MBUTTONDBLCLK, WM_XBUTTONDBLCLK,
+    WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_NCMBUTTONDOWN, WM_NCXBUTTONDOWN,
+    WM_NCLBUTTONDBLCLK, WM_NCRBUTTONDBLCLK, WM_NCMBUTTONDBLCLK, WM_NCXBUTTONDBLCLK,
+    WM_MOUSEWHEEL, WM_MOUSEHWHEEL, WM_KEYDOWN, WM_SYSKEYDOWN, WM_POINTERDOWN,
+    WM_POINTERWHEEL, WM_POINTERHWHEEL, WM_ENTERSIZEMOVE, WM_DPICHANGED,
+    WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WM_SIZE, WM_SETTINGCHANGE,
 };
 
 pub(crate) fn system_animation_enabled() -> bool {
@@ -69,10 +76,80 @@ pub(crate) fn independent_surface_visible(owner: HWND) -> bool {
     state.visible
 }
 
+fn client_size(hwnd: HWND) -> Option<[u32; 2]> {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut client) }.ok()?;
+    let width = client.right - client.left;
+    let height = client.bottom - client.top;
+    (width > 0 && height > 0).then_some([width as u32, height as u32])
+}
+
+fn cursor_position() -> Option<(i32, i32)> {
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point) }.is_ok().then_some((point.x, point.y))
+}
+
+#[derive(Clone, Copy)]
+struct VisualMotion { hwnd: HWND, client: [u32; 2], cursor: Option<(i32, i32)>, started: Instant }
+thread_local! {
+    static VISUAL_MOTION: Cell<Option<VisualMotion>> = const { Cell::new(None) };
+}
+
 pub(crate) fn start(hwnd: HWND) -> bool {
-    supports(hwnd) && system_animation_enabled()
-        && !independent_surface_visible(hwnd)
-        && eframe::wgpu::hal::dx12::animate_opening_for_window(hwnd.0 as isize)
+    if !supports(hwnd) || !system_animation_enabled() || independent_surface_visible(hwnd) { return false; }
+    let Some(client) = client_size(hwnd) else { return false; };
+    let cursor = cursor_position();
+    if !eframe::wgpu::hal::dx12::animate_opening_for_window(hwnd.0 as isize, client) { return false; }
+    VISUAL_MOTION.set(Some(VisualMotion { hwnd, client, cursor, started: Instant::now() }));
+    true
+}
+
+fn finish_visual(hwnd: HWND) {
+    if VISUAL_MOTION.get().is_some_and(|motion| motion.hwnd == hwnd) { VISUAL_MOTION.set(None); }
+    eframe::wgpu::hal::dx12::finish_opening_for_window(hwnd.0 as isize);
+}
+
+// Hit testing remains at final Win32 geometry. End the decorative scale
+// before forwarding the first actual input or resizing a moving root. Do not
+// cancel a still-cloaked GPU readiness gate or a synthetic same-point move.
+pub(crate) fn observe_visual_input(hwnd: HWND, msg: u32, lparam: LPARAM) {
+    let Some(motion) = VISUAL_MOTION.get().filter(|motion| motion.hwnd == hwnd) else { return; };
+    if !eframe::wgpu::hal::dx12::opening_animation_active(hwnd.0 as isize) {
+        VISUAL_MOTION.set(None);
+        return;
+    }
+    let cancel = match msg {
+        WM_MOUSEMOVE | WM_NCMOUSEMOVE => {
+            match (motion.cursor, cursor_position()) {
+                (Some(old), Some(now)) => old != now,
+                _ => true, // An unavailable pointer position must not leave a moving hit target.
+            }
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN |
+        WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_XBUTTONDBLCLK |
+        WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN | WM_NCXBUTTONDOWN |
+        WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDBLCLK | WM_NCMBUTTONDBLCLK | WM_NCXBUTTONDBLCLK |
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_KEYDOWN | WM_SYSKEYDOWN |
+        WM_POINTERDOWN | WM_POINTERWHEEL | WM_POINTERHWHEEL |
+        WM_ENTERSIZEMOVE | WM_DPICHANGED | WM_SYSCOMMAND => true,
+        WM_SIZE => client_size(hwnd) != Some(motion.client),
+        WM_SETTINGCHANGE => !system_animation_enabled(),
+        WM_WINDOWPOSCHANGING if lparam.0 != 0 => {
+            let proposed = unsafe { &*(lparam.0 as *const WINDOWPOS) };
+            if proposed.flags.contains(SWP_NOSIZE) { false } else {
+                let mut current = RECT::default();
+                unsafe { GetWindowRect(hwnd, &mut current) }.is_err()
+                    || (proposed.cx != current.right - current.left || proposed.cy != current.bottom - current.top)
+            }
+        }
+        _ => false,
+    };
+    if cancel {
+        let age = motion.started.elapsed().as_millis();
+        finish_visual(hwnd);
+        log::info!("[OPENING] visual motion input cancelled hwnd={} msg=0x{:X} age_ms={age}",
+            hwnd.0 as isize, msg);
+    }
 }
 
 pub(crate) fn active(hwnd: HWND) -> bool {
@@ -82,7 +159,7 @@ pub(crate) fn active(hwnd: HWND) -> bool {
 
 pub(crate) fn finish(hwnd: HWND) {
     if let Some(pending) = take_pending(hwnd) { release_cloak(&pending); }
-    eframe::wgpu::hal::dx12::finish_opening_for_window(hwnd.0 as isize);
+    finish_visual(hwnd);
 }
 
 /// Posted by the native completion waiter, processed by the exact root HWND.
@@ -204,15 +281,11 @@ pub(crate) fn arm_resident(hwnd: HWND) -> bool {
 }
 
 fn at_final_client(target: HiddenTarget, presented: [u32; 2]) -> bool {
-    let mut client = RECT::default();
-    unsafe {
+    (unsafe {
         IsWindowVisible(target.hwnd).as_bool()
             && !IsIconic(target.hwnd).as_bool()
             && (!target.expect_maximized || IsZoomed(target.hwnd).as_bool())
-            && GetClientRect(target.hwnd, &mut client).is_ok()
-            && client.right > client.left && client.bottom > client.top
-            && presented == [(client.right - client.left) as u32, (client.bottom - client.top) as u32]
-    }
+    }) && client_size(target.hwnd) == Some(presented)
 }
 
 fn publish_completion(hwnd: isize, generation: usize, status: &AtomicU8, result: u8) {
@@ -306,9 +379,10 @@ pub(crate) fn handle_ready(hwnd: HWND, generation: usize) {
     // and only if system motion and the independent-surface guards allow it.
     let started = ready && start(hwnd);
     let released = release_cloak(&pending);
-    if !released { eframe::wgpu::hal::dx12::finish_opening_for_window(hwnd.0 as isize); }
-    log::info!("[OPENING] resident compositor_motion={} completed={ready} uncloak={released} ready_ms={}",
-        started && released, pending.since.elapsed().as_millis());
+    if !released { finish_visual(hwnd); }
+    log::info!("[OPENING] resident compositor_motion={} completed={ready} uncloak={released} ready_ms={} effect_ms={}",
+        started && released, pending.since.elapsed().as_millis(),
+        if started && released { eframe::wgpu::hal::dx12::OPENING_ANIMATION_MILLISECONDS } else { 0 });
 }
 
 fn take_pending(hwnd: HWND) -> Option<Pending> {

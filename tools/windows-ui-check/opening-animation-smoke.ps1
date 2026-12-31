@@ -33,6 +33,12 @@ public sealed class OpenAnimationCapture {
         public int ActualStructure;
         public int DiscriminatingPixels;
     }
+    public sealed class CenteredSample {
+        public double Ms,CenterAlpha,LeftAlpha,RightAlpha,TopAlpha,BottomAlpha,MinimumEdgeBaseline;
+        public bool Centered,ExactRootGeometry;
+        public int ScaledActualStructure,StructureWitnesses;
+        public string Image;
+    }
     public sealed class Result {
         public string Stage;
         public long MarkEpochMs;
@@ -47,12 +53,18 @@ public sealed class OpenAnimationCapture {
         public int TransitionalFrames;
         public int BlankChangedFrames;
         public int CoherentOpeningFrames;
+        public int CenteredOpeningFrames,VisibleRootSamples,VisibleRootGeometryChanges;
+        public long ObservedRootHwnd;
+        public CenteredSample[] CenteredSamples;
         public double FirstNonblankContentMs=-1;
         public Sample[] Samples;
     }
     private sealed class Frame {
         public double Ms;
         public int[] Pixels;
+        public long RootHwnd;
+        public Rect RootBounds,ClientBounds;
+        public bool RootUncloaked;
     }
     [DllImport("user32.dll")] static extern bool SystemParametersInfoW(uint action,uint param,ref int data,uint flags);
     [DllImport("user32.dll")] static extern bool SystemParametersInfoW(uint action,uint param,ref AnimationInfo data,uint flags);
@@ -108,6 +120,12 @@ public sealed class OpenAnimationCapture {
     public static bool NoRedirection(IntPtr hwnd){return (GetWindowLongPtr(hwnd,-20).ToInt64()&0x00200000L)!=0;}
     public static Rect Bounds(IntPtr hwnd){Rect r;if(!GetWindowRect(hwnd,out r))throw new InvalidOperationException("Window geometry unavailable");return r;}
     public static uint Pid(IntPtr hwnd){uint p;GetWindowThreadProcessId(hwnd,out p);return p;}
+    public static Rect ClientScreenBounds(IntPtr hwnd){
+        Rect r;Point p=new Point();
+        if(!GetClientRect(hwnd,out r)||!ClientToScreen(hwnd,ref p))throw new InvalidOperationException("No root client geometry.");
+        return new Rect{Left=p.X,Top=p.Y,Right=p.X+r.Right-r.Left,Bottom=p.Y+r.Bottom-r.Top};
+    }
+    private static bool SameRect(Rect a,Rect b){return a.Left==b.Left&&a.Top==b.Top&&a.Right==b.Right&&a.Bottom==b.Bottom;}
     public static bool Hold(IntPtr hwnd){return GetPropW(hwnd,"MTT.FileManager.ResidentInitialVisibilityHold")!=IntPtr.Zero;}
     public static IntPtr ArgusChild(IntPtr parent){
         IntPtr result=IntPtr.Zero;
@@ -171,6 +189,15 @@ public sealed class OpenAnimationCapture {
         if(GetAncestor(WindowFromPoint(new Point{X=x,Y=y}),2)!=hwnd)throw new InvalidOperationException("Caption point covered.");
         SetCursorPos(x,y);Thread.Sleep(100);mouse_event(2,0,0,0,UIntPtr.Zero);Thread.Sleep(70);capture.Mark();mouse_event(4,0,0,0,UIntPtr.Zero);
     }
+    public static bool WaitRapidForeground(IntPtr hwnd,uint pid){
+        var wait=Stopwatch.StartNew();
+        do{
+            if(Pid(hwnd)!=pid)return false;
+            if(IsWindowVisible(hwnd)&&Cloak(hwnd)==0&&!IsIconic(hwnd)&&GetForegroundWindow()==hwnd)return true;
+            Thread.Sleep(4);
+        }while(wait.ElapsedMilliseconds<5000);
+        return false;
+    }
     public static void QuickClickCaptionX(IntPtr hwnd){
         // Actual input edge for a rapid reopen/close. Do not precede it with
         // the normal deliberate 100ms hover or 70ms press dwell.
@@ -179,7 +206,10 @@ public sealed class OpenAnimationCapture {
         if(!GetClientRect(hwnd,out r)||!ClientToScreen(hwnd,ref p))throw new InvalidOperationException("No rapid-close client rectangle.");
         int x=p.X+r.Right-23,y=p.Y+17;
         if(GetAncestor(WindowFromPoint(new Point{X=x,Y=y}),2)!=hwnd)throw new InvalidOperationException("Rapid close point covered.");
-        SetCursorPos(x,y);Thread.Sleep(12);mouse_event(2,0,0,0,UIntPtr.Zero);Thread.Sleep(12);mouse_event(4,0,0,0,UIntPtr.Zero);
+        if(!SetCursorPos(x,y))throw new InvalidOperationException("Rapid pointer position failed.");
+        Point actual;if(!GetCursorPos(out actual)||actual.X!=x||actual.Y!=y||GetForegroundWindow()!=hwnd||GetAncestor(WindowFromPoint(actual),2)!=hwnd||!CopyKeysReleased())
+            throw new InvalidOperationException("Rapid physical X target changed.");
+        mouse_event(2,0,0,0,UIntPtr.Zero);Thread.Sleep(12);mouse_event(4,0,0,0,UIntPtr.Zero);
     }
     public static void DoubleClickShortcut(IntPtr hwnd,int x,int y,OpenAnimationCapture capture){
         Focus(hwnd);
@@ -221,6 +251,21 @@ public sealed class OpenAnimationCapture {
     readonly List<Frame> frames=new List<Frame>();
     readonly List<Bitmap> savedFrames=new List<Bitmap>();
     readonly List<double> savedTimes=new List<double>();
+    readonly List<Frame> savedNativeFrames=new List<Frame>();
+    volatile int observedRootPid;
+    IntPtr observedRoot;
+    public void ObserveRoot(int pid,IntPtr hwnd){
+        Interlocked.Exchange(ref observedRoot,hwnd);observedRootPid=pid;
+    }
+    private void ObserveRootGeometry(Frame f){
+        int pid=observedRootPid;if(pid<=0)return;
+        IntPtr h=Interlocked.CompareExchange(ref observedRoot,IntPtr.Zero,IntPtr.Zero);
+        if(h==IntPtr.Zero){h=Find((uint)pid,"BD Explorer",null,true);if(h!=IntPtr.Zero)Interlocked.Exchange(ref observedRoot,h);}
+        if(h==IntPtr.Zero||Pid(h)!=(uint)pid||!IsWindowVisible(h)||Cloak(h)!=0||IsIconic(h))return;
+        try{f.RootBounds=Bounds(h);f.ClientBounds=ClientScreenBounds(h);f.RootHwnd=h.ToInt64();f.RootUncloaked=true;}
+        catch(InvalidOperationException){}
+    }
+    public long MarkEpochMs(){return (long)(markUtc-new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc)).TotalMilliseconds;}
     readonly List<Point> points=new List<Point>();
     readonly Stopwatch watch=new Stopwatch();
     readonly Thread worker;
@@ -315,14 +360,14 @@ public sealed class OpenAnimationCapture {
             while(running){
                 double t=watch.Elapsed.TotalMilliseconds;
                 using(var b=Capture()){
-                    var pix=Read(b);frames.Add(new Frame{Ms=t,Pixels=pix});
+                    var pix=Read(b);var f=new Frame{Ms=t,Pixels=pix};ObserveRootGeometry(f);frames.Add(f);
                     // Save the first actual desktop frames with a substantial
                     // change, not synthetic screenshots or reconstructed frames.
                     if(marked&&saved<16){
                         int changes=0;for(int i=0;i<pix.Length;i++)if(Dist(pix[i],original[i])>60)changes++;
                         if(changes>Math.Max(8,pix.Length/30)){
                             // Encode after capture; do not slow compositor sampling.
-                            savedFrames.Add((Bitmap)b.Clone());savedTimes.Add(t);saved++;
+                            savedFrames.Add((Bitmap)b.Clone());savedTimes.Add(t);savedNativeFrames.Add(f);saved++;
                         }
                     }
                 }
@@ -334,6 +379,80 @@ public sealed class OpenAnimationCapture {
     public void Mark(){markUtc=DateTime.UtcNow;markMs=watch.Elapsed.TotalMilliseconds;marked=true;}
     public double ElapsedSinceMark(){return watch.Elapsed.TotalMilliseconds-markMs;}
     public double CreatedSinceMark(DateTime created){return (created.ToUniversalTime()-markUtc).TotalMilliseconds;}
+    private sealed class ProjectedRegion {public double Alpha,Baseline;public int Count;}
+    private static ProjectedRegion ProjectRegion(Bitmap original,Bitmap final,Bitmap actual,int x0,int y0,int x1,int y1,int dx,int dy){
+        var values=new List<double>();int baseline=0;
+        for(int y=y0;y<y1;y+=dy)for(int x=x0;x<x1;x+=dx){
+            Color a=original.GetPixel(x,y),b=final.GetPixel(x,y),q=actual.GetPixel(x,y);
+            double r=b.R-a.R,g=b.G-a.G,c=b.B-a.B,norm=r*r+g*g+c*c;
+            if(norm<2500)continue;
+            double alpha=((q.R-a.R)*r+(q.G-a.G)*g+(q.B-a.B)*c)/norm;
+            values.Add(alpha);
+            if(Dist(q.ToArgb(),a.ToArgb())<=45)baseline++;
+        }
+        if(values.Count<10)return new ProjectedRegion{Alpha=Double.NaN,Count=values.Count};
+        values.Sort();return new ProjectedRegion{Alpha=values[values.Count/2],Baseline=(double)baseline/values.Count,Count=values.Count};
+    }
+    private int CountScaledStructure(Bitmap original,Bitmap final,Bitmap actual,List<int[]> pairs,int x,int y,int w,int h,double alpha){
+        if(Double.IsNaN(alpha)||alpha<.15||alpha>.92)return 0;
+        // The approved native B curves couple scale = .95 + .05*alpha.
+        // Test actual visible text/icon contrast at the transformed points,
+        // not just a gray rectangle with four desktop corners.
+        double cx=x+w*.5,cy=y+h*.5,scale=.95+.05*alpha;
+        int matches=0;
+        foreach(var pair in pairs){
+            Point a=points[pair[0]],b=points[pair[1]];
+            if(a.X<x||a.X>=x+w||a.Y<y||a.Y>=y+h||b.X<x||b.X>=x+w||b.Y<y||b.Y>=y+h)continue;
+            int ax=(int)Math.Round(cx+(a.X-cx)*scale),ay=(int)Math.Round(cy+(a.Y-cy)*scale);
+            int bx=(int)Math.Round(cx+(b.X-cx)*scale),by=(int)Math.Round(cy+(b.Y-cy)*scale);
+            if(SpatialMatch(original.GetPixel(ax,ay).ToArgb(),original.GetPixel(bx,by).ToArgb(),
+                final.GetPixel(a.X,a.Y).ToArgb(),final.GetPixel(b.X,b.Y).ToArgb(),
+                actual.GetPixel(ax,ay).ToArgb(),actual.GetPixel(bx,by).ToArgb()))matches++;
+        }
+        return matches;
+    }
+    private void AnalyzeCentered(Result result,List<int[]> pairs){
+        IntPtr root=Interlocked.CompareExchange(ref observedRoot,IntPtr.Zero,IntPtr.Zero);
+        if(root==IntPtr.Zero||Pid(root)!=(uint)observedRootPid)return;
+        Rect bounds=Bounds(root),client=ClientScreenBounds(root);
+        result.ObservedRootHwnd=root.ToInt64();
+        foreach(var f in frames)if(f.Ms>=markMs&&f.RootUncloaked){
+            result.VisibleRootSamples++;
+            if(f.RootHwnd!=root.ToInt64()||!SameRect(f.RootBounds,bounds)||!SameRect(f.ClientBounds,client))result.VisibleRootGeometryChanges++;
+        }
+        int x=client.Left-left,y=client.Top-top,w=client.Right-client.Left,h=client.Bottom-client.Top;
+        // This exact maximized synthetic fixture covers the real client.
+        // Never infer visual scale from an HWND rectangle or a black band.
+        if(x<0||y<0||x+w>width||y+h>height||w<400||h<250)throw new InvalidOperationException("Actual client outside pixel proof area.");
+        var observations=new List<CenteredSample>();
+        using(var original=new Bitmap(System.IO.Path.Combine(destination,stage+"-before.png")))
+        using(var final=new Bitmap(System.IO.Path.Combine(destination,stage+"-steady.png"))){
+            for(int i=0;i<savedNativeFrames.Count;i++){
+                Frame f=savedNativeFrames[i];
+                double elapsed=f.Ms-markMs;
+                string name=stage+"-frame-"+i.ToString("D2")+"-"+Math.Round(elapsed).ToString("00000")+"ms.png";
+                using(var actual=new Bitmap(System.IO.Path.Combine(destination,name))){
+                    var center=ProjectRegion(original,final,actual,x+w*44/100,y+h*57/100,x+w*68/100,y+h*83/100,8,8);
+                    var le=ProjectRegion(original,final,actual,x+2,y+h/8,x+7,y+h*7/8,2,10);
+                    var ri=ProjectRegion(original,final,actual,x+w-7,y+h/8,x+w-2,y+h*7/8,2,10);
+                    var to=ProjectRegion(original,final,actual,x+w/10,y+2,x+w*9/10,y+7,10,2);
+                    var bo=ProjectRegion(original,final,actual,x+w/10,y+h-7,x+w*9/10,y+h-2,10,2);
+                    double edges=Math.Max(Math.Max(le.Alpha,ri.Alpha),Math.Max(to.Alpha,bo.Alpha));
+                    double minBase=Math.Min(Math.Min(le.Baseline,ri.Baseline),Math.Min(to.Baseline,bo.Baseline));
+                    bool geometry=f.RootUncloaked&&f.RootHwnd==root.ToInt64()&&SameRect(f.RootBounds,bounds)&&SameRect(f.ClientBounds,client);
+                    // Real center color moves toward actual final UI, while all
+                    // four outer strips still show the actual prior desktop.
+                    // A full-size fade or black shrink overlay cannot pass.
+                    int scaledStructure=CountScaledStructure(original,final,actual,pairs,x,y,w,h,center.Alpha);
+                    bool centered=geometry&&center.Alpha>.15&&center.Alpha<.92&&edges<.18&&center.Alpha-edges>.12&&minBase>=.65
+                        &&scaledStructure>=Math.Max(3,pairs.Count*.15);
+                    observations.Add(new CenteredSample{Ms=elapsed,CenterAlpha=center.Alpha,LeftAlpha=le.Alpha,RightAlpha=ri.Alpha,TopAlpha=to.Alpha,BottomAlpha=bo.Alpha,MinimumEdgeBaseline=minBase,Centered=centered,ExactRootGeometry=geometry,ScaledActualStructure=scaledStructure,StructureWitnesses=pairs.Count,Image=name});
+                    if(centered)result.CenteredOpeningFrames++;
+                }
+            }
+        }
+        result.CenteredSamples=observations.ToArray();
+    }
     public Result Stop(double nativeMs){return StopInternal(nativeMs,false);}
     public Result StopCycle(double nativeMs){return StopInternal(nativeMs,true);}
     private Result StopInternal(double nativeMs,bool allowSame){
@@ -391,7 +510,7 @@ public sealed class OpenAnimationCapture {
             observations.Add(sample);
         }
         if(gaps.Count>0){gaps.Sort();result.MedianIntervalMs=gaps[gaps.Count/2];}
-        result.Samples=observations.ToArray();return result;
+        result.Samples=observations.ToArray();if(appOpening)AnalyzeCentered(result,pairs);return result;
     }
     public void Cancel(){running=false;if(worker.Join(5000))foreach(var b in savedFrames)b.Dispose();}
 }
@@ -553,6 +672,7 @@ function Park-Resident([string]$stage) {
 function Start-ResidentReentry([string]$stage,[switch]$PhysicalShortcut){
     $null=Wait-Background $stage
     New-Capture $stage
+    $capture.ObserveRoot($app.Id,$appWindow)
     $launcher=$null
     if($PhysicalShortcut){
         $root=[Windows.Automation.AutomationElement]::FromHandle($explorer)
@@ -595,15 +715,16 @@ function Start-ResidentReentry([string]$stage,[switch]$PhysicalShortcut){
 function Rapid-ResidentCycle {
     $stage='bd-rapid-open-close-on'
     $null=Wait-Background $stage
-    New-Capture $stage;$capture.ObserveLauncher($app.Id)
+    New-Capture $stage;$capture.ObserveLauncher($app.Id);$capture.ObserveRoot($app.Id,$appWindow)
     $capture.Mark();$watch=[Diagnostics.Stopwatch]::StartNew()
     $launcher=Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) -PassThru
     $callMs=$watch.Elapsed.TotalMilliseconds
-    $same=Wait-VisibleApp
-    if($same -ne $appWindow){throw 'Rapid close cycle replaced actual root HWND'}
-    $null=Wait-FileMarker $same
-    $null=Wait-Until {[OpenAnimationCapture]::GetForegroundWindow() -eq $same} 'rapid-close actual foreground' 3
+    # Poll the already verified resident HWND immediately. A 100ms poll or
+    # a UIA walk can outlast the entire decorative 180ms animation.
+    $same=$appWindow
+    if(-not [OpenAnimationCapture]::WaitRapidForeground($same,[uint32]$app.Id)){throw 'Rapid close exact visible foreground unavailable.'}
     $clickMs=$capture.ElapsedSinceMark()
+    $markEpoch=$capture.MarkEpochMs()
     [OpenAnimationCapture]::QuickClickCaptionX($same)
     $null=Wait-Until {if($app.HasExited){throw 'Rapid X unexpectedly exited resident'}; -not [OpenAnimationCapture]::IsWindowVisible($appWindow)} 'actual rapid physical X close' 8
     $hiddenMs=$capture.ElapsedSinceMark()
@@ -612,7 +733,7 @@ function Rapid-ResidentCycle {
     # Before/after are intentionally the same actual background. Preserve the
     # intermediate real screenshots without inventing a final-screen timing.
     $null=$capture.StopCycle($callMs);$script:capture=$null
-    $results['RapidCycle']=[ordered]@{SameRootPid=$app.Id;SameRootHwnd=$same.ToInt64();ActualPhysicalXMs=$clickMs;ActualRawHiddenMs=$hiddenMs;StableBackgroundMatch=$desktopStable.StableMatch}
+    $results['RapidCycle']=[ordered]@{SameRootPid=$app.Id;SameRootHwnd=$same.ToInt64();MarkEpochMs=$markEpoch;ActualPhysicalXMs=$clickMs;ActualRawHiddenMs=$hiddenMs;StableBackgroundMatch=$desktopStable.StableMatch}
     Write-Host ($results.RapidCycle|ConvertTo-Json -Compress)
 }
 function Native-Show([string]$stage,[IntPtr]$hwnd,[int]$show){
@@ -706,6 +827,7 @@ with sqlite3.connect(p) as db:
     Remove-Item -LiteralPath $seedPath
     New-Capture 'bd-cold-on';$capture.Mark();$watch=[Diagnostics.Stopwatch]::StartNew()
     $app=Start-Process -FilePath $exe -ArgumentList @('--open-folder',('"{0}"' -f $fixture.FullName)) -WorkingDirectory (Split-Path $exe) -PassThru
+    $capture.ObserveRoot($app.Id,[IntPtr]::Zero)
     $callMs=$watch.Elapsed.TotalMilliseconds;$appWindow=Wait-VisibleApp;$visibleMs=$watch.Elapsed.TotalMilliseconds
     $responseMs=-1;if([OpenAnimationCapture]::Responds($appWindow)){$responseMs=$capture.ElapsedSinceMark()}
     $null=Wait-FileMarker $appWindow;$markerMs=$capture.ElapsedSinceMark()
@@ -758,6 +880,7 @@ with sqlite3.connect(p) as db:
     $appWindow=[IntPtr]::Zero;Start-Sleep -Milliseconds 500
     New-Capture 'bd-cold-off';$capture.Mark();$watch=[Diagnostics.Stopwatch]::StartNew()
     $app=Start-Process -FilePath $exe -ArgumentList @('--open-folder',('"{0}"' -f $fixture.FullName)) -WorkingDirectory (Split-Path $exe) -PassThru
+    $capture.ObserveRoot($app.Id,[IntPtr]::Zero)
     $callMs=$watch.Elapsed.TotalMilliseconds;$appWindow=Wait-VisibleApp;$visibleMs=$watch.Elapsed.TotalMilliseconds
     $responseMs=-1;if([OpenAnimationCapture]::Responds($appWindow)){$responseMs=$capture.ElapsedSinceMark()}
     $null=Wait-FileMarker $appWindow;$markerMs=$capture.ElapsedSinceMark()
@@ -777,6 +900,8 @@ with sqlite3.connect(p) as db:
         $case=@($results.Cases|Where-Object {$_.Stage -eq $stage})
         if($case.Count -ne 1 -or $case[0].FirstNonblankContentMs -lt 0 -or $case[0].MarkToFirstNearFinalMs -lt 0 -or $case[0].NativeResponseMs -lt 0){throw "No real visible app content for $stage"}
         if($case[0].BlankChangedFrames -gt 0){throw "Captured solid-black opening client in $stage"}
+        $geometry=$results.Windows|Where-Object {$_.Stage -eq $stage}
+        if($case[0].VisibleRootSamples -lt 1 -or $case[0].VisibleRootGeometryChanges -ne 0 -or $case[0].ObservedRootHwnd -ne $geometry.Hwnd){throw "Exact native root/client geometry during actual opening not verified: $stage"}
         if($stage -notlike 'bd-cold-*' -and $case[0].ActualForegroundMs -lt 0){throw "Native actual resident foreground was not verified: $stage"}
         $dimInterval=$case[0].MarkToFirstNearFinalMs-$case[0].FirstNonblankContentMs
         if($dimInterval -gt 750){throw "Opening stayed non-final beyond bounded ready/fade interval in $stage ($dimInterval ms)"}
@@ -797,7 +922,7 @@ with sqlite3.connect(p) as db:
                 $fallback=($workerDeadline -or $timerDeadline) -and -not $trace.DwmReady -and $trace.DwmWaitMs -eq 0 -and
                     -not $trace.Motion -and $trace.ElapsedMs -ge 550 -and
                     $trace.ReadyMs -ge 550 -and $trace.ReadyMs -le (550+$tolerance) -and
-                    $case[0].CoherentOpeningFrames -eq 0 -and $geometry.Hwnd -eq $results.HiddenLogon.Root -and
+                    $case[0].CoherentOpeningFrames -eq 0 -and $case[0].CenteredOpeningFrames -eq 0 -and $geometry.Hwnd -eq $results.HiddenLogon.Root -and
                     $geometry.Hwnd -eq $repeat.Hwnd -and $geometry.Pid -eq $repeat.Pid -and
                     $geometry.Cloak -eq 0 -and $geometry.Maximized -and (($geometry.Size -join 'x') -eq ($repeat.Size -join 'x'))
                 if(-not $fallback){throw 'First hidden reopen did not demonstrate the exact bounded, opaque deadline fallback.'}
@@ -808,14 +933,33 @@ with sqlite3.connect(p) as db:
                 if(($stage -like '*-on') -ne $trace.Motion){throw "Native trace motion mismatch for $stage"}
             }
         }
-        if($stage -like '*-on' -and -not $fallback -and $case[0].CoherentOpeningFrames -lt 1){throw "No real intermediate content color frame for animation-enabled $stage"}
-        if($stage -like '*-off' -and $case[0].CoherentOpeningFrames -ne 0){throw "Unexpected opacity transition with OS animation off in $stage"}
+        if($stage -like '*-on' -and -not $fallback){
+            if($case[0].CoherentOpeningFrames -lt 1 -or $case[0].CenteredOpeningFrames -lt 1){throw "Missing real centered inset AND intermediate content opacity in $stage"}
+            if($dimInterval -gt (180+[math]::Max(80,3*$case[0].MedianIntervalMs))){throw "Actual visual transition exceeded approved 180ms plus capture tolerance in $stage"}
+        }
+        if($stage -like '*-off' -and ($case[0].CoherentOpeningFrames -ne 0 -or $case[0].CenteredOpeningFrames -ne 0)){throw "Unexpected visual transition with OS animation off in $stage"}
         $input=@($results.InputChecks|Where-Object {$_.Stage -eq $stage -and $_.ActualFileCopy})
         if($input.Count -ne 1 -or $input[0].CopySentCount -ne 1 -or $input[0].BeforeSelectedPixels -ge 0.80 -or $input[0].SelectionEvidence.SelectedPixels -lt 0.80){throw "Real selected-row singleton clipboard input not verified for $stage"}
         if($fallback){$results.FirstHiddenDeadlineFallback['ActualInput']=$input[0]}
-        Write-Host ("Opening $stage nonblank=$($case[0].FirstNonblankContentMs)ms final=$($case[0].MarkToFirstNearFinalMs)ms animationFrames=$($case[0].CoherentOpeningFrames) black=0")
+        Write-Host ("Opening $stage nonblank=$($case[0].FirstNonblankContentMs)ms final=$($case[0].MarkToFirstNearFinalMs)ms animationFrames=$($case[0].CoherentOpeningFrames) centeredFrames=$($case[0].CenteredOpeningFrames) black=0")
     }
     if(-not $results.Shortcut.PhysicalClick -or -not $results.HiddenLogon.ExactInitialHold -or -not $results.RapidCycle.SameRootPid){throw 'Actual shortcut, rapid physical close and hidden prewarm evidence missing.'}
+    $rapid=$results.RapidCycle
+    $cancel=@(foreach($line in $runtimeLines){
+        $motion=[regex]::Match($line,'visual motion input cancelled hwnd=(\d+) msg=0x([0-9A-F]+) age_ms=(\d+)')
+        $when=[regex]::Match($line,'captured_at_epoch_ms=(\d+)')
+        if($motion.Success -and $when.Success -and [long]$motion.Groups[1].Value -eq $rapid.SameRootHwnd){
+            $relative=[long]$when.Groups[1].Value-$rapid.MarkEpochMs
+            if($relative -ge ($rapid.ActualPhysicalXMs-15) -and $relative -le ($rapid.ActualRawHiddenMs+100)){
+                [pscustomobject]@{RelativeMs=$relative;MessageHex=$motion.Groups[2].Value;AgeMs=[int]$motion.Groups[3].Value}
+            }
+        }
+    })
+    $rapid['ActualInputCancel']=$cancel
+    if($cancel.Count -ne 1 -or $cancel[0].AgeMs -ge 180 -or $cancel[0].MessageHex -notin @('200','A0','201','A1','203','A3')){throw 'Actual physical rapid X did not cancel the still-active 180ms visual.'}
+    if(@($runtimeLines|Where-Object {$_ -match '\[OPENING\] (cold|resident) compositor_motion=true' -and $_ -notmatch 'effect_ms=180'}).Count -ne 0 -or
+       @($runtimeLines|Where-Object {$_ -match '\[OPENING\] (cold|resident) compositor_motion=false(?! completed=false)' -and $_ -notmatch 'effect_ms=0'}).Count -ne 0){throw 'Native reveal did not use the approved 180ms preset or OS-off 0ms.'}
+
     # Native compositor transition proof: capture allows real temporal sampling
     # and actual pixels. A black screen must not count as animation. Require
     # warm normal reopen to show at least one coherent real-color frame; also
@@ -833,7 +977,7 @@ with sqlite3.connect(p) as db:
     # The repeat after hidden login and the subsequent OFF reopen use the same
     # resident PID/fixture/geometry and the same stable-desktop dwell. Report
     # and guard the real first-content onset, not the intentionally later end
-    # of the 120ms effect. Keep a few sampling intervals for runner noise.
+    # of the 180ms effect. Keep a few sampling intervals for runner noise.
     $pairedOn=$results.Cases|Where-Object {$_.Stage -eq 'bd-prewarm-repeat-reopen-on'}
     $difference=$pairedOn.FirstNonblankContentMs-$warmOff.FirstNonblankContentMs
     $samplingTolerance=[math]::Max(80.0,3*[math]::Max($pairedOn.MedianIntervalMs,$warmOff.MedianIntervalMs))
@@ -867,7 +1011,7 @@ with sqlite3.connect(p) as db:
        @($runtimeLines|Where-Object {$_ -match '\[OPENING\] cold compositor_motion=false'}).Count -lt 1 -or
        @($runtimeLines|Where-Object {$_ -match '\[OPENING\] resident compositor_motion=false completed=true uncloak=true'}).Count -lt 1 -or
        @($runtimeLines|Where-Object {$_ -match '\[OPENING\] resident completion gpu_ready=true dwm_ready=true'}).Count -lt 5){throw 'Expected genuine native completed reveal and OS-disabled fallback on this supported fixture.'}
-    Write-Host 'Actual opening content, native responsiveness, no solid black frames, physical shortcut, hidden resident login command, repeated same-HWND restore, OS animation off/on and original close verified.'
+    Write-Host 'Actual centered opening silhouette and opacity, unchanged native geometry, rapid real-input cancellation, native responsiveness, no solid black frames, physical shortcut, hidden resident login command, repeated same-HWND restore, OS animation off/on and original close verified.'
 } catch {
     $results.Error=$_.Exception.Message;throw
 } finally {

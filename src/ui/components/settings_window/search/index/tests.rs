@@ -60,10 +60,22 @@ fn every_page_has_unambiguous_localized_targets_and_search_terms() {
                 }
             }
         }
-        assert_eq!(
-            entries.iter().any(|e| e.destination.key == "updates.check"),
-            cfg!(feature = "online-updates")
-        );
+        let update_keys: std::collections::HashSet<_> = entries
+            .iter()
+            .map(|entry| entry.destination.key)
+            .filter(|key| key.starts_with("updates."))
+            .collect();
+        if cfg!(feature = "online-updates") {
+            assert_eq!(
+                update_keys,
+                std::collections::HashSet::from(["updates.check", "updates.check_startup"])
+            );
+        } else {
+            assert!(
+                update_keys.is_empty(),
+                "Updates must not appear in {locale} settings search"
+            );
+        }
     }
 }
 

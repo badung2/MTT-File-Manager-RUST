@@ -504,16 +504,54 @@ function Record-Menu([IntPtr]$Menu,[string]$Phase) {
     if ($names.Count -eq 0) { throw 'Actual native popup has no readable menu items through Win32 or UIA; see its screenshot.' }
     Write-Host "$Phase real #32768 menu: $($names -join ' | ')"
 }
+# This disposable Windows runner has a genuine native Quick Access row.
+# Do not accept the old separately appended BD Explorer label as a pass.
+$pinFavoritePattern='^(Pin to Quick access|즐겨찾기에 고정(?:\([A-Z0-9]\))?|즐겨찾기 추가(?:\([A-Z0-9]\))?)$'
+$unpinFavoritePattern='^(Unpin from Quick access|즐겨찾기에서 고정 해제(?:\([A-Z0-9]\))?|즐겨찾기 고정 해제(?:\([A-Z0-9]\))?|즐겨찾기에서 제거(?:\([A-Z0-9]\))?)$'
 function Assert-FavoriteMenu([IntPtr]$Menu,[string]$Expected='') {
     $names=@(Menu-Items $Menu | ForEach-Object { $_.Current.Name -replace '&','' })
-    $actual=@($names | Where-Object { $_ -match '^(즐겨찾기 추가|즐겨찾기에서 제거) \(BD Explorer\)$' })
-    if ($Expected) {
-        if ($actual.Count -ne 1 -or $actual[0] -cne $Expected) {
-            throw "Expected one exact BD Explorer favorite command '$Expected', got '$($actual -join ' | ')'."
-        }
-    } elseif ($actual.Count -ne 0) {
-        throw "Ineligible target exposed BD Explorer favorite command: $($actual -join ' | ')."
+    $appended=@($names | Where-Object { $_ -match '^(즐겨찾기 추가|즐겨찾기에서 제거) \(BD Explorer\)$' })
+    if ($appended.Count -ne 0) {
+        throw "Unexpected separately appended favorite command: $($appended -join ' | ')."
     }
+    if ($Expected) {
+        $expectedPattern=if ($Expected -eq 'pin') { $pinFavoritePattern } else { $unpinFavoritePattern }
+        $matching=@(for ($i=0;$i -lt $names.Count;$i++) {
+            if ($names[$i] -match $pinFavoritePattern -or $names[$i] -match $unpinFavoritePattern) {
+                [pscustomobject]@{Name=$names[$i];Position=$i}
+            }
+        })
+        if ($matching.Count -ne 1 -or $matching[0].Name -notmatch $expectedPattern -or
+            $matching[0].Position -ge ($names.Count-1)) {
+            throw "Expected one inline '$Expected' favorite; actual rows: $($names -join ' | ')."
+        }
+        Write-Host "One inline $Expected favorite at native position $($matching[0].Position): $($matching[0].Name)"
+        return $matching[0]
+    }
+    if (@($names | Where-Object { $_ -match '^(즐겨찾기 추가|즐겨찾기에서 제거)(?:\([A-Z0-9]\))?$' }).Count -ne 0) {
+        throw 'Ineligible target exposed the BD Explorer inline favorite command.'
+    }
+}
+function Read-SystemQuickAccessVerb {
+    # Read the independent Windows Shell object's labels only. Never invoke
+    # a Windows favorite verb, and never modify its underlying pinned data.
+    try {
+        $shell=New-Object -ComObject Shell.Application
+        $folder=$shell.NameSpace($fixture.FullName)
+        $item=$folder.ParseName('Folder')
+        $verbs=@($item.Verbs() | ForEach-Object { $_.Name -replace '&','' })
+        $matches=@($verbs | Where-Object { $_ -match $pinFavoritePattern -or $_ -match $unpinFavoritePattern })
+        if ($matches.Count -eq 1) { return $matches[0] }
+    } catch { Write-Warning "Independent Windows verb read unavailable: $_" }
+    return $null
+}
+function Assert-SystemFavoriteUnchanged([string]$Expected) {
+    if (-not $Expected) { return }
+    $actual=Read-SystemQuickAccessVerb
+    if ($actual -cne $Expected) {
+        throw "Windows Quick Access state changed or became unreadable: expected '$Expected', actual '$actual'."
+    }
+    Write-Host "Independent Windows Shell favorite verb unchanged: $actual"
 }
 function Assert-FavoriteStored([int]$ExpectedCount) {
     $env:MTT_FAVORITE_PATH=$child.FullName
@@ -986,12 +1024,16 @@ try {
     Assert-Clipboard @($alpha,$bravo)
     if ($ExplorerTransfer) { Assert-ExplorerPaste $hwnd @($alpha,$bravo) }
 
+    $systemFavoriteBefore=Read-SystemQuickAccessVerb
+    if ($systemFavoriteBefore) { Write-Host "Independent Windows Shell baseline favorite verb: $systemFavoriteBefore" }
+    else { Write-Warning 'Independent Windows Shell FolderItem.Verbs did not expose a readable favorite verb; OS state not independently proven.' }
     $folderPoint=Item-Point $hwnd 'Folder'
     Right-Real $hwnd $folderPoint[0] $folderPoint[1]
     $null=Wait-Visible $hwnd '즐겨찾기 추가'
     $null=Wait-Visible $hwnd '윈도우 원본 메뉴 전체'
     Click-StyledMenuAction $hwnd '즐겨찾기 추가' '03a-styled-folder-root'
     Assert-FavoriteStored 1
+    Assert-SystemFavoriteUnchanged $systemFavoriteBefore
     Capture-Rect $hwnd '03b-favorite-pinned'
 
     # Use the same file-view row, not the newly created sidebar favorite.
@@ -999,21 +1041,25 @@ try {
     $null=Wait-Visible $hwnd '즐겨찾기에서 제거'
     Click-StyledMenuAction $hwnd '즐겨찾기에서 제거' '03d-styled-favorite-remove'
     Assert-FavoriteStored 0
+    Assert-SystemFavoriteUnchanged $systemFavoriteBefore
 
     Right-Real $hwnd $folderPoint[0] $folderPoint[1]
     $menu=Open-OriginalMenu $hwnd
     Record-Menu $menu '03-folder'
-    Assert-FavoriteMenu $menu '즐겨찾기 추가 (BD Explorer)'
-    Menu-Action $menu '^즐겨찾기 추가 \(BD Explorer\)$'
+    $pin=Assert-FavoriteMenu $menu 'pin'
+    Menu-Action $menu ('^'+[regex]::Escape($pin.Name)+'$')
     Wait-MenuClosed $app.Id
     Assert-FavoriteStored 1
+    Assert-SystemFavoriteUnchanged $systemFavoriteBefore
     Right-Real $hwnd $folderPoint[0] $folderPoint[1]
     $menu=Open-OriginalMenu $hwnd
     Record-Menu $menu '03c-already-favorited-folder'
-    Assert-FavoriteMenu $menu '즐겨찾기에서 제거 (BD Explorer)'
-    Menu-Action $menu '^즐겨찾기에서 제거 \(BD Explorer\)$'
+    $unpin=Assert-FavoriteMenu $menu 'unpin'
+    if ($unpin.Position -ne $pin.Position) { throw 'BD Explorer favorite changed native position after pinning.' }
+    Menu-Action $menu ('^'+[regex]::Escape($unpin.Name)+'$')
     Wait-MenuClosed $app.Id
     Assert-FavoriteStored 0
+    Assert-SystemFavoriteUnchanged $systemFavoriteBefore
     # The previous grid row was visible in the upper half; the lower half is
     # blank content for this small fixture on the verified 96-DPI maximized UI.
     Right-Real $hwnd 330 530
@@ -1105,16 +1151,20 @@ try {
     Right-Real $hwnd $folderPoint[0] $folderPoint[1]
     $menu=Wait-Menu $app.Id
     Record-Menu $menu '08-direct-windows-folder-after-restart'
-    Assert-FavoriteMenu $menu '즐겨찾기 추가 (BD Explorer)'
-    Menu-Action $menu '^즐겨찾기 추가 \(BD Explorer\)$'
+    $pin=Assert-FavoriteMenu $menu 'pin'
+    Menu-Action $menu ('^'+[regex]::Escape($pin.Name)+'$')
     Wait-MenuClosed $app.Id
     Assert-FavoriteStored 1
+    Assert-SystemFavoriteUnchanged $systemFavoriteBefore
     Right-Real $hwnd $folderPoint[0] $folderPoint[1]
     $menu=Wait-Menu $app.Id
-    Assert-FavoriteMenu $menu '즐겨찾기에서 제거 (BD Explorer)'
-    Menu-Action $menu '^즐겨찾기에서 제거 \(BD Explorer\)$'
+    Record-Menu $menu '08b-direct-windows-folder-unpin'
+    $unpin=Assert-FavoriteMenu $menu 'unpin'
+    if ($unpin.Position -ne $pin.Position) { throw 'Direct native favorite changed position after pinning.' }
+    Menu-Action $menu ('^'+[regex]::Escape($unpin.Name)+'$')
     Wait-MenuClosed $app.Id
     Assert-FavoriteStored 0
+    Assert-SystemFavoriteUnchanged $systemFavoriteBefore
 
     Remove-Item -LiteralPath $marker
     $probePoint=Item-Point $hwnd $probeName

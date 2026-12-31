@@ -5,6 +5,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $source = (Resolve-Path -LiteralPath $ReleaseDirectory).Path
+. (Join-Path $PSScriptRoot '..\..\installer\assert-no-upstream-updates.ps1')
+Assert-BdNoUpstreamUpdateClient (Join-Path $source 'mtt-file-manager.exe')
 $out = [IO.Path]::GetFullPath($OutputDirectory)
 $null = New-Item -ItemType Directory -Force -Path $out
 $work = Join-Path $out 'build-input'

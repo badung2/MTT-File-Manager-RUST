@@ -160,79 +160,105 @@ pub fn opening_animation_active(hwnd: isize) -> bool {
     }))
 }
 
-const OPEN_SECONDS: f64 = 0.12;
+// Demo preset B, approved after the real DirectComposition preview.
+pub const OPENING_ANIMATION_MILLISECONDS: u64 = 180;
+const OPEN_SECONDS: f64 = OPENING_ANIMATION_MILLISECONDS as f64 / 1000.0;
 const OPEN_INITIAL_OPACITY: f32 = 0.25;
-fn opacity_coefficients() -> [f32; 4] {
-    let remaining = 1.0 - OPEN_INITIAL_OPACITY;
+// The recorded native close has centered scale ~= 0.95 + 0.05*opacity.
+// Reverse that small contraction without changing the actual HWND geometry.
+const OPEN_INITIAL_SCALE: f32 = 0.95 + 0.05 * OPEN_INITIAL_OPACITY;
+
+fn ease_out_coefficients(initial: f32) -> [f32; 4] {
+    let remaining = 1.0 - initial;
     let duration = OPEN_SECONDS as f32;
-    // Monotonic ease-out cubic from a visible first frame to full opacity.
-    [OPEN_INITIAL_OPACITY, 3.0 * remaining / duration,
+    [initial, 3.0 * remaining / duration,
         -3.0 * remaining / (duration * duration),
         remaining / (duration * duration * duration)]
 }
 
-fn animate_visual(inner: &InnerState) -> windows_core::Result<()> {
-    // Visual3 directly animates the existing visual. Do not add an overlay,
-    // change its swapchain alpha mode, scale the HWND, or copy a presentation.
-    let visual = inner.visual.cast::<DirectComposition::IDCompositionVisual3>()?;
+fn opening_animation(
+    inner: &InnerState,
+    initial: f32,
+) -> windows_core::Result<DirectComposition::IDCompositionAnimation> {
     let animation = unsafe { inner.device.CreateAnimation()? };
-    let [c0, c1, c2, c3] = opacity_coefficients();
+    let [c0, c1, c2, c3] = ease_out_coefficients(initial);
     unsafe {
         animation.AddCubic(0.0, c0, c1, c2, c3)?;
         animation.End(OPEN_SECONDS, 1.0)?;
-        if let Err(error) = visual.SetOpacity(&animation) {
+    }
+    Ok(animation)
+}
+
+fn reset_opening_visual(inner: &InnerState) {
+    // Reset both properties in one compositor transaction. Even if a
+    // cancellation fails, both native animations have identity endpoints.
+    unsafe {
+        let _ = inner.visual.SetTransform(None::<&DirectComposition::IDCompositionTransform>);
+        if let Ok(visual) = inner.visual.cast::<DirectComposition::IDCompositionVisual3>() {
             let _ = visual.SetOpacity2(1.0);
-            let _ = inner.device.Commit();
-            return Err(error);
         }
-        if let Err(error) = inner.device.Commit() {
-            // Best effort full-opacity recovery. Never leave the root visual
-            // at an intentionally reduced opacity after a failed commit.
-            let _ = visual.SetOpacity2(1.0);
-            let _ = inner.device.Commit();
-            return Err(error);
-        }
+        let _ = inner.device.Commit();
+    }
+}
+
+fn animate_visual(inner: &InnerState, client: [u32; 2]) -> windows_core::Result<()> {
+    // Animate the existing no-redirection visual, not the HWND or swapchain.
+    // An inset scale reveals the desktop beneath it; no redirected old bitmap,
+    // synthetic screenshot, resize event or application repaint loop.
+    let visual = inner.visual.cast::<DirectComposition::IDCompositionVisual3>()?;
+    let scale = unsafe { inner.device.CreateScaleTransform()? };
+    let opacity_animation = opening_animation(inner, OPEN_INITIAL_OPACITY)?;
+    let scale_animation = opening_animation(inner, OPEN_INITIAL_SCALE)?;
+    let transform = scale.cast::<DirectComposition::IDCompositionTransform>()?;
+    unsafe {
+        scale.SetCenterX2(client[0] as f32 * 0.5)?;
+        scale.SetCenterY2(client[1] as f32 * 0.5)?;
+        scale.SetScaleX(&scale_animation)?;
+        scale.SetScaleY(&scale_animation)?;
+    }
+    // Configure the transform off-tree; publish the matched curves together.
+    let result = unsafe {
+        inner.visual.SetTransform(&transform)
+            .and_then(|()| visual.SetOpacity(&opacity_animation))
+            .and_then(|()| inner.device.Commit())
+    };
+    if let Err(error) = result {
+        reset_opening_visual(inner);
+        return Err(error);
     }
     Ok(())
 }
 
-/// Start one native compositor opacity animation on the exact registered
-/// visual. The compositor continues without an application redraw loop.
-pub fn animate_opening_for_window(hwnd: isize) -> bool {
+/// Start synchronized native opacity and centered scale at the ready reveal.
+/// The compositor continues independently of the application's render loop.
+pub fn animate_opening_for_window(hwnd: isize, client: [u32; 2]) -> bool {
+    if client.contains(&0) { return false; }
     let Some(inner) = opening_visual(hwnd) else { return false; };
-    if let Err(error) = animate_visual(&inner) {
-        log::debug!("DirectComposition opening opacity unavailable: {error}");
-        finish_opening_for_window(hwnd);
+    if let Err(error) = animate_visual(&inner, client) {
+        log::debug!("DirectComposition opening motion unavailable: {error}");
         return false;
     }
     OPENING_VISUALS.with(|visuals| {
         if let Some(entry) = visuals.borrow_mut().get_mut(&hwnd) {
             if Weak::ptr_eq(&entry.inner, &Arc::downgrade(&inner)) {
-                entry.active_until = Some(Instant::now() + Duration::from_millis(200));
+                entry.active_until = Some(Instant::now() + Duration::from_millis(OPENING_ANIMATION_MILLISECONDS + 80));
             }
         }
     });
     true
 }
 
-/// A rapid user close must not race an unfinished opening opacity animation.
-/// Ordinary close after the brief opening has no additional native commit.
+/// A real input, resize or rapid close must not race a scaled root visual.
+/// A completed animation already ends at identity; ordinary close later adds
+/// no native compositor commit.
 pub fn finish_opening_for_window(hwnd: isize) {
     let inner = OPENING_VISUALS.with(|visuals| {
         let mut visuals = visuals.borrow_mut();
         let entry = visuals.get_mut(&hwnd)?;
-        // A completed fade already ends opaque; normal close long afterwards
-        // adds no native commit.
         if !entry.active_until.take().is_some_and(|until| Instant::now() < until) { return None; }
         entry.inner.upgrade()
     });
-    let Some(inner) = inner else { return; };
-    let Ok(visual) = inner.visual.cast::<DirectComposition::IDCompositionVisual3>() else { return; };
-    unsafe {
-        if visual.SetOpacity2(1.0).is_ok() {
-            let _ = inner.device.Commit();
-        }
-    }
+    if let Some(inner) = inner { reset_opening_visual(&inner); }
 }
 
 #[cfg(test)]
@@ -241,7 +267,7 @@ mod opening_tests {
 
     #[test]
     fn opening_curve_is_monotonic_and_ends_opaque() {
-        let [a,b,c,d] = opacity_coefficients();
+        let [a,b,c,d] = ease_out_coefficients(OPEN_INITIAL_OPACITY);
         let mut last = a;
         for index in 1..=120 {
             let time = (OPEN_SECONDS * f64::from(index) / 120.0) as f32;
@@ -251,4 +277,29 @@ mod opening_tests {
         }
         assert!((last - 1.0).abs() < 1e-5);
     }
+
+    #[test]
+    fn scale_is_centered_and_matches_native_close_inverse() {
+        assert_eq!(OPENING_ANIMATION_MILLISECONDS, 180);
+        assert_eq!(OPEN_INITIAL_OPACITY, 0.25);
+        assert!((OPEN_INITIAL_SCALE - 0.9625).abs() < 1e-6);
+        let opacity = ease_out_coefficients(OPEN_INITIAL_OPACITY);
+        let scale = ease_out_coefficients(OPEN_INITIAL_SCALE);
+        let evaluate = |[a,b,c,d]: [f32; 4], t: f32| a+b*t+c*t*t+d*t*t*t;
+        let center = 1541.0 / 2.0;
+        let mut previous = OPEN_INITIAL_SCALE;
+        for index in 0..=180 {
+            let t = OPEN_SECONDS as f32 * index as f32 / 180.0;
+            let alpha = evaluate(opacity, t);
+            let factor = evaluate(scale, t);
+            assert!((factor - (0.95 + 0.05 * alpha)).abs() < 1e-5);
+            assert!(factor >= previous - 1e-6 && factor <= 1.0 + 1e-6);
+            let left = center - center * factor;
+            let right = center + center * factor;
+            assert!((left + right - center * 2.0).abs() < 1e-4);
+            previous = factor;
+        }
+        assert!((previous - 1.0).abs() < 1e-5);
+    }
+
 }

@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub use context_menu::{open_with_dialog, open_with_shell};
-pub(crate) use context_menu::{show_shell_context_menu, AppMenuVerb, PopupOutcome, PopupTarget};
+pub(crate) use context_menu::{show_shell_context_menu, AppMenuVerb, FavoriteMenuCommand, PopupOutcome, PopupTarget};
 pub use file_op::{
     copy_item_with_file_op, copy_items_with_file_op, move_item_with_file_op,
     move_items_with_file_op, recycle_items_with_file_op, RecycleConfirmation,

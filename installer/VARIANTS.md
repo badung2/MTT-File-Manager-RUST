@@ -1,23 +1,24 @@
 # Installer editions
 
-The standard edition checks for updates and opens the official release page in
-the browser. The no-update edition omits update checks. Both editions are built
-from the same source tree.
+BD Explorer's standard and no-update editions both omit upstream update checks.
+The legacy variant names and installer filename suffixes remain for compatibility.
+Existing update preferences are preserved but not read by either edition.
 
 ## Cargo feature
 
-`online-updates` is enabled by default. It controls the update state, network
-client, release-note renderer, and update UI. Its exclusive dependencies
-(`reqwest`, `semver`) are optional. Both editions use `egui_commonmark` in the
-text viewer and preview panel, with external image and HTTP loaders disabled.
-Neither edition builds or packages `mtt-updater.exe`. The standard edition opens
-the official release page only after the user clicks **Download update**.
+`online-updates` is not enabled by default. Its existing guards omit update
+state, network client, release-note renderer, settings/search, commands and
+dialogs from BD Explorer distribution builds. The legacy upstream feature and
+its optional dependencies (`reqwest`, `semver`) remain available for explicitly
+requested upstream development builds, not BD Explorer packages. Both editions
+use `egui_commonmark` in the text viewer and preview panel, with external image
+and HTTP loaders disabled. Neither edition builds or packages `mtt-updater.exe`.
 
 ```powershell
-# Standard edition (default features).
+# Standard BD Explorer edition (default features, no upstream updates).
 cargo build --release --workspace --locked
 
-# No-update edition; keep filesystem watching enabled.
+# Equivalent no-update edition; keep filesystem watching enabled.
 cargo build --release --workspace --locked --no-default-features --features notify-watcher
 ```
 
@@ -80,11 +81,11 @@ Outputs in `installer/output`:
 
 Both installers use the same application identity and installation location.
 Only one edition is installed at a time. Existing update preferences are left
-untouched when switching; the no-update edition neither reads nor acts on them.
+untouched when switching; neither edition reads or acts on them.
 The previous automatic-install preference is ignored, not erased. Both editions
 remove `mtt-updater.exe` left in the application directory by older installations;
-neither edition builds, packages, or invokes it. The standard target directory
-remains separate from earlier integrated-updater builds. The standard installer
+neither edition builds, packages, or invokes it. The standard target directory keeps its legacy name, but `-SkipBuild` rejects
+manifests created before upstream update checks were disabled. The standard installer
 retains its original asset name so already-installed integrated updaters can
 find this release.
 

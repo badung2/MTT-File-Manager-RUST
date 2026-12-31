@@ -128,6 +128,13 @@ pub(crate) enum PopupTarget<'a> {
     Background(&'a Path),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FavoriteMenuCommand<'a> {
+    pub command: i32,
+    pub label: &'a str,
+    pub remove: bool,
+}
+
 pub(crate) enum PopupOutcome {
     Dismissed,
     Invoked,
@@ -238,6 +245,147 @@ fn bind_context_menu(hwnd: HWND, target: PopupTarget<'_>) -> Result<IContextMenu
     }
 }
 
+fn favorite_verb(verb: &str) -> Option<bool> {
+    if verb.eq_ignore_ascii_case("pintohome") {
+        Some(false)
+    } else if verb.eq_ignore_ascii_case("unpinfromhome") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+unsafe fn shell_favorite_verb(menu: &IContextMenu, id: u32, canonical: Option<&str>) -> Option<bool> {
+    if let Some(verb) = canonical {
+        return favorite_verb(verb);
+    }
+    // Match the existing defensive command-string bound. Some handlers only
+    // expose the canonical verb in Unicode.
+    if !(FIRST_COMMAND..=5000).contains(&id) {
+        return None;
+    }
+    let mut buffer = [0u16; 256];
+    menu.GetCommandString(
+        (id - FIRST_COMMAND) as usize,
+        GCS_VERBW,
+        None,
+        PSTR(buffer.as_mut_ptr().cast()),
+        buffer.len() as u32,
+    )
+    .ok()?;
+    let end = buffer.iter().position(|&unit| unit == 0)?;
+    favorite_verb(&String::from_utf16(&buffer[..end]).ok()?)
+}
+
+unsafe fn menu_label(popup: HMENU, position: u32) -> Option<String> {
+    let mut info = MENUITEMINFOW {
+        cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_STRING,
+        ..Default::default()
+    };
+    GetMenuItemInfoW(popup, position, true, &mut info).ok()?;
+    if info.cch > 4096 {
+        return None;
+    }
+    let mut wide = vec![0u16; info.cch as usize + 1];
+    info.dwTypeData = PWSTR(wide.as_mut_ptr());
+    info.cch += 1;
+    GetMenuItemInfoW(popup, position, true, &mut info).ok()?;
+    String::from_utf16(wide.get(..info.cch as usize)?).ok()
+}
+
+fn favorite_label_with_mnemonic(label: &str, original: &str) -> String {
+    let mut chars = original.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '&' {
+            match chars.next() {
+                Some(key) if key.is_ascii_alphanumeric() => {
+                    return format!("{label}(&{})", key.to_ascii_uppercase());
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+    }
+    label.to_owned()
+}
+
+unsafe fn install_favorite_menu_command(
+    popup: HMENU,
+    favorite: FavoriteMenuCommand<'_>,
+    verb_for_id: impl Fn(u32) -> Option<bool>,
+) -> Result<bool> {
+    // The Shell owns these items: only replace leaf commands positively
+    // identified by their language-independent Quick Access verb.
+    let mut matches = Vec::new();
+    for position in 0..GetMenuItemCount(Some(popup)).max(0) as u32 {
+        let mut info = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_ID | MIIM_FTYPE | MIIM_SUBMENU | MIIM_STATE,
+            ..Default::default()
+        };
+        if GetMenuItemInfoW(popup, position, true, &mut info).is_err()
+            || (info.fType & MFT_SEPARATOR) != MENU_ITEM_TYPE(0)
+            || !info.hSubMenu.0.is_null()
+            || !(FIRST_COMMAND..=LAST_COMMAND).contains(&info.wID)
+        {
+            continue;
+        }
+        if let Some(remove) = verb_for_id(info.wID) {
+            let replaceable = (info.fType & MFT_OWNERDRAW) == MENU_ITEM_TYPE(0);
+            matches.push((position, remove, info.fState, replaceable));
+        }
+    }
+
+    if let Some(&(position, remove, state, _)) = matches.iter().find(|entry| entry.3) {
+        let mut info = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_ID | MIIM_STATE,
+            wID: APP_COMMAND,
+            fState: MENU_ITEM_STATE(state.0 & !MFS_DISABLED.0),
+            ..Default::default()
+        };
+        // Keep the original OS label, mnemonic and bitmap when the direction
+        // agrees. Otherwise use BD Explorer's own favorite state and label.
+        let mut replacement = if remove != favorite.remove {
+            let original = menu_label(popup, position).unwrap_or_default();
+            let label = favorite_label_with_mnemonic(favorite.label, &original);
+            label.encode_utf16().chain(Some(0)).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        if !replacement.is_empty() {
+            info.fMask |= MIIM_STRING;
+            info.dwTypeData = PWSTR(replacement.as_mut_ptr());
+            info.cch = (replacement.len() - 1) as u32;
+        }
+        if SetMenuItemInfoW(popup, position, true, &info).is_ok() {
+            // Remove only additional, positively identified favorite rows;
+            // reverse order preserves the positions of all other commands.
+            for &(duplicate, _, _, _) in matches.iter().rev() {
+                if duplicate != position {
+                    RemoveMenu(popup, duplicate, MF_BYPOSITION)?;
+                }
+            }
+            return Ok(true);
+        }
+    }
+
+    // No reliable native row (or replacement failed). Keep the original
+    // menu usable and expose the existing, explicitly named app action.
+    let label: Vec<u16> = format!("{} (BD Explorer)", favorite.label)
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    Ok(AppendMenuW(
+        popup,
+        MF_STRING,
+        APP_COMMAND as usize,
+        PCWSTR(label.as_ptr()),
+    )
+    .is_ok())
+}
+
 /// Display the Shell's real classic menu on the owning window's STA.
 /// Errors returned before showing the menu are safe to fall back from.
 pub(crate) fn show_shell_context_menu(
@@ -245,7 +393,7 @@ pub(crate) fn show_shell_context_menu(
     target: PopupTarget<'_>,
     screen: POINT,
     allow_rename: bool,
-    supplemental: Option<(i32, &str)>,
+    favorite: Option<FavoriteMenuCommand<'_>>,
     handle_app_verb: impl Fn(AppMenuVerb) -> bool,
 ) -> Result<PopupOutcome> {
     use super::super::{native_menu, shell_transfer::OleScope};
@@ -273,25 +421,27 @@ pub(crate) fn show_shell_context_menu(
         if allow_rename {
             flags |= CMF_CANRENAME;
         }
-        menu.QueryContextMenu(popup.0, 0, FIRST_COMMAND, LAST_COMMAND, flags)
-            .ok()?;
+        let query = menu.QueryContextMenu(popup.0, 0, FIRST_COMMAND, LAST_COMMAND, flags);
+        query.ok()?;
         if GetMenuItemCount(Some(popup.0)) <= 0 {
             return Err(Error::new(E_FAIL, "Shell produced no context menu items"));
         }
 
-        // Never forward an app-owned command as an offset into the Shell menu.
-        // If appending fails, the original native menu remains usable.
-        let supplemental_id = supplemental.and_then(|(id, label)| {
-            let wide: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
-            AppendMenuW(
-                popup.0,
-                MF_STRING,
-                APP_COMMAND as usize,
-                PCWSTR(wide.as_ptr()),
-            )
-            .ok()
-            .map(|()| id)
-        });
+        let supplemental_id = if let Some(favorite) = favorite {
+            // QueryContextMenu returns the number of reserved command offsets
+            // in the HRESULT code; do not query IDs outside that allocation.
+            let limit = FIRST_COMMAND + (query.0 as u32 & 0xffff);
+            install_favorite_menu_command(popup.0, favorite, |id| {
+                if id >= limit {
+                    return None;
+                }
+                let canonical = native_menu::get_command_string(&menu, id);
+                shell_favorite_verb(&menu, id, canonical.as_deref())
+            })?
+            .then_some(favorite.command)
+        } else {
+            None
+        };
 
         let receiver = menu
             .cast::<IContextMenu3>()
@@ -327,7 +477,17 @@ pub(crate) fn show_shell_context_menu(
             return Ok(PopupOutcome::Dismissed);
         }
 
-        if let Some(verb) = native_menu::get_command_string(&menu, chosen)
+        // A Shell handler might restore a canonical row while opening its
+        // menu, or in-place replacement might not have succeeded. Never
+        // invoke that OS favorite action on an eligible BD Explorer folder.
+        let canonical = native_menu::get_command_string(&menu, chosen);
+        if let Some(favorite) = favorite {
+            if shell_favorite_verb(&menu, chosen, canonical.as_deref()).is_some() {
+                return Ok(PopupOutcome::SupplementalCommand(favorite.command));
+            }
+        }
+
+        if let Some(verb) = canonical
             .and_then(|verb| AppMenuVerb::from_canonical_verb(&verb))
             .filter(|verb| handle_app_verb(*verb))
         {
@@ -363,6 +523,83 @@ mod tests {
                 .ok()
                 .unwrap();
             assert!(GetMenuItemCount(Some(popup.0)) > 0);
+        }
+    }
+
+    unsafe fn fixture_menu(rows: &[(u32, &str)]) -> PopupMenu {
+        let popup = PopupMenu(CreatePopupMenu().unwrap());
+        for &(id, text) in rows {
+            let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+            AppendMenuW(popup.0, MF_STRING, id as usize, PCWSTR(wide.as_ptr())).unwrap();
+        }
+        popup
+    }
+
+    #[test]
+    fn quick_access_replaces_the_canonical_row_in_place_and_keeps_other_commands() {
+        unsafe {
+            let popup = fixture_menu(&[
+                (11, "Open"),
+                (12, "즐겨찾기에 고정(&Q)"),
+                (13, "Open with app"),
+                (14, "즐겨찾기에 고정(&Q)"),
+                (15, "Unpin from Quick access"),
+            ]);
+            let favorite = FavoriteMenuCommand { command: -60, label: "즐겨찾기 추가", remove: false };
+            assert!(install_favorite_menu_command(popup.0, favorite, |id| {
+                favorite_verb(match id {
+                    12 => "PinToHome",
+                    15 => "unpinfromhome",
+                    14 => "thirdparty.pin",
+                    _ => "open",
+                })
+            }).unwrap());
+            assert_eq!(GetMenuItemCount(Some(popup.0)), 4);
+            assert_eq!(GetMenuItemID(popup.0, 0), 11);
+            assert_eq!(GetMenuItemID(popup.0, 1), APP_COMMAND);
+            assert_eq!(menu_label(popup.0, 1).as_deref(), Some("즐겨찾기에 고정(&Q)"));
+            assert_eq!(GetMenuItemID(popup.0, 2), 13);
+            assert_eq!(GetMenuItemID(popup.0, 3), 14);
+            assert_eq!(menu_label(popup.0, 3).as_deref(), Some("즐겨찾기에 고정(&Q)"));
+        }
+    }
+
+    #[test]
+    fn quick_access_uses_bd_state_with_native_mnemonic_not_windows_state() {
+        unsafe {
+            let popup = fixture_menu(&[(21, "Pin to &Quick access"), (22, "7-Zip")]);
+            let favorite = FavoriteMenuCommand { command: -61, label: "즐겨찾기에서 제거", remove: true };
+            assert!(install_favorite_menu_command(popup.0, favorite, |id| {
+                (id == 21).then_some(false)
+            }).unwrap());
+            assert_eq!(GetMenuItemCount(Some(popup.0)), 2);
+            assert_eq!(GetMenuItemID(popup.0, 0), APP_COMMAND);
+            assert_eq!(menu_label(popup.0, 0).as_deref(), Some("즐겨찾기에서 제거(&Q)"));
+            assert_eq!(GetMenuItemID(popup.0, 1), 22);
+
+            let popup = fixture_menu(&[(31, "Unpin from &Quick access")]);
+            let favorite = FavoriteMenuCommand { command: -60, label: "즐겨찾기 추가", remove: false };
+            assert!(install_favorite_menu_command(popup.0, favorite, |id| {
+                (id == 31).then_some(true)
+            }).unwrap());
+            assert_eq!(GetMenuItemID(popup.0, 0), APP_COMMAND);
+            assert_eq!(menu_label(popup.0, 0).as_deref(), Some("즐겨찾기 추가(&Q)"));
+        }
+    }
+
+    #[test]
+    fn quick_access_falls_back_without_guessing_a_similar_label() {
+        unsafe {
+            let popup = fixture_menu(&[(41, "Pin to &Quick access"), (42, "Pin to Start")]);
+            let favorite = FavoriteMenuCommand { command: -60, label: "즐겨찾기 추가", remove: false };
+            assert!(install_favorite_menu_command(popup.0, favorite, |id| {
+                favorite_verb(if id == 41 { "example.pin" } else { "pintostart" })
+            }).unwrap());
+            assert_eq!(GetMenuItemCount(Some(popup.0)), 3);
+            assert_eq!(GetMenuItemID(popup.0, 0), 41);
+            assert_eq!(GetMenuItemID(popup.0, 1), 42);
+            assert_eq!(GetMenuItemID(popup.0, 2), APP_COMMAND);
+            assert_eq!(menu_label(popup.0, 2).as_deref(), Some("즐겨찾기 추가 (BD Explorer)"));
         }
     }
 

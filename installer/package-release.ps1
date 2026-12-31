@@ -15,6 +15,8 @@ foreach ($name in @('mtt-file-manager.exe','mtt-search-service.exe','pdfium.dll'
         throw "Verified release input missing: $name"
     }
 }
+. (Join-Path $PSScriptRoot 'assert-no-upstream-updates.ps1')
+Assert-BdNoUpstreamUpdateClient (Join-Path $release 'mtt-file-manager.exe')
 $pdfium = Join-Path $release 'pdfium.dll'
 if ((Get-FileHash -LiteralPath $pdfium).Hash -ne '1E87882FD4E480FC1CED12D6FB5C1B39F0D920F00A228832422CC8BBC128CB8F') {
     throw 'PDFium DLL SHA-256 mismatch.'

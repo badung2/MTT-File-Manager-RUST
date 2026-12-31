@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$ReleaseDirectory,
     [switch]$ExpectBroken,
+    [switch]$AssertUpdatesHidden,
     [string]$OutputDirectory=(Join-Path $env:GITHUB_WORKSPACE 'settings-caption-proof')
 )
 $ErrorActionPreference = 'Stop'
@@ -71,6 +72,15 @@ public static class MttSettingsCaptionProbe {
         mouse_event(2,0,0,0,UIntPtr.Zero); Thread.Sleep(80); mouse_event(4,0,0,0,UIntPtr.Zero);
         return true;
     }
+    public static void ScrollDown(IntPtr hwnd,int x,int y) {
+        if(GetForegroundWindow()!=hwnd || GetAncestor(WindowFromPoint(new Point {X=x,Y=y}),2)!=hwnd || !SetCursorPos(x,y))
+            throw new InvalidOperationException("Settings scroll target not verified.");
+        Thread.Sleep(120);
+        Point actual;
+        if(!GetCursorPos(out actual) || actual.X!=x || actual.Y!=y || GetForegroundWindow()!=hwnd || GetAncestor(WindowFromPoint(actual),2)!=hwnd)
+            throw new InvalidOperationException("Settings scroll target changed.");
+        mouse_event(0x0800,0,0,-120,UIntPtr.Zero);
+    }
     public static bool Focus(IntPtr hwnd) {
         SetWindowPos(hwnd,new IntPtr(-1),0,0,0,0,0x0013);
         Thread.Sleep(700);
@@ -111,6 +121,13 @@ $null = [MttSettingsCaptionProbe]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $out=New-Item -ItemType Directory -Path $OutputDirectory -Force
 $matches = @(Get-ChildItem -LiteralPath $ReleaseDirectory -Filter 'mtt-file-manager.exe' -Recurse -File)
 if ($matches.Count -ne 1) { throw 'Expected one release executable.' }
+if ($AssertUpdatesHidden) {
+    # Rust's update client uses fixed ASCII endpoint strings. Prove the exact
+    # packaged program is not a legacy update-enabled executable.
+    . (Join-Path $PSScriptRoot '..\..\installer\assert-no-upstream-updates.ps1')
+    Assert-BdNoUpstreamUpdateClient $matches[0].FullName
+    Write-Host "Exact update-free candidate SHA-256: $((Get-FileHash -LiteralPath $matches[0].FullName).Hash)"
+}
 $state = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MTT-File-Manager\state\app_state.db'
 if (Test-Path $state) { throw 'Expected a clean CI app profile.' }
 $env:MTT_CAPTION_FIXTURE_STATE = $state
@@ -124,7 +141,7 @@ with sqlite3.connect(p) as db:
     db.executemany("INSERT INTO user_preferences VALUES (?,?)", [
         ("language","ko-KR"),("theme_mode","light"),("interface_scale","1"),
         ("window_width","980"),("window_height","650"),("window_is_maximized","false"),
-        ("minimize_to_tray","false"),("settings_window_geometry",json.dumps({"x":75.0,"y":0.0,"width":700.0,"height":460.0}))
+        ("minimize_to_tray","false"),("updates_check_on_startup","true"),("settings_window_geometry",json.dumps({"x":75.0,"y":0.0,"width":700.0,"height":460.0}))
     ])
 '@ | python -
 if ($LASTEXITCODE) { throw 'Could not create settings fixture profile.' }
@@ -307,9 +324,75 @@ with sqlite3.connect(uri,uri=True) as db:
     Start-Sleep -Milliseconds 500
     if (Get-SettingsClose) { throw 'Settings upper edge click did not close the modal.' }
     Write-Host 'PASS: former overlapped X points client hit-test, center click and upper edge click close; root caption restores, settings dragged independently inside fixed root.'
+    if ($AssertUpdatesHidden) {
+        function Get-VisibleExact([string]$Name) {
+            $root=[Windows.Automation.AutomationElement]::FromHandle($hwnd)
+            $condition=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$Name)
+            @($root.FindAll([Windows.Automation.TreeScope]::Descendants,$condition) | Where-Object {
+                -not $_.Current.IsOffscreen -and -not $_.Current.BoundingRectangle.IsEmpty
+            })
+        }
+        function Assert-NoUpdateControls {
+            foreach ($name in @('업데이트','BD Explorer 시작 시 업데이트 확인','업데이트 확인','업데이트 다운로드','업데이트 세부 정보 보기','Updates','Check for updates','Download update')) {
+                if (@(Get-VisibleExact $name).Count -ne 0) { throw "Update control is visible despite disabled feature: $name" }
+            }
+        }
+        $null=Open-Settings
+        Start-Sleep -Milliseconds 700
+        $about=@(Get-VisibleExact '정보')
+        if ($about.Count -eq 0) {
+            $general=@(Get-VisibleExact '일반')
+            if ($general.Count -ne 1) { throw 'Could not identify the actual settings navigation.' }
+            $gRect=$general[0].Current.BoundingRectangle
+            for ($j=0;$j -lt 6 -and $about.Count -eq 0;$j++) {
+                [MttSettingsCaptionProbe]::ScrollDown($hwnd,[int]($gRect.Left+$gRect.Width/2),[int]($gRect.Top+$gRect.Height/2))
+                Start-Sleep -Milliseconds 200
+                $about=@(Get-VisibleExact '정보')
+            }
+        }
+        if ($about.Count -ne 1) { throw 'Could not identify the actual About settings control.' }
+        $r=$about[0].Current.BoundingRectangle
+        if (-not [MttSettingsCaptionProbe]::Click($hwnd,[int]($r.Left+$r.Width/2),[int]($r.Top+$r.Height/2))) { throw 'About settings click failed.' }
+        $version=@()
+        for ($j=0;$j -lt 20;$j++) {
+            Start-Sleep -Milliseconds 200
+            $version=@(Get-VisibleExact '버전')
+            if ($version.Count -eq 1 -and @(Get-VisibleExact '저장소').Count -eq 1) { break }
+        }
+        if ($version.Count -ne 1 -or @(Get-VisibleExact '저장소').Count -ne 1) { throw 'Actual About content did not open.' }
+        Start-Sleep -Milliseconds 500
+        if (@(Get-VisibleExact '버전').Count -ne 1 -or @(Get-VisibleExact '저장소').Count -ne 1) { throw 'About content changed before the visual capture.' }
+        Assert-NoUpdateControls
+        Capture-Settings '04-about-no-updates-top'
+        $r=$version[0].Current.BoundingRectangle
+        $scrollX=[int]($r.Left+$r.Width/2);$scrollY=[int]($r.Top+$r.Height/2)
+        # Inspect the entire small About page, not just its initially visible top.
+        for ($j=0;$j -lt 6;$j++) {
+            [MttSettingsCaptionProbe]::ScrollDown($hwnd,$scrollX,$scrollY)
+            Start-Sleep -Milliseconds 200
+            Assert-NoUpdateControls
+        }
+        Start-Sleep -Milliseconds 500
+        if (@(Get-VisibleExact '서드파티').Count -ne 1) { throw 'Could not prove the final About content is reachable.' }
+        Assert-NoUpdateControls
+        Capture-Settings '05-about-no-updates-bottom'
+        Write-Host 'PASS: actual About top and final third-party legal row visible with no update controls; fixed upstream endpoint absent in exact executable.'
+    }
 } finally {
     if (-not $app.HasExited) {
         $null=$app.CloseMainWindow()
         if (-not $app.WaitForExit(6000)) { $app.Kill(); $app.WaitForExit() }
     }
+}
+if ($AssertUpdatesHidden) {
+    @'
+import os, sqlite3
+from pathlib import Path
+uri=Path(os.environ['MTT_CAPTION_FIXTURE_STATE']).resolve().as_uri()+'?mode=ro'
+with sqlite3.connect(uri,uri=True) as db:
+    actual=db.execute("SELECT value FROM user_preferences WHERE key='updates_check_on_startup'").fetchone()
+    assert actual == ('true',), f'Existing update preference unexpectedly changed: {actual!r}'
+print('PASS: existing startup update preference remains true without being acted on.')
+'@ | python -
+    if ($LASTEXITCODE) { throw 'Existing preference was not preserved.' }
 }

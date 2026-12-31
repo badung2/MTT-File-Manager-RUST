@@ -182,7 +182,8 @@ winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] 
 
 [features]
 argus-experiment = []
-default = ["notify-watcher", "online-updates"]
+# BD Explorer has no release channel of its own; do not poll upstream MTT.
+default = ["notify-watcher"]
 notify-watcher = ["notify"]
 online-updates = ["dep:reqwest", "dep:semver"]
 

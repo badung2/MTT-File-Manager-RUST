@@ -69,7 +69,7 @@ pub fn release_startup_cloak_when_painted(app: &mut ImageViewerApp, ctx: &egui::
     }
 
     // The existing final-size/ready-frame gate remains authoritative. Start a
-    // native DComp visual fade only at this already-due reveal, never while
+    // native DComp visual scale and fade only at this already-due reveal, never while
     // hidden or by inserting another wait. A deadline fallback stays instant.
     let hwnd = cloak.hwnd;
     let ready_frames = cloak.ready_frames;
@@ -86,7 +86,8 @@ pub fn release_startup_cloak_when_painted(app: &mut ImageViewerApp, ctx: &egui::
         eframe::egui_wgpu::winit::last_root_present_size(),
         crate::app::startup_timeline::elapsed_ms()
     );
-    log::info!("[OPENING] cold compositor_motion={motion_started}");
+    log::info!("[OPENING] cold compositor_motion={motion_started} effect_ms={}",
+        if motion_started { eframe::wgpu::hal::dx12::OPENING_ANIMATION_MILLISECONDS } else { 0 });
     app.startup_cloak = None;
 }
 

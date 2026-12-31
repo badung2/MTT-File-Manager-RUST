@@ -8,8 +8,8 @@
 .PARAMETER SkipBuild
     Reuse a verified build of the selected variant from its dedicated target directory.
 .PARAMETER Variant
-    Standard (default) checks for updates and opens the release page in a browser.
-    NoUpdate excludes update checks; Both builds each edition.
+    Standard (default) and NoUpdate both exclude upstream update checks in BD Explorer.
+    Both builds both legacy installer filename variants.
 .EXAMPLE
     .\build_installer.ps1
     .\build_installer.ps1 -SkipBuild
@@ -52,6 +52,7 @@ $argusStage = Join-Path $buildTargetDir 'argus-stage'
 . (Join-Path $PSScriptRoot 'verify-argus-staging.ps1')
 $binaries = @('mtt-file-manager.exe', 'mtt-search-service.exe')
 . (Join-Path $PSScriptRoot 'build_paths.ps1')
+. (Join-Path $PSScriptRoot 'assert-no-upstream-updates.ps1')
 $buildRoots = @(Get-InstallerBuildRoots $RepoRoot)
 
 Write-Host "`n=== BD Explorer Installer Build ===" -ForegroundColor Cyan
@@ -97,6 +98,10 @@ if (-not $SkipBuild) {
     }
     $manifest = Get-Content -LiteralPath $buildManifestPath -Raw | ConvertFrom-Json
     if ($manifest.Variant -ne $Variant) { throw 'The existing build is for a different variant.' }
+    if (-not $manifest.PSObject.Properties['OnlineUpdatesDisabled'] -or
+        $manifest.OnlineUpdatesDisabled -isnot [bool] -or -not $manifest.OnlineUpdatesDisabled) {
+        throw 'The existing build predates disabling upstream update checks. Run without -SkipBuild first.'
+    }
     if (-not $manifest.PSObject.Properties['ArgusBundling'] -or -not $manifest.ArgusBundling) {
         throw 'The existing build predates Argus bundling. Run without -SkipBuild first.'
     }
@@ -128,8 +133,9 @@ foreach ($binary in $binaries) {
         $stream.Dispose()
     }
 }
+Assert-BdNoUpstreamUpdateClient (Join-Path $buildOutputDir 'mtt-file-manager.exe')
 if (-not $SkipBuild) {
-    @{ Variant = $Variant; Binaries = $hashes; BuildPathsChecked = $true; ArgusBundling = $true; ArgusSha256 = $argusDigest } |
+    @{ Variant = $Variant; Binaries = $hashes; BuildPathsChecked = $true; ArgusBundling = $true; ArgusSha256 = $argusDigest; OnlineUpdatesDisabled = $true } |
         ConvertTo-Json | Set-Content -LiteralPath $buildManifestPath -Encoding UTF8
 }
 
