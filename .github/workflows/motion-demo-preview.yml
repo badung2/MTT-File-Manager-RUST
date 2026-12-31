@@ -1,0 +1,54 @@
+name: Native opening-motion preview only
+on:
+  push:
+    branches: [magi/20270101-motion-demo-ci]
+    paths: ['tools/windows-motion-demo/**', '.github/workflows/motion-demo-preview.yml']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  motion-demo:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Build the standalone native preview (no Cargo)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio x64 toolchain not found' }
+          $devcmd = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          $output = (New-Item -ItemType Directory -Path demo-output).FullName
+          $exe = Join-Path $output 'BD-Explorer-Opening-Demo-x64.exe'
+          $source = Join-Path $env:GITHUB_WORKSPACE 'tools\windows-motion-demo\demo.cpp'
+          $command = 'call "{0}" -no_logo -arch=x64 -host_arch=x64 && cl.exe /nologo /O2 /MT /EHsc /std:c++17 /utf-8 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /Fe:"{1}" "{2}" /link /SUBSYSTEM:WINDOWS d3d11.lib dxgi.lib dcomp.lib d2d1.lib dwrite.lib dwmapi.lib user32.lib gdi32.lib ole32.lib' -f $devcmd,$exe,$source
+          & cmd.exe /d /c $command
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Native demo compile failed' }
+          Get-Item -LiteralPath $exe | Select-Object Name,Length
+          Get-FileHash -LiteralPath $exe -Algorithm SHA256
+      - name: Verify actual native demo window, motion choices and clean exit
+        run: |
+          powershell.exe -NoProfile -Sta -File tools/windows-motion-demo/smoke.ps1 -Exe demo-output/BD-Explorer-Opening-Demo-x64.exe -OutputDirectory motion-demo-proof
+          if ($LASTEXITCODE -ne 0) { throw 'Actual demo smoke failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: success()
+        with:
+          name: BD-Explorer-Native-Motion-Demo-x64
+          path: demo-output/BD-Explorer-Opening-Demo-x64.exe
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Native-Motion-Demo-proof
+          path: motion-demo-proof/
+          if-no-files-found: warn
+          retention-days: 7
