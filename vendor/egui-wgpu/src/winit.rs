@@ -811,7 +811,9 @@ impl Painter {
             vsync_sec += start.elapsed().as_secs_f32();
         }
         if viewport_id == ViewportId::ROOT {
-            crate::present_record::record_root_present([surface_state.width, surface_state.height]);
+            crate::present_record::record_normal_root_present(
+                [surface_state.width, surface_state.height], &render_state.device, &render_state.queue,
+            );
         }
         surface_state
             .last_presented

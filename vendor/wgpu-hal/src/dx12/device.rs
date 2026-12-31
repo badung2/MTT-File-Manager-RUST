@@ -207,6 +207,7 @@ impl super::Device {
             raw: raw.clone(),
             present_queue,
             idler: super::Idler { fence: idle_fence },
+            opening_fences: Mutex::new(None),
             features,
             shared: Arc::new(shared),
             rtv_pool: Arc::new(Mutex::new(rtv_pool)),

@@ -14,13 +14,16 @@ static ROOT_PRESENT_SIZE: AtomicU64 = AtomicU64::new(0);
 static ROOT_PRESENT_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 // The optional host callback belongs to the root window's UI/present thread.
-// It receives no surface pointers and must only enqueue a native notification,
-// never render or reconfigure the renderer inside its callback.
+// It receives no surface pointers, only the exact device and queue. It may
+// signal completion or enqueue a native notification, but must never wait,
+// render or reconfigure the renderer inside its callback.
 thread_local! {
-    static ROOT_PRESENT_HOOK: Cell<Option<fn(u64, [u32; 2])>> = const { Cell::new(None) };
+    static ROOT_PRESENT_HOOK: Cell<Option<RootPresentHook>> = const { Cell::new(None) };
 }
 
-pub fn set_root_present_hook(hook: Option<fn(u64, [u32; 2])>) {
+pub type RootPresentHook = fn(u64, [u32; 2], &wgpu::Device, &wgpu::Queue);
+
+pub fn set_root_present_hook(hook: Option<RootPresentHook>) {
     ROOT_PRESENT_HOOK.set(hook);
 }
 
@@ -28,11 +31,17 @@ pub fn last_root_present_serial() -> u64 {
     ROOT_PRESENT_SERIAL.load(Ordering::Acquire)
 }
 
-pub(crate) fn record_root_present(size_in_pixels: [u32; 2]) {
+pub(crate) fn record_root_present(size_in_pixels: [u32; 2]) -> u64 {
     let packed = (u64::from(size_in_pixels[0]) << 32) | u64::from(size_in_pixels[1]);
     ROOT_PRESENT_SIZE.store(packed, Ordering::Release);
-    let serial = ROOT_PRESENT_SERIAL.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    if let Some(hook) = ROOT_PRESENT_HOOK.get() { hook(serial, size_in_pixels); }
+    ROOT_PRESENT_SERIAL.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+}
+
+/// Only a normal root Present provides the exact device/queue that submitted
+/// this frame. Deferred live resize has its own completion/geometry contract.
+pub(crate) fn record_normal_root_present(size: [u32; 2], device: &wgpu::Device, queue: &wgpu::Queue) {
+    let serial = record_root_present(size);
+    if let Some(hook) = ROOT_PRESENT_HOOK.get() { hook(serial, size, device, queue); }
 }
 
 /// Size in pixels of the last frame presented on the root viewport, or `None`

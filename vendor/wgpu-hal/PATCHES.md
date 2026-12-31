@@ -12,9 +12,14 @@ enumeration still collects all adapters in DXGI order.
 The host can find its exact already-created DirectComposition target through
 an owning-thread weak HWND registry; the registry does not keep a destroyed
 surface or target alive. The opt-in host calls `IDCompositionVisual3` on that
-visual only. A bounded native holding animation starts at 25 percent opacity
-and ends opaque at 550 ms even if the host stops servicing events. A fresh
-root present can replace the hold with a 120 ms ease-out native opacity
-animation ending at 1.0. The existing swapchain, its alpha mode, window
-geometry and renderer are not changed. A failed or cancelled request restores
-full opacity best effort; unsupported targets simply use their normal path.
+visual only. The optional 120 ms native ease-out animates a ready visual from
+25 percent to full opacity. A resident window is temporarily DWM-cloaked
+before its ordinary native show. The host signals distinct, persistent native
+DX12 fences on the exact render and presentation queues after a normal root
+Present. One background waiter waits both with a shared deadline and requests
+a DWM flush. Its private generation-qualified completion releases the cloak;
+the native HWND deadline fails open if the compositor stalls. No GPU polling
+lock or DWM wait is held by the UI thread. The existing swapchain, alpha mode,
+geometry, renderer and native close path are unchanged. OS-disabled motion
+uses the same readiness gate without changing opacity; unsupported targets
+simply use their normal path.

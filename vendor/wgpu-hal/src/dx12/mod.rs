@@ -77,7 +77,7 @@ mod command;
 mod conv;
 mod dcomp;
 // Optional host opening transition on its already-existing DirectComposition visual.
-pub use dcomp::{OPENING_PREARM_DURATION, animate_opening_for_window, finish_opening_for_window, opening_animation_active, opening_visual_available, opening_visual_prepared, prepare_opening_for_window};
+pub use dcomp::{animate_opening_for_window, finish_opening_for_window, opening_animation_active, opening_visual_available};
 mod descriptor;
 mod device;
 mod device_creation;
@@ -750,6 +750,9 @@ pub struct Device {
     raw: Direct3D12::ID3D12Device,
     present_queue: Direct3D12::ID3D12CommandQueue,
     idler: Idler,
+    // Allocated at the first opt-in opening only; persistent until device teardown
+    // so a timed-out/partially signalled fence cannot be freed prematurely.
+    opening_fences: Mutex<Option<OpeningFenceState>>,
     features: wgt::Features,
     shared: Arc<DeviceShared>,
     options: wgt::Dx12BackendOptions,
@@ -1087,6 +1090,65 @@ unsafe impl Sync for Fence {}
 impl Fence {
     pub fn raw_fence(&self) -> &Direct3D12::ID3D12Fence {
         &self.raw
+    }
+}
+
+/// Completion of the already-submitted root render and its native presentation
+/// queue. The two independent fence values are signalled after the normal
+/// Present, without waiting or acquiring additional swapchain buffers.
+struct OpeningFenceState {
+    fences: [Fence; 2],
+    value: u64,
+}
+
+pub struct OpeningFences([Fence; 2], u64);
+
+impl OpeningFences {
+    /// # Safety
+    /// Both handles must be from the same live wgpu DX12 device and the caller
+    /// must order this after the exact root submission and normal Present.
+    pub unsafe fn signal(device: &Device, queue: &Queue) -> Option<Self> {
+        let mut state = device.opening_fences.lock();
+        if state.is_none() {
+            let create = || -> Option<Fence> {
+                let raw: Direct3D12::ID3D12Fence = unsafe {
+                    device.raw_device().CreateFence(0, Direct3D12::D3D12_FENCE_FLAG_NONE)
+                }.ok()?;
+                Some(Fence { raw })
+            };
+            *state = Some(OpeningFenceState { fences: [create()?, create()?], value: 0 });
+        }
+        let state = state.as_mut()?;
+        // Separate monotonic fence timelines. The native handles remain
+        // owned by the device even if either signal fails or a wait times out.
+        state.value = state.value.checked_add(1)?;
+        let value = state.value;
+        unsafe { queue.as_raw().Signal(&state.fences[0].raw, value) }.ok()?;
+        unsafe { device.raw_queue().Signal(&state.fences[1].raw, value) }.ok()?;
+        Some(Self([Fence { raw: state.fences[0].raw.clone() }, Fence { raw: state.fences[1].raw.clone() }], value))
+    }
+
+    /// Wait only on our own native fence objects, never through wgpu device
+    /// polling locks. This is called on the single background opening waiter.
+    /// Both waits share the same bounded deadline.
+    pub fn wait(&self, timeout: core::time::Duration) -> bool {
+        let since = std::time::Instant::now();
+        for fence in &self.0 {
+            let completed = unsafe { fence.raw.GetCompletedValue() };
+            if completed == u64::MAX { return false; }
+            if completed >= self.1 { continue; }
+            let Ok(event) = Event::create(false, false) else { return false; };
+            if unsafe { fence.raw.SetEventOnCompletion(self.1, event.0) }.is_err() { return false; }
+            let Some(remaining) = timeout.checked_sub(since.elapsed()) else { return false; };
+            let status = unsafe {
+                Threading::WaitForSingleObject(event.0, remaining.as_millis().min(u32::MAX as u128) as u32)
+            };
+            let completed = unsafe { fence.raw.GetCompletedValue() };
+            if status != Foundation::WAIT_OBJECT_0 || completed == u64::MAX || completed < self.1 {
+                return false;
+            }
+        }
+        true
     }
 }
 

@@ -49,7 +49,7 @@ pub(crate) fn arm_after_open(app: &ImageViewerApp, hwnd: HWND, ctx: &eframe::egu
     }
     if opening_motion::arm_resident(hwnd) {
         // One existing egui repaint deadline is only a fail-open, not a fade
-        // loop. Native DirectComposition animates independently after Present.
-        ctx.request_repaint_after(opening_motion::MAX_PREARM);
+        // loop. The exact native completion waiter posts the ready message.
+        ctx.request_repaint_after(opening_motion::MAX_REVEAL_WAIT);
     }
 }

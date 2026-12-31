@@ -139,7 +139,7 @@ fn show_window_inner(hwnd: HWND, prepare_opening: bool) {
     coordinator::mark_visible();
     // Stop an in-flight background trim before the window pages back in.
     crate::app::state::cancel_pending_working_set_trim_for_native_restore();
-    // Keep native visibility and focus order; do not pre-arm a paged-out
+    // Keep native visibility and focus order; do not cloak a paged-out
     // compositor before cancelling the already-existing background trim.
     if prepare_opening { super::opening_motion::prepare_resident(hwnd); }
     unsafe {

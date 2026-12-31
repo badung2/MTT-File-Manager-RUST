@@ -129,7 +129,6 @@ impl InnerState {
 struct OpeningVisual {
     inner: Weak<InnerState>,
     active_until: Option<Instant>,
-    prepared: bool,
 }
 
 std::thread_local! {
@@ -143,7 +142,6 @@ fn remember_visual(hwnd: HWND, inner: &Arc<InnerState>) {
         visuals.insert(hwnd.0 as isize, OpeningVisual {
             inner: Arc::downgrade(inner),
             active_until: None,
-            prepared: false,
         });
     });
 }
@@ -156,22 +154,13 @@ pub fn opening_visual_available(hwnd: isize) -> bool {
     opening_visual(hwnd).is_some()
 }
 
-/// The same registered visual must still hold the pre-armed opacity. If the
-/// swapchain/target was recreated, its new visual already starts fully opaque.
-pub fn opening_visual_prepared(hwnd: isize) -> bool {
-    OPENING_VISUALS.with(|visuals| visuals.borrow().get(&hwnd).is_some_and(|entry| {
-        entry.prepared && entry.inner.strong_count() != 0
-    }))
-}
-
 pub fn opening_animation_active(hwnd: isize) -> bool {
     OPENING_VISUALS.with(|visuals| visuals.borrow().get(&hwnd).is_some_and(|entry| {
-        entry.inner.strong_count() != 0 && (entry.prepared || entry.active_until.is_some_and(|until| Instant::now() < until))
+        entry.inner.strong_count() != 0 && entry.active_until.is_some_and(|until| Instant::now() < until)
     }))
 }
 
 const OPEN_SECONDS: f64 = 0.12;
-pub const OPENING_PREARM_DURATION: Duration = Duration::from_millis(550);
 const OPEN_INITIAL_OPACITY: f32 = 0.25;
 fn opacity_coefficients() -> [f32; 4] {
     let remaining = 1.0 - OPEN_INITIAL_OPACITY;
@@ -207,59 +196,18 @@ fn animate_visual(inner: &InnerState) -> windows_core::Result<()> {
     Ok(())
 }
 
-/// Keep an already hidden, eligible visual at the first visible opacity.
-/// The actual fade is started only after a new frame has been presented.
-/// Commit is asynchronous; never wait for the compositor inside a show call.
-pub fn prepare_opening_for_window(hwnd: isize) -> bool {
-    let Some(inner) = opening_visual(hwnd) else { return false; };
-    let Ok(visual) = inner.visual.cast::<DirectComposition::IDCompositionVisual3>() else { return false; };
-    // Do not install indefinite static opacity. A constant native animation
-    // has an independent opaque endpoint at the fail-open deadline even if
-    // the host stops pumping its timer or a subsequent reset fails. A fresh
-    // real Present replaces this holding animation with the actual short fade.
-    let prepare = || -> windows_core::Result<()> {
-        unsafe {
-            let hold = inner.device.CreateAnimation()?;
-            hold.AddCubic(0.0, OPEN_INITIAL_OPACITY, 0.0, 0.0, 0.0)?;
-            hold.End(OPENING_PREARM_DURATION.as_secs_f64(), 1.0)?;
-            visual.SetOpacity(&hold)?;
-            inner.device.Commit()?;
-        }
-        Ok(())
-    };
-    if let Err(error) = prepare() {
-        unsafe {
-            let _ = visual.SetOpacity2(1.0);
-            let _ = inner.device.Commit();
-        }
-        log::debug!("DirectComposition opening pre-arm unavailable: {error}");
-        return false;
-    }
-    OPENING_VISUALS.with(|visuals| {
-        if let Some(entry) = visuals.borrow_mut().get_mut(&hwnd) {
-            if Weak::ptr_eq(&entry.inner, &Arc::downgrade(&inner)) {
-                entry.prepared = true;
-                entry.active_until = None;
-            }
-        }
-    });
-    true
-}
-
 /// Start one native compositor opacity animation on the exact registered
 /// visual. The compositor continues without an application redraw loop.
 pub fn animate_opening_for_window(hwnd: isize) -> bool {
     let Some(inner) = opening_visual(hwnd) else { return false; };
     if let Err(error) = animate_visual(&inner) {
         log::debug!("DirectComposition opening opacity unavailable: {error}");
-        // A resident show may have pre-armed the visual at low opacity.
         finish_opening_for_window(hwnd);
         return false;
     }
     OPENING_VISUALS.with(|visuals| {
         if let Some(entry) = visuals.borrow_mut().get_mut(&hwnd) {
             if Weak::ptr_eq(&entry.inner, &Arc::downgrade(&inner)) {
-                entry.prepared = false;
                 entry.active_until = Some(Instant::now() + Duration::from_millis(200));
             }
         }
@@ -268,18 +216,14 @@ pub fn animate_opening_for_window(hwnd: isize) -> bool {
 }
 
 /// A rapid user close must not race an unfinished opening opacity animation.
-/// Also clear the pre-armed value if a visible frame never arrived. Ordinary
-/// close after the brief opening has no additional native commit.
+/// Ordinary close after the brief opening has no additional native commit.
 pub fn finish_opening_for_window(hwnd: isize) {
     let inner = OPENING_VISUALS.with(|visuals| {
         let mut visuals = visuals.borrow_mut();
         let entry = visuals.get_mut(&hwnd)?;
-        // The native holding animation has a bounded opaque endpoint too,
-        // but cancel it immediately when possible. A completed fade already
-        // ends opaque; normal close long afterwards adds no native commit.
-        let prepared = core::mem::take(&mut entry.prepared);
-        let animated = entry.active_until.take().is_some_and(|until| Instant::now() < until);
-        if !prepared && !animated { return None; }
+        // A completed fade already ends opaque; normal close long afterwards
+        // adds no native commit.
+        if !entry.active_until.take().is_some_and(|until| Instant::now() < until) { return None; }
         entry.inner.upgrade()
     });
     let Some(inner) = inner else { return; };

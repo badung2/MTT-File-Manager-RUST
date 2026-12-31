@@ -1,12 +1,15 @@
 //! Optional native compositor opening motion for the existing DX12 root visual.
 //! A DComp visual is not the whole HWND; independently hosted children must not
-//! fade separately from their parent. No window style/position changes or sleeps.
+//! fade separately from their parent. A short native cloak holds an eligible
+//! resident root only until its real queued rendering and DWM work completes.
 
 use windows::core::BOOL;
-use std::{cell::RefCell, time::{Duration, Instant}};
+use std::{cell::RefCell, sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering}}, time::{Duration, Instant}};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetClientRect, GetWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible, IsZoomed, KillTimer, PostMessageW, SetTimer, WM_APP,
+    EnumChildWindows, EnumWindows, GetClientRect, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, KillTimer, PostMessageW, SetForegroundWindow, SetTimer, WM_APP,
     SystemParametersInfoW, ANIMATIONINFO, GW_OWNER, GWL_EXSTYLE,
     SPI_GETANIMATION, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     WS_EX_NOREDIRECTIONBITMAP,
@@ -73,40 +76,55 @@ pub(crate) fn start(hwnd: HWND) -> bool {
 }
 
 pub(crate) fn active(hwnd: HWND) -> bool {
-    eframe::wgpu::hal::dx12::opening_animation_active(hwnd.0 as isize)
+    RESIDENT.with(|state| state.borrow().pending.as_ref().is_some_and(|p| p.target.hwnd == hwnd))
+        || eframe::wgpu::hal::dx12::opening_animation_active(hwnd.0 as isize)
 }
 
 pub(crate) fn finish(hwnd: HWND) {
-    cancel_resident(hwnd);
+    if let Some(pending) = take_pending(hwnd) { release_cloak(&pending); }
     eframe::wgpu::hal::dx12::finish_opening_for_window(hwnd.0 as isize);
 }
 
-/// Posted by the present hook, processed by the existing root HWND subclass.
-/// The generation is checked; WM_APP messages alone cannot complete a fade.
+/// Posted by the native completion waiter, processed by the exact root HWND.
+/// The generation and internal completion state must both match.
 pub(crate) const READY_MESSAGE: u32 = WM_APP + 0x3A5;
-pub(crate) const MAX_PREARM: Duration = eframe::wgpu::hal::dx12::OPENING_PREARM_DURATION;
+pub(crate) const MAX_REVEAL_WAIT: Duration = Duration::from_millis(550);
 pub(crate) const TIMEOUT_TIMER_ID: usize = 0x4D54543A;
+const COMPLETE: u8 = 1;
+const FAILED: u8 = 2;
+const CANCELLED: u8 = 3;
 
 #[derive(Clone, Copy)]
 struct HiddenTarget { hwnd: HWND, expect_maximized: bool }
-#[derive(Clone, Copy)]
+
+#[derive(Clone)]
+struct Submitted {
+    serial: u64,
+    size: [u32; 2],
+    status: Arc<AtomicU8>,
+}
+
+#[derive(Clone)]
 struct Pending {
     target: HiddenTarget,
     generation: usize,
     since: Instant,
     after_serial: Option<u64>,
-    posted: bool,
+    submitted: Option<Submitted>,
+    previous_foreground: HWND,
+    last_input: Option<u32>,
 }
 
 impl Pending {
-    fn fresh(self, serial: u64) -> bool {
+    fn fresh(&self, serial: u64) -> bool {
         self.after_serial.is_some_and(|baseline| serial > baseline)
     }
-    fn accepts_ready(self, hwnd: HWND, generation: usize) -> bool {
-        self.target.hwnd == hwnd && self.generation == generation && self.posted
+    fn accepts_ready(&self, hwnd: HWND, generation: usize) -> bool {
+        self.target.hwnd == hwnd && self.generation == generation
+            && self.submitted.as_ref().is_some_and(|frame| matches!(frame.status.load(Ordering::Acquire), COMPLETE | FAILED))
     }
-    fn expired(self, now: Instant) -> bool {
-        now.saturating_duration_since(self.since) >= MAX_PREARM
+    fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) >= MAX_REVEAL_WAIT
     }
 }
 
@@ -114,66 +132,75 @@ impl Pending {
 struct ResidentOpening {
     target: Option<HiddenTarget>,
     pending: Option<Pending>,
+    uncloak_retry: Option<HWND>,
     generation: usize,
 }
 
 thread_local! { static RESIDENT: RefCell<ResidentOpening> = RefCell::new(ResidentOpening::default()); }
+// DwmFlush has no timeout argument. Only one waiter can exist per process;
+// the HWND's native deadline is independent, and the waiter drops the native
+// fence objects before entering DwmFlush. A stalled waiter cannot accumulate
+// threads or keep a later opening cloaked.
+static WORKER_BUSY: AtomicBool = AtomicBool::new(false);
+
+fn last_input_tick() -> Option<u32> {
+    let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe { GetLastInputInfo(&mut last).as_bool() }.then_some(last.dwTime)
+}
 
 /// Only the owning application's actual hide path can mark an eligible root.
 /// A login-hidden startup may not have created its DComp surface yet; check
-/// the exact registered visual again at the user's actual open request.
+/// its registered visual again at the user's actual open request.
 pub(crate) fn remember_hidden(hwnd: HWND, eligible: bool, expect_maximized: bool) {
     RESIDENT.with(|state| state.borrow_mut().target = eligible.then_some(HiddenTarget { hwnd, expect_maximized }));
-    eframe::egui_wgpu::winit::set_root_present_hook(eligible.then_some(on_root_present as fn(u64, [u32; 2])));
 }
 
-/// Normal tray/open entry only. The hidden HWND remains hidden until the
-/// existing native ShowWindow call. Keep its visual at the visible initial
-/// opacity before showing, rather than running an animation during a wait or
-/// displaying a full frame and then dimming it again. No DWM cloak or focus change.
+/// Keep the existing native shown/maximized state so the renderer may paint,
+/// but do not expose a newly remapped black swapchain. This is a readiness
+/// gate even with system motion disabled, not an animation delay. Reuse the
+/// same DWM cloak as cold startup, only for this eligible hidden root.
 pub(crate) fn prepare_resident(hwnd: HWND) {
     let target = RESIDENT.with(|state| {
         let state = state.borrow();
-        state.target.filter(|target| target.hwnd == hwnd && state.pending.is_none())
+        state.target.filter(|target| target.hwnd == hwnd && state.pending.is_none() && state.uncloak_retry.is_none())
     });
     let Some(target) = target else { return; };
-    if unsafe { IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() }
-        || !supports(hwnd) || !system_animation_enabled() || independent_surface_visible(hwnd)
+    if WORKER_BUSY.load(Ordering::Acquire) || unsafe { IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() }
+        || !supports(hwnd) || independent_surface_visible(hwnd)
     { return; }
     let since = Instant::now();
-    if !eframe::wgpu::hal::dx12::prepare_opening_for_window(hwnd.0 as isize) { return; }
-    if since.elapsed() >= MAX_PREARM {
-        eframe::wgpu::hal::dx12::finish_opening_for_window(hwnd.0 as isize);
-        return;
-    }
+    let previous_foreground = unsafe { GetForegroundWindow() };
+    let last_input = last_input_tick();
+    if !super::window_cloak::set_window_cloaked(hwnd, true) { return; }
     RESIDENT.with(|state| {
         let mut state = state.borrow_mut();
         state.generation = state.generation.wrapping_add(1).max(1);
-        state.pending = Some(Pending { target, generation: state.generation, since, after_serial: None, posted: false });
+        state.pending = Some(Pending { target, generation: state.generation, since, after_serial: None,
+            submitted: None, previous_foreground, last_input });
     });
-    // Native one-shot guard is useful even when the renderer never reaches
-    // another logic/paint callback. The timer is killed on ready/cancel.
-    if unsafe { SetTimer(Some(hwnd), TIMEOUT_TIMER_ID, MAX_PREARM.as_millis() as u32, None) } == 0 {
+    // Fail open on timer failure, before the ordinary native ShowWindow.
+    if unsafe { SetTimer(Some(hwnd), TIMEOUT_TIMER_ID, MAX_REVEAL_WAIT.as_millis() as u32, None) } == 0 {
         finish(hwnd);
         return;
     }
-    log::info!("[OPENING] resident compositor pre-armed");
+    log::info!("[OPENING] resident ready gate cloaked");
 }
 
 /// Called after the actual existing Open action (including any saved maximize
-/// command) is consumed. Never accept a stale present from the hidden session.
+/// command) is consumed. Force one normal, final-size, post-arm root Present.
 pub(crate) fn arm_resident(hwnd: HWND) -> bool {
-    RESIDENT.with(|state| {
+    let armed = RESIDENT.with(|state| {
         let mut state = state.borrow_mut();
         let Some(pending) = state.pending.as_mut().filter(|p| p.target.hwnd == hwnd) else { return false; };
         if pending.after_serial.is_some() { return false; }
         pending.after_serial = Some(eframe::egui_wgpu::winit::last_root_present_serial());
-        // The first native ShowWindow may already have invalidated/presented
-        // an otherwise identical frame before this Open action was consumed.
-        // Make the existing repaint carry a truly fresh post-arm Present.
-        eframe::egui_wgpu::winit::invalidate_presented_frames();
         true
-    })
+    });
+    if armed {
+        eframe::egui_wgpu::winit::set_root_present_hook(Some(on_root_present));
+        eframe::egui_wgpu::winit::invalidate_presented_frames();
+    }
+    armed
 }
 
 fn at_final_client(target: HiddenTarget, presented: [u32; 2]) -> bool {
@@ -188,78 +215,163 @@ fn at_final_client(target: HiddenTarget, presented: [u32; 2]) -> bool {
     }
 }
 
-fn on_root_present(serial: u64, size: [u32; 2]) {
-    let pending = RESIDENT.with(|state| state.borrow().pending);
-    let Some(pending) = pending.filter(|p| !p.posted && p.fresh(serial)) else { return; };
+fn publish_completion(hwnd: isize, generation: usize, status: &AtomicU8, result: u8) {
+    if status.compare_exchange(0, result, Ordering::AcqRel, Ordering::Acquire).is_err() { return; }
+    // Cancelled or destroyed roots must not receive a late cross-process
+    // HWND notification. The receiver also checks its private generation.
+    let hwnd = HWND(hwnd as *mut _);
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)); }
+    if pid == std::process::id() && status.load(Ordering::Acquire) == result {
+        unsafe { let _ = PostMessageW(Some(hwnd), READY_MESSAGE, WPARAM(generation), LPARAM(0)); }
+    }
+}
+
+fn on_root_present(serial: u64, size: [u32; 2], device: &eframe::wgpu::Device, queue: &eframe::wgpu::Queue) {
+    let pending = RESIDENT.with(|state| state.borrow().pending.clone());
+    let Some(pending) = pending.filter(|p| p.submitted.is_none() && p.fresh(serial) && !p.expired(Instant::now())) else { return; };
     if !at_final_client(pending.target, size) { return; }
-    // Inside the renderer, only enqueue a native message. No synchronous
-    // window redraw, composition commit, or UI mutation while painting.
+    // Once the exact current-size frame is submitted, signal the same DX12
+    // graphics and presentation queues while the HAL handles are live. Their
+    // guards are dropped before the worker, which waits only native fences.
+    let status = Arc::new(AtomicU8::new(0));
     RESIDENT.with(|state| {
-        if let Some(p) = state.borrow_mut().pending.as_mut().filter(|p| p.generation == pending.generation) { p.posted = true; }
+        if let Some(p) = state.borrow_mut().pending.as_mut().filter(|p| p.generation == pending.generation) {
+            p.submitted = Some(Submitted { serial, size, status: Arc::clone(&status) });
+        }
     });
-    if unsafe { PostMessageW(Some(pending.target.hwnd), READY_MESSAGE, WPARAM(pending.generation), LPARAM(0)) }.is_err() {
-        RESIDENT.with(|state| {
-            if let Some(p) = state.borrow_mut().pending.as_mut().filter(|p| p.generation == pending.generation) { p.posted = false; }
-        });
+    eframe::egui_wgpu::winit::set_root_present_hook(None);
+    let hwnd = pending.target.hwnd.0 as isize;
+    let generation = pending.generation;
+    if WORKER_BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        publish_completion(hwnd, generation, &status, FAILED);
+        return;
+    }
+    let fences = (|| {
+        use eframe::wgpu::hal::{api::Dx12, dx12::OpeningFences};
+        // These are the exact matching device and queue passed by the normal
+        // root renderer immediately after its own Present. The additional
+        // queue Signals only order completion; they mutate no GPU resources.
+        let device = unsafe { device.as_hal::<Dx12>() }?;
+        let queue = unsafe { queue.as_hal::<Dx12>() }?;
+        unsafe { OpeningFences::signal(&device, &queue) }
+    })();
+    let Some(fences) = fences else {
+        WORKER_BUSY.store(false, Ordering::Release);
+        publish_completion(hwnd, generation, &status, FAILED);
+        return;
+    };
+    let since = pending.since;
+    // Keep the owning wgpu device alive while its native fences are pending;
+    // neither the worker nor its waits acquire wgpu polling/submission locks.
+    let device_lifetime = (*device).clone();
+    let worker_status = Arc::clone(&status);
+    let worker = std::thread::Builder::new().name("resident-open-ready".into()).spawn(move || {
+        struct ReleaseWorker;
+        impl Drop for ReleaseWorker {
+            fn drop(&mut self) { WORKER_BUSY.store(false, Ordering::Release); }
+        }
+        let _release = ReleaseWorker;
+        let gpu_start = Instant::now();
+        let gpu_ready = MAX_REVEAL_WAIT.checked_sub(since.elapsed()).is_some_and(|remaining| fences.wait(remaining));
+        drop(fences);
+        drop(device_lifetime);
+        let gpu_ms = gpu_start.elapsed().as_millis();
+        // Never call a blocking DWM or GPU wait from the UI thread. Flush
+        // queued application DirectX surface work after both fences finish;
+        // the native HWND timer can release even if DWM stalls here.
+        let dwm_start = Instant::now();
+        let ready = gpu_ready && worker_status.load(Ordering::Acquire) == 0
+            && since.elapsed() < MAX_REVEAL_WAIT && unsafe { DwmFlush().is_ok() };
+        log::info!("[OPENING] resident completion gpu_ready={gpu_ready} dwm_ready={ready} gpu_ms={gpu_ms} dwm_ms={} elapsed_ms={}",
+            dwm_start.elapsed().as_millis(), since.elapsed().as_millis());
+        publish_completion(hwnd, generation, &worker_status, if ready { COMPLETE } else { FAILED });
+    });
+    if worker.is_err() {
+        WORKER_BUSY.store(false, Ordering::Release);
+        publish_completion(hwnd, generation, &status, FAILED);
     }
 }
 
 pub(crate) fn handle_ready(hwnd: HWND, generation: usize) {
-    let pending = RESIDENT.with(|state| state.borrow().pending);
+    let pending = RESIDENT.with(|state| state.borrow().pending.clone());
     let Some(pending) = pending.filter(|p| p.accepts_ready(hwnd, generation)) else { return; };
-    if pending.expired(Instant::now()) { expire(hwnd); return; }
-    if !pending.fresh(eframe::egui_wgpu::winit::last_root_present_serial())
-        || !eframe::egui_wgpu::winit::last_root_present_size().is_some_and(|size| at_final_client(pending.target, size))
-    {
-        RESIDENT.with(|state| {
-            if let Some(p) = state.borrow_mut().pending.as_mut().filter(|p| p.generation == generation) { p.posted = false; }
-        });
-        return;
-    }
-    cancel_resident(hwnd); // Clear pending before the native compositor call.
-    // A recreated surface is already opaque; do not dim it after its first
-    // full-bright present. Only animate the exact still-pre-armed visual.
-    let started = eframe::wgpu::hal::dx12::opening_visual_prepared(hwnd.0 as isize) && start(hwnd);
-    if !started { eframe::wgpu::hal::dx12::finish_opening_for_window(hwnd.0 as isize); }
-    log::info!("[OPENING] resident compositor_motion={started} ready_ms={}", pending.since.elapsed().as_millis());
+    let submitted = pending.submitted.as_ref().unwrap();
+    let ready = submitted.status.load(Ordering::Acquire) == COMPLETE
+        && !pending.expired(Instant::now()) && pending.fresh(submitted.serial)
+        && at_final_client(pending.target, submitted.size)
+        && eframe::egui_wgpu::winit::last_root_present_size() == Some(submitted.size);
+    let Some(pending) = take_pending(hwnd) else { return; };
+    // Same as the existing cold reveal: only animate an already-ready root,
+    // and only if system motion and the independent-surface guards allow it.
+    let started = ready && start(hwnd);
+    let released = release_cloak(&pending);
+    if !released { eframe::wgpu::hal::dx12::finish_opening_for_window(hwnd.0 as isize); }
+    log::info!("[OPENING] resident compositor_motion={} completed={ready} uncloak={released} ready_ms={}",
+        started && released, pending.since.elapsed().as_millis());
 }
 
-fn cancel_resident(hwnd: HWND) {
-    let cancelled = RESIDENT.with(|state| {
+fn take_pending(hwnd: HWND) -> Option<Pending> {
+    let pending = RESIDENT.with(|state| {
         let mut state = state.borrow_mut();
-        if state.pending.is_some_and(|p| p.target.hwnd == hwnd) { state.pending = None; true } else { false }
+        if state.pending.as_ref().is_some_and(|p| p.target.hwnd == hwnd) { state.pending.take() } else { None }
     });
-    if cancelled { unsafe { let _ = KillTimer(Some(hwnd), TIMEOUT_TIMER_ID); } }
+    if let Some(pending) = &pending {
+        if let Some(frame) = &pending.submitted { frame.status.store(CANCELLED, Ordering::Release); }
+        eframe::egui_wgpu::winit::set_root_present_hook(None);
+        unsafe { let _ = KillTimer(Some(hwnd), TIMEOUT_TIMER_ID); }
+    }
+    pending
 }
 
-/// A dedicated one-shot native timer, the UI repaint deadline and the
-/// existing tray timer provide a fail-open.
-/// No extra animation frames or waits are requested. A hidden/failed surface
-/// must never remain permanently at the pre-armed opacity.
+fn release_cloak(pending: &Pending) -> bool {
+    let hwnd = pending.target.hwnd;
+    let released = super::window_cloak::set_window_cloaked(hwnd, false);
+    if !released {
+        log::warn!("[OPENING] resident uncloak failed; retry on native coordinator");
+        RESIDENT.with(|state| state.borrow_mut().uncloak_retry = Some(hwnd));
+    } else if unsafe { IsWindowVisible(hwnd).as_bool() && GetForegroundWindow() == pending.previous_foreground }
+        && pending.last_input.is_some() && pending.last_input == last_input_tick()
+    {
+        // Preserve the original explicit restore if DWM temporarily refused
+        // native foreground while cloaked. Do not steal a new user's focus.
+        unsafe { let _ = SetForegroundWindow(hwnd); }
+    }
+    released
+}
+
+/// Native one-shot timer + existing UI/coordinator tick fail open, even if a
+/// GPU submission or DWM flush never returns. A later open cannot use a stale
+/// waiter, and a release failure is retried on the existing coordinator.
 pub(crate) fn expire(hwnd: HWND) {
-    let timed_out = RESIDENT.with(|state| state.borrow().pending.is_some_and(|p| p.target.hwnd == hwnd && p.expired(Instant::now())));
+    let retry = RESIDENT.with(|state| state.borrow().uncloak_retry == Some(hwnd));
+    if retry && super::window_cloak::set_window_cloaked(hwnd, false) {
+        RESIDENT.with(|state| state.borrow_mut().uncloak_retry = None);
+    }
+    let timed_out = RESIDENT.with(|state| state.borrow().pending.as_ref().is_some_and(|p| p.target.hwnd == hwnd && p.expired(Instant::now())));
     if timed_out {
         finish(hwnd);
-        log::info!("[OPENING] resident pre-arm deadline; restored full opacity");
+        log::warn!("[OPENING] resident ready gate deadline; failed open");
     }
 }
 
 pub(crate) fn handle_timeout(hwnd: HWND) {
-    let pending = RESIDENT.with(|state| state.borrow().pending.filter(|p| p.target.hwnd == hwnd));
-    if pending.is_none() {
+    let has_pending = RESIDENT.with(|state| state.borrow().pending.as_ref().is_some_and(|p| p.target.hwnd == hwnd));
+    if !has_pending {
         unsafe { let _ = KillTimer(Some(hwnd), TIMEOUT_TIMER_ID); }
     } else {
-        // KillTimer does not purge a previously posted WM_TIMER. A stale
-        // message after rapid close/reopen must not end the next generation.
+        // A stale posted WM_TIMER from rapid close/reopen cannot end the new
+        // generation until its own age has actually reached the deadline.
         expire(hwnd);
     }
 }
 
 pub(crate) fn forget(hwnd: HWND) {
-    cancel_resident(hwnd);
+    finish(hwnd);
     RESIDENT.with(|state| {
         let mut state = state.borrow_mut();
         if state.target.is_some_and(|target| target.hwnd == hwnd) { state.target = None; }
+        if state.uncloak_retry == Some(hwnd) { state.uncloak_retry = None; }
     });
     eframe::egui_wgpu::winit::set_root_present_hook(None);
 }
@@ -270,7 +382,7 @@ mod tests {
     #[test]
     fn resident_open_does_not_accept_the_old_frame_or_a_frame_before_arming() {
         let mut p = Pending { target: HiddenTarget { hwnd: HWND::default(), expect_maximized: false },
-            generation: 3, since: Instant::now(), after_serial: None, posted: false };
+            generation: 3, since: Instant::now(), after_serial: None, submitted: None, previous_foreground: HWND::default(), last_input: None };
         assert!(!p.fresh(8));
         p.after_serial = Some(8);
         assert!(!p.fresh(7));
@@ -282,13 +394,18 @@ mod tests {
         let hwnd = HWND(1 as *mut _);
         let now = Instant::now();
         let mut p = Pending { target: HiddenTarget { hwnd, expect_maximized: false },
-            generation: 9, since: now, after_serial: Some(3), posted: false };
+            generation: 9, since: now, after_serial: Some(3), submitted: None, previous_foreground: HWND::default(), last_input: None };
         assert!(!p.accepts_ready(hwnd, 9));
-        p.posted = true;
+        let status = Arc::new(AtomicU8::new(0));
+        p.submitted = Some(Submitted { serial: 4, size: [800,600], status: Arc::clone(&status) });
+        assert!(!p.accepts_ready(hwnd, 9));
+        status.store(CANCELLED, Ordering::Release);
+        assert!(!p.accepts_ready(hwnd, 9));
+        status.store(COMPLETE, Ordering::Release);
         assert!(!p.accepts_ready(hwnd, 8));
         assert!(!p.accepts_ready(HWND(2 as *mut _), 9));
         assert!(p.accepts_ready(hwnd, 9));
-        assert!(!p.expired(now + MAX_PREARM - Duration::from_millis(1)));
-        assert!(p.expired(now + MAX_PREARM));
+        assert!(!p.expired(now + MAX_REVEAL_WAIT - Duration::from_millis(1)));
+        assert!(p.expired(now + MAX_REVEAL_WAIT));
     }
 }

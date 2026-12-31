@@ -157,11 +157,30 @@ fn only_headers_move_with_an_arrow_cursor_and_commit_on_release() {
         true,
     );
     assert_eq!(row.sort, None);
-    assert_eq!(layout.columns.last().unwrap().id, ColumnId::Name);
-    let (_, committed) = frame(&ctx, &mut layout, vec![], "left", None, true);
     assert_eq!(
-        text_position(&committed, "TotalSpace").x,
+        layout.columns,
+        vec![
+            original.columns[1].clone(),
+            original.columns[2].clone(),
+            original.columns[0].clone(),
+        ]
+    );
+    let (_, committed) = frame(&ctx, &mut layout, vec![], "left", None, true);
+    // Name has an additional eight-point Explorer inset. Compare each column
+    // with its own baseline so the committed geometry preserves that inset.
+    let name_width = original.columns[0].width;
+    let first_non_name_x = text_position(&baseline, "TotalSpace").x - name_width;
+    assert_eq!(text_position(&baseline, "Name").x, first_non_name_x + 8.0);
+    assert_eq!(text_position(&committed, "TotalSpace").x, first_non_name_x);
+    assert_eq!(
+        text_position(&committed, "FreeSpace").x,
+        text_position(&baseline, "FreeSpace").x - name_width
+    );
+    assert_eq!(
+        text_position(&committed, "Name").x,
         text_position(&baseline, "Name").x
+            + original.columns[1].width
+            + original.columns[2].width
     );
 }
 
