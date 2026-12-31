@@ -14,6 +14,12 @@ mod instance_number;
 pub(crate) use instance_number::get as instance_number;
 
 pub const ALLOW_MULTIPLE_INSTANCES_KEY: &str = "allow_multiple_instances";
+/// Retain the existing key so an explicit stored OFF survives an upgrade.
+pub const ALWAYS_RESIDENT_KEY: &str = "minimize_to_tray";
+
+pub fn always_resident(value: Option<&str>) -> bool {
+    matches!(value, None | Some("true"))
+}
 pub(crate) const RESTORE_MESSAGE: u32 = 0x8000 + 0x37;
 
 #[cfg(all(windows, feature = "argus-experiment"))]

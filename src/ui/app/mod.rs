@@ -18,5 +18,6 @@ pub use lifecycle::*;
 pub use menu_handler::*;
 pub use notifications::*;
 pub use panels::*;
+pub(crate) use quick_search::{clear_file_typeahead_ime, sync_file_typeahead_ime};
 pub(crate) use startup_cloak::release_startup_cloak_when_painted;
 pub(crate) use startup_fonts::apply_ready_startup_fonts;

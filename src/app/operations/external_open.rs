@@ -82,6 +82,7 @@ pub fn process_external_open_requests(app: &mut ImageViewerApp, ctx: &egui::Cont
         {
             Ok(path) => {
                 app.open_integrated_folder_in_new_context(&path);
+                app.reveal_resident_window_geometry(ctx);
                 if let Some(hwnd) = app.native_hwnd {
                     crate::infrastructure::windows::restore_window_foreground(hwnd);
                 }
@@ -100,6 +101,7 @@ pub fn process_external_open_requests(app: &mut ImageViewerApp, ctx: &egui::Cont
 
     log::info!("[EXTERNAL-OPEN] revealing requested item: {path}");
     crate::ui::global_search_overlay::actions::activate_search_result(app, path, is_dir);
+    app.reveal_resident_window_geometry(ctx);
     if let Some(hwnd) = app.native_hwnd {
         crate::infrastructure::windows::restore_window_foreground(hwnd);
     }

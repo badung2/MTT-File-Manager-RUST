@@ -1,7 +1,7 @@
 # The elevated installer is the only caller. Never trust names alone when
 # stopping/deleting a service or executing a binary as LocalSystem.
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('Prepare','Start','Uninstall')][string]$Phase,
+    [Parameter(Mandatory=$true)][ValidateSet('Prepare','Start','Validate','Uninstall')][string]$Phase,
     [Parameter(Mandatory=$true)][string]$InstallDirectory,
     [Parameter(Mandatory=$true)][string]$ExpectedServiceSha256
 )
@@ -46,7 +46,7 @@ function Assert-ProtectedTree {
     # Inspect known path itself before enumerating children. Do not follow a junction.
     $root = Get-Item -LiteralPath $expected -Force -ErrorAction SilentlyContinue
     if (-not $root) {
-        if ($Phase -eq 'Start') { throw 'Installed Program Files directory is missing.' }
+        if ($Phase -in @('Start','Validate')) { throw 'Installed Program Files directory is missing.' }
         return
     }
     if (-not $root.PSIsContainer) { throw 'Installation path is not a directory.' }
@@ -136,6 +136,10 @@ try {
     Assert-ProtectedTree
     $existing = Get-VerifiedService
     switch ($Phase) {
+        'Validate' {
+            # Read-only trust/service preflight before invoking the installed
+            # resident helper during uninstall. Do not stop or delete anything.
+        }
         'Prepare' {
             if ($existing) { Stop-VerifiedService }
             else { Assert-FreshCacheFiles }

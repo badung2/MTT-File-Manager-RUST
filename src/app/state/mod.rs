@@ -365,6 +365,10 @@ pub struct ImageViewerApp {
     pub show_recycle_bin: bool,  // Show Recycle Bin in Quick Access
     pub show_quick_access: bool, // Show Quick Access
     pub minimize_to_tray: bool,
+    pub(crate) resident_hidden: bool,
+    pub(crate) resident_autostart_supported: bool,
+    pub(crate) resident_change_pending: Option<std::sync::mpsc::Receiver<Result<bool, String>>>,
+    pub(crate) resident_close_after_change: bool,
     pub explorer_preferences: crate::app::explorer_preferences::ExplorerPreferences,
     pub startup_location: crate::app::startup_location::StartupLocation,
     pub startup_custom_path: String,

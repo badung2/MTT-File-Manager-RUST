@@ -308,6 +308,7 @@ fn run_main_app_attempt(
     viewport: egui::ViewportBuilder,
     renderer: StartupRenderer,
     startup_folder: Option<PathBuf>,
+    resident_startup: bool,
     resources: &mut Option<StartupResources>,
 ) -> (eframe::Result<()>, bool) {
     let tuning = mtt_file_manager::gpu_backend::tuning::PresentTuning::from_env();
@@ -343,13 +344,14 @@ fn run_main_app_attempt(
                     mtt_file_manager::app::startup_timeline::elapsed_ms()
                 );
                 let app_new_start = Instant::now();
-                let app = ImageViewerApp::new_with_startup_resources(
+                let mut app = ImageViewerApp::new_with_startup_resources(
                     cc,
                     startup_folder,
                     resources
                         .take()
                         .expect("only one renderer can create the app"),
                 );
+                app.set_resident_startup_hidden(resident_startup);
                 log::info!(
                     "[STARTUP] ImageViewerApp initialization elapsed_ms={}",
                     app_new_start.elapsed().as_millis()
@@ -373,6 +375,7 @@ fn run_main_app_with_fallback(
     viewport: &egui::ViewportBuilder,
     preference: Option<&str>,
     startup_folder: Option<PathBuf>,
+    resident_startup: bool,
 ) -> (eframe::Result<()>, bool) {
     let renderers = startup_renderers(preference);
     // Start only after helper dispatch and instance handoff. Renderer failures
@@ -383,6 +386,7 @@ fn run_main_app_with_fallback(
             viewport.clone(),
             renderer,
             startup_folder.clone(),
+            resident_startup,
             &mut resources,
         );
         match result {
@@ -417,6 +421,31 @@ fn main() -> eframe::Result<()> {
                 "DLL search hardening failed: {} (process continues with reduced hardening)",
                 error
             );
+        }
+    }
+
+    // Exact installer-only commands never construct a GUI or migrate unrelated settings.
+    #[cfg(windows)]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if let Some(flag) = args.next() {
+            let flag = flag.to_string_lossy();
+            if flag.eq_ignore_ascii_case("--sync-resident-startup")
+                || flag.eq_ignore_ascii_case("--remove-resident-startup")
+            {
+                if args.next().is_some() { std::process::exit(2); }
+                use mtt_file_manager::infrastructure::windows::resident_autostart;
+                let result = if flag.eq_ignore_ascii_case("--sync-resident-startup") {
+                    resident_autostart::sync_installed_preference()
+                } else {
+                    resident_autostart::remove_installed_tasks()
+                };
+                if let Err(error) = result {
+                    eprintln!("Resident startup maintenance failed: {error}");
+                    std::process::exit(1);
+                }
+                std::process::exit(0);
+            }
         }
     }
 
@@ -567,6 +596,8 @@ fn main() -> eframe::Result<()> {
 
     // Standalone dedicated image viewer mode (separate process).
     let mut startup_folder = None;
+    let mut resident_startup = false;
+    let mut explicit_instance_transfer = false;
     #[cfg(all(windows, feature = "argus-experiment"))]
     let mut task_manager = false;
     #[cfg(not(all(windows, feature = "argus-experiment")))]
@@ -575,6 +606,10 @@ fn main() -> eframe::Result<()> {
     let _exe = args.next();
     if let Some(flag) = args.next() {
         let flag_str = flag.to_string_lossy();
+        if flag_str.eq_ignore_ascii_case("--resident-startup") {
+            if args.next().is_some() { return Ok(()); }
+            resident_startup = true;
+        }
         #[cfg(all(windows, feature = "argus-experiment"))]
         if flag_str.eq_ignore_ascii_case("--task-manager") {
             if args.next().is_some() {
@@ -586,6 +621,7 @@ fn main() -> eframe::Result<()> {
         if flag_str.eq_ignore_ascii_case("--detach-tab")
             || flag_str.eq_ignore_ascii_case("--restore-instance")
         {
+            explicit_instance_transfer = true;
             let port = args
                 .next()
                 .and_then(|value| value.to_str()?.parse::<u16>().ok());
@@ -780,11 +816,26 @@ fn main() -> eframe::Result<()> {
     }
     let instance_prefs = read_early_preferences(&[
         mtt_file_manager::infrastructure::windows::app_instances::ALLOW_MULTIPLE_INSTANCES_KEY,
+        mtt_file_manager::infrastructure::windows::app_instances::ALWAYS_RESIDENT_KEY,
         mtt_file_manager::app::instance_sessions::KEY,
         "startup_location",
         mtt_file_manager::app::startup_font_prefetch::PREFERENCE_KEY,
     ]);
     use mtt_file_manager::infrastructure::windows::app_instances;
+    let always_resident = app_instances::always_resident(
+        instance_prefs.get(app_instances::ALWAYS_RESIDENT_KEY).map(String::as_str),
+    );
+    if resident_startup {
+        // A disabled or untrusted login action must not launch a hidden app;
+        // another already-running instance is left exactly as it was.
+        use mtt_file_manager::infrastructure::windows::resident_autostart;
+        if !resident_autostart::is_protected_install()
+            || !matches!(resident_autostart::installed_preference_enabled(), Ok(true))
+            || app_instances::find_main_window().is_some()
+        {
+            return Ok(());
+        }
+    }
     #[cfg(all(windows, feature = "argus-experiment"))]
     if task_manager {
         if let Some(hwnd) = app_instances::find_main_window() {
@@ -795,11 +846,13 @@ fn main() -> eframe::Result<()> {
         }
         app_instances::queue_task_manager();
     }
-    if !app_instances::allows_multiple_instances(
-        instance_prefs
-            .get(app_instances::ALLOW_MULTIPLE_INSTANCES_KEY)
-            .map(String::as_str),
-    ) {
+    if (always_resident && !explicit_instance_transfer)
+        || !app_instances::allows_multiple_instances(
+            instance_prefs
+                .get(app_instances::ALLOW_MULTIPLE_INSTANCES_KEY)
+                .map(String::as_str),
+        )
+    {
         if let Some(hwnd) = app_instances::find_main_window() {
             if !app_instances::restore_main_window(hwnd) {
                 log::warn!(
@@ -815,7 +868,7 @@ fn main() -> eframe::Result<()> {
                 .get(mtt_file_manager::app::instance_sessions::KEY)
                 .map(String::as_str),
             instance_prefs.get("startup_location").map(String::as_str),
-            app_instances::allows_multiple_instances(
+            !resident_startup && app_instances::allows_multiple_instances(
                 instance_prefs
                     .get(app_instances::ALLOW_MULTIPLE_INSTANCES_KEY)
                     .map(String::as_str),
@@ -887,7 +940,7 @@ fn main() -> eframe::Result<()> {
     );
 
     let (result, app_started) =
-        run_main_app_with_fallback(&viewport, gpu_backend_pref.as_deref(), startup_folder);
+        run_main_app_with_fallback(&viewport, gpu_backend_pref.as_deref(), startup_folder, resident_startup);
 
     // Belt-and-suspenders: if eframe returned (window closed) but the process
     // is still alive (background threads stuck in kernel), force-kill immediately.

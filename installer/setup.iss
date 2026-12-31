@@ -254,6 +254,27 @@ begin
     RaiseException(CustomMessage('SearchServiceGuardError'));
 end;
 
+// Invoke only the installed binary that this guarded Setup just validated.
+function ResidentStartupMaintenance(Flag: String): Boolean;
+var
+  Binary: String;
+  ResultCode: Integer;
+begin
+  Result := False;
+  Binary := ExpandConstant('{app}\{#MyAppExeName}');
+  if not IsSecureInstallDirectory or not FileExists(Binary) or
+    (CompareText(GetSHA256OfFile(Binary), '{#MyAppExeHash}') <> 0) then
+  begin
+    Log('Resident login maintenance skipped: installed executable could not be verified.');
+    Exit;
+  end;
+  ResultCode := -1;
+  Result := Exec(Binary, Flag, ExpandConstant('{app}'), SW_HIDE,
+    ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+  if not Result then
+    Log('Resident login maintenance failed, flag=' + Flag + ', exit=' + IntToStr(ResultCode));
+end;
+
 // Clean up only an old installer shortcut that resolves to this product.
 // Do not remove a same-named user-created shortcut to a different executable.
 procedure RemoveOwnedLegacyShortcut(ShortcutPath: String);
@@ -329,6 +350,10 @@ begin
       RegWriteStringValue(HKLM, 'SOFTWARE\MTT-File-Manager', 'InstallerLanguage', 'el');
     RegWriteStringValue(HKLM, 'SOFTWARE\MTT-File-Manager', 'InstallGeneration',
       GetDateTimeString('yyyy-mm-dd hh:nn:ss.zzz', '-', ':'));
+    // The same installed, elevated application reads this user's saved choice.
+    // A missing choice defaults ON; an explicit OFF is never overwritten.
+    if not ResidentStartupMaintenance('--sync-resident-startup') then
+      SuppressibleMsgBox(CustomMessage('ResidentStartupRegistrationError'), mbInformation, MB_OK, IDOK);
   end;
 end;
 
@@ -336,10 +361,29 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
   begin
+    // Verify the protected installed tree and the service registration
+    // without stopping it, before running the elevated resident helper.
+    try
+      RunSearchServiceGuard('Validate', True);
+    except
+      Log(GetExceptionMessage);
+      SuppressibleMsgBox(CustomMessage('SearchServiceGuardError'), mbError, MB_OK, IDOK);
+      Abort;
+    end;
+    if not ResidentStartupMaintenance('--remove-resident-startup') then
+    begin
+      // The service is still in its original state on resident ownership failure.
+      SuppressibleMsgBox(CustomMessage('ResidentStartupRemovalError'), mbError, MB_OK, IDOK);
+      Abort;
+    end;
     try
       RunSearchServiceGuard('Uninstall', True);
     except
       Log(GetExceptionMessage);
+      // Best effort: the current signed-in account has not been uninstalled.
+      // Preserve its saved OFF/ON choice if the later service teardown fails.
+      if not ResidentStartupMaintenance('--sync-resident-startup') then
+        Log('Could not restore current user resident startup after service removal failed.');
       SuppressibleMsgBox(CustomMessage('SearchServiceGuardError'), mbError, MB_OK, IDOK);
       Abort;
     end;
@@ -363,33 +407,45 @@ english.StartSearchService=Starting search service...
 english.SecureInstallDirectoryError=BD Explorer must be installed in its protected Program Files directory.
 english.SearchServiceGuardError=Setup could not safely validate or manage the MTT search service. Check the installation directory permissions, existing service registration and Setup log.
 english.SearchServiceStopTimeout=The search service did not stop within 30 seconds. Setup was stopped before updating any files.
+english.ResidentStartupRegistrationError=Setup could not configure Windows login startup for this administrator. The application is installed; you can retry Always resident in Settings.
+english.ResidentStartupRemovalError=Setup could not safely remove BD Explorer login startup. Uninstall was stopped before the executable was removed.
 
 korean.InstallSearchService=검색 서비스 설치 중...
 korean.StartSearchService=검색 서비스 시작 중...
 korean.SecureInstallDirectoryError=BD Explorer는 보호된 Program Files 경로에 설치해야 합니다.
 korean.SearchServiceGuardError=MTT 검색 서비스의 설치 또는 확인을 안전하게 완료하지 못했습니다. 설치 경로의 권한, 기존 서비스 등록 및 설치 로그를 확인해 주세요.
 korean.SearchServiceStopTimeout=검색 서비스가 30초 안에 중지되지 않았습니다. 파일을 변경하기 전에 설치를 중단했습니다.
+korean.ResidentStartupRegistrationError=현재 관리자 계정의 Windows 로그인 자동 실행을 설정하지 못했습니다. 프로그램 설치는 완료되었으며 설정의 항상 상주 옵션에서 다시 시도할 수 있습니다.
+korean.ResidentStartupRemovalError=BD Explorer의 로그인 자동 실행을 안전하게 제거하지 못했습니다. 실행 파일을 삭제하기 전에 제거를 중단했습니다.
 
 portuguese.InstallSearchService=Instalando o serviço de busca...
 portuguese.StartSearchService=Iniciando o serviço de busca...
 portuguese.SecureInstallDirectoryError=O BD Explorer deve ser instalado na pasta protegida Arquivos de Programas.
 portuguese.SearchServiceGuardError=Setup could not safely validate or manage the MTT search service. Check Setup log.
 portuguese.SearchServiceStopTimeout=O serviço de busca não foi interrompido em 30 segundos. A instalação foi interrompida antes da atualização dos arquivos.
+portuguese.ResidentStartupRegistrationError=Setup could not configure Windows login startup for this administrator. You can retry Always resident in Settings.
+portuguese.ResidentStartupRemovalError=Setup could not safely remove BD Explorer login startup. Uninstall was stopped before the executable was removed.
 
 chinese.InstallSearchService=正在安装搜索服务...
 chinese.StartSearchService=正在启动搜索服务...
 chinese.SecureInstallDirectoryError=BD Explorer 必须安装在受保护的“程序文件”目录中。
 chinese.SearchServiceGuardError=Setup could not safely validate or manage the MTT search service. Check Setup log.
 chinese.SearchServiceStopTimeout=搜索服务未能在 30 秒内停止。安装程序已停止，尚未更新任何文件。
+chinese.ResidentStartupRegistrationError=Setup could not configure Windows login startup for this administrator. You can retry Always resident in Settings.
+chinese.ResidentStartupRemovalError=Setup could not safely remove BD Explorer login startup. Uninstall was stopped before the executable was removed.
 
 russian.InstallSearchService=Установка службы поиска...
 russian.StartSearchService=Запуск службы поиска...
 russian.SecureInstallDirectoryError=BD Explorer необходимо установить в защищённую папку Program Files.
 russian.SearchServiceGuardError=Setup could not safely validate or manage the MTT search service. Check Setup log.
 russian.SearchServiceStopTimeout=Служба поиска не остановилась за 30 секунд. Установка прервана до обновления файлов.
+russian.ResidentStartupRegistrationError=Setup could not configure Windows login startup for this administrator. You can retry Always resident in Settings.
+russian.ResidentStartupRemovalError=Setup could not safely remove BD Explorer login startup. Uninstall was stopped before the executable was removed.
 
 greek.InstallSearchService=Εγκατάσταση της υπηρεσίας αναζήτησης...
 greek.StartSearchService=Εκκίνηση της υπηρεσίας αναζήτησης...
 greek.SecureInstallDirectoryError=Το BD Explorer πρέπει να εγκατασταθεί στον προστατευμένο κατάλογο Program Files.
 greek.SearchServiceGuardError=Setup could not safely validate or manage the MTT search service. Check Setup log.
 greek.SearchServiceStopTimeout=Η υπηρεσία αναζήτησης δεν σταμάτησε εντός 30 δευτερολέπτων. Η εγκατάσταση διακόπηκε πριν ενημερωθούν αρχεία.
+greek.ResidentStartupRegistrationError=Setup could not configure Windows login startup for this administrator. You can retry Always resident in Settings.
+greek.ResidentStartupRemovalError=Setup could not safely remove BD Explorer login startup. Uninstall was stopped before the executable was removed.

@@ -390,10 +390,10 @@ impl StartupPreferences {
         let saved_tab_session = prefs
             .get("tab_session")
             .and_then(|value| crate::tabs::TabManagerSession::from_json(value));
-        let minimize_to_tray = prefs
-            .get("minimize_to_tray")
-            .map(|value| value == "true")
-            .unwrap_or(false);
+        let minimize_to_tray = crate::infrastructure::windows::app_instances::always_resident(
+            prefs.get(crate::infrastructure::windows::app_instances::ALWAYS_RESIDENT_KEY)
+                .map(String::as_str),
+        );
 
         let cleanup_age_hours = crate::app::cleanup_state::age_hours_from_preference(
             prefs.get("cleanup_age_hours").map(String::as_str),
@@ -652,10 +652,12 @@ mod tests {
     }
 
     #[test]
-    fn minimize_to_tray_defaults_off_and_loads_saved_value() {
+    fn always_resident_defaults_on_and_preserves_an_existing_off_choice() {
         let db = test_db();
-        assert!(!StartupPreferences::load(&db).minimize_to_tray);
+        assert!(StartupPreferences::load(&db).minimize_to_tray);
 
+        db.set_preference("minimize_to_tray", "false").unwrap();
+        assert!(!StartupPreferences::load(&db).minimize_to_tray);
         db.set_preference("minimize_to_tray", "true").unwrap();
         assert!(StartupPreferences::load(&db).minimize_to_tray);
     }

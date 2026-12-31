@@ -557,6 +557,10 @@ impl ImageViewerApp {
             show_recycle_bin,  // Loaded from SQLite
             show_quick_access, // Loaded from SQLite
             minimize_to_tray,
+            resident_hidden: false,
+            resident_autostart_supported: false,
+            resident_change_pending: None,
+            resident_close_after_change: false,
             explorer_preferences,
             default_file_manager_settings:
                 crate::app::default_file_manager_state::DefaultFileManagerSettingsState::new(),
