@@ -72,14 +72,33 @@ public static class MttSettingsCaptionProbe {
         mouse_event(2,0,0,0,UIntPtr.Zero); Thread.Sleep(80); mouse_event(4,0,0,0,UIntPtr.Zero);
         return true;
     }
-    public static void ScrollDown(IntPtr hwnd,int x,int y) {
-        if(GetForegroundWindow()!=hwnd || GetAncestor(WindowFromPoint(new Point {X=x,Y=y}),2)!=hwnd || !SetCursorPos(x,y))
+    public static bool PointAtClient(IntPtr hwnd,int x,int y) {
+        if(GetForegroundWindow()!=hwnd || GetAncestor(WindowFromPoint(new Point {X=x,Y=y}),2)!=hwnd ||
+            Hit(hwnd,x,y)!=1 || GetAsyncKeyState(1)<0 || !SetCursorPos(x,y)) return false;
+        Thread.Sleep(120);
+        Point actual;
+        return GetCursorPos(out actual) && actual.X==x && actual.Y==y && GetForegroundWindow()==hwnd &&
+            GetAncestor(WindowFromPoint(actual),2)==hwnd && Hit(hwnd,x,y)==1 && GetAsyncKeyState(1)>=0;
+    }
+    public static bool ClickSettledClient(IntPtr hwnd,int x,int y) {
+        Point actual;
+        if(!GetCursorPos(out actual) || actual.X!=x || actual.Y!=y || GetForegroundWindow()!=hwnd ||
+            GetAncestor(WindowFromPoint(actual),2)!=hwnd || Hit(hwnd,x,y)!=1 || GetAsyncKeyState(1)<0) return false;
+        mouse_event(2,0,0,0,UIntPtr.Zero);
+        try { Thread.Sleep(120); } finally { mouse_event(4,0,0,0,UIntPtr.Zero); }
+        return true;
+    }
+    public static void ScrollSettings(IntPtr hwnd,int x,int y,int delta) {
+        if(delta!=-120 && delta!=120) throw new InvalidOperationException("Expected one physical wheel notch.");
+        if(GetForegroundWindow()!=hwnd || GetAncestor(WindowFromPoint(new Point {X=x,Y=y}),2)!=hwnd ||
+            Hit(hwnd,x,y)!=1 || GetAsyncKeyState(1)<0 || !SetCursorPos(x,y))
             throw new InvalidOperationException("Settings scroll target not verified.");
         Thread.Sleep(120);
         Point actual;
-        if(!GetCursorPos(out actual) || actual.X!=x || actual.Y!=y || GetForegroundWindow()!=hwnd || GetAncestor(WindowFromPoint(actual),2)!=hwnd)
+        if(!GetCursorPos(out actual) || actual.X!=x || actual.Y!=y || GetForegroundWindow()!=hwnd ||
+            GetAncestor(WindowFromPoint(actual),2)!=hwnd || Hit(hwnd,x,y)!=1 || GetAsyncKeyState(1)<0)
             throw new InvalidOperationException("Settings scroll target changed.");
-        mouse_event(0x0800,0,0,-120,UIntPtr.Zero);
+        mouse_event(0x0800,0,0,delta,UIntPtr.Zero);
     }
     public static bool Focus(IntPtr hwnd) {
         SetWindowPos(hwnd,new IntPtr(-1),0,0,0,0,0x0013);
@@ -337,45 +356,108 @@ with sqlite3.connect(uri,uri=True) as db:
                 if (@(Get-VisibleExact $name).Count -ne 0) { throw "Update control is visible despite disabled feature: $name" }
             }
         }
+        # AccessKit can expose the last sidebar row while its center is clipped by
+        # the settings body's scroll viewport. Derive the actual modal clip from
+        # its saved dimensions and native-coordinate close rectangle. The fixture
+        # has 100% interface scale; title_bar.rs fixes X at 32 x 28, 28pt from
+        # the right edge, on the 48pt header. The frame contributes 1pt stroke.
         $null=Open-Settings
         Start-Sleep -Milliseconds 700
-        $about=@(Get-VisibleExact '정보')
-        if ($about.Count -eq 0) {
-            $general=@(Get-VisibleExact '일반')
-            if ($general.Count -ne 1) { throw 'Could not identify the actual settings navigation.' }
-            $gRect=$general[0].Current.BoundingRectangle
-            for ($j=0;$j -lt 6 -and $about.Count -eq 0;$j++) {
-                [MttSettingsCaptionProbe]::ScrollDown($hwnd,[int]($gRect.Left+$gRect.Width/2),[int]($gRect.Top+$gRect.Height/2))
-                Start-Sleep -Milliseconds 200
-                $about=@(Get-VisibleExact '정보')
+        $closeAbout=Get-SettingsClose
+        if (-not $closeAbout) { throw 'About fixture settings not visible.' }
+        $gAbout=Read-SettingsGeometry
+        $scale=$closeAbout.Height/28.0
+        if ($scale -le 0 -or [Math]::Abs($closeAbout.Width-32*$scale) -gt 2) { throw 'Unexpected settings title scale.' }
+        $modalRight=$closeAbout.Right+13*$scale
+        $modalLeft=$modalRight-$gAbout.width*$scale
+        $modalTop=$closeAbout.Top-11*$scale
+        $modalBottom=$modalTop+$gAbout.height*$scale
+        $bodyTop=$modalTop+50*$scale
+        $bodyBottom=$modalBottom-2*$scale
+        $sidebarRight=$modalLeft+221*$scale
+        $client=[MttSettingsCaptionProbe]::ClientBounds($hwnd)
+        if ($modalLeft -lt $client.Left-2 -or $modalTop -lt $client.Top-2 -or $modalRight -gt $client.Right+2 -or $modalBottom -gt $client.Bottom+2 -or $bodyBottom-$bodyTop -lt 150*$scale) { throw 'About fixture modal clip does not fit the actual client.' }
+        Write-Host "Actual About fixture modal LTRB=$modalLeft,$modalTop,$modalRight,$modalBottom, body=$bodyTop..$bodyBottom, sidebar right=$sidebarRight"
+        function Get-SettingsBodyExact([string]$Name,[string]$Pane) {
+            @(Get-VisibleExact $Name | Where-Object {
+                $r=$_.Current.BoundingRectangle
+                $insideY=$r.Top -ge $bodyTop -and $r.Bottom -le $bodyBottom
+                if ($Pane -eq 'sidebar') {
+                    $insideY -and $r.Left -ge $modalLeft -and $r.Right -le $sidebarRight -and $r.Height -ge 34*$scale -and $_.Current.IsEnabled -and $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button
+                } else {
+                    $insideY -and $r.Left -gt $sidebarRight -and $r.Right -le $modalRight
+                }
+            })
+        }
+        # Real wheel movement on a safe fixed point in the known left scroll
+        # pane, independent of a stale partially visible navigation item.
+        $leftX=[int]($modalLeft+110*$scale);$leftY=[int]($bodyTop+100*$scale)
+        Capture-Settings '04a-about-initial-navigation'
+        try {
+            $about=@()
+            for ($j=0;$j -le 8;$j++) {
+                $about=@(Get-SettingsBodyExact '정보' 'sidebar')
+                if ($about.Count -eq 1) { break }
+                if ($j -eq 8) { throw 'Actual About sidebar row stayed clipped after real wheel scrolling.' }
+                [MttSettingsCaptionProbe]::ScrollSettings($hwnd,$leftX,$leftY,-120)
+                Start-Sleep -Milliseconds 350
             }
-        }
-        if ($about.Count -ne 1) { throw 'Could not identify the actual About settings control.' }
-        $r=$about[0].Current.BoundingRectangle
-        if (-not [MttSettingsCaptionProbe]::Click($hwnd,[int]($r.Left+$r.Width/2),[int]($r.Top+$r.Height/2))) { throw 'About settings click failed.' }
-        $version=@()
-        for ($j=0;$j -lt 20;$j++) {
-            Start-Sleep -Milliseconds 200
-            $version=@(Get-VisibleExact '버전')
-            if ($version.Count -eq 1 -and @(Get-VisibleExact '저장소').Count -eq 1) { break }
-        }
-        if ($version.Count -ne 1 -or @(Get-VisibleExact '저장소').Count -ne 1) { throw 'Actual About content did not open.' }
-        Start-Sleep -Milliseconds 500
-        if (@(Get-VisibleExact '버전').Count -ne 1 -or @(Get-VisibleExact '저장소').Count -ne 1) { throw 'About content changed before the visual capture.' }
-        Assert-NoUpdateControls
-        Capture-Settings '04-about-no-updates-top'
-        $r=$version[0].Current.BoundingRectangle
-        $scrollX=[int]($r.Left+$r.Width/2);$scrollY=[int]($r.Top+$r.Height/2)
-        # Inspect the entire small About page, not just its initially visible top.
-        for ($j=0;$j -lt 6;$j++) {
-            [MttSettingsCaptionProbe]::ScrollDown($hwnd,$scrollX,$scrollY)
-            Start-Sleep -Milliseconds 200
+            $r=$about[0].Current.BoundingRectangle
+            $ax=[int]($r.Left+$r.Width/2);$ay=[int]($r.Top+$r.Height/2)
+            if (-not [MttSettingsCaptionProbe]::PointAtClient($hwnd,$ax,$ay)) { throw 'About sidebar pointer not physically positioned over client.' }
+            # At least two actual settled UI frames after moving the pointer;
+            # reject any stale bounds rather than repeatedly click.
+            Start-Sleep -Milliseconds 350
+            $aboutNow=@(Get-SettingsBodyExact '정보' 'sidebar')
+            if ($aboutNow.Count -ne 1 -or $aboutNow[0].Current.BoundingRectangle -ne $r) { throw 'About sidebar geometry changed under the pointer.' }
+            Capture-Settings '04b-about-before-real-click'
+            $aboutNow=@(Get-SettingsBodyExact '정보' 'sidebar')
+            if ($aboutNow.Count -ne 1 -or $aboutNow[0].Current.BoundingRectangle -ne $r -or -not [MttSettingsCaptionProbe]::ClickSettledClient($hwnd,$ax,$ay)) { throw 'About sidebar did not receive one real click at its stable visible location.' }
+            Write-Host "Actual About row fully within clip: $r; physical click $ax,$ay."
+            Start-Sleep -Milliseconds 500
+            Capture-Settings '04c-about-after-real-click'
+            # Scroll the OUTER settings body to the top from the same safe left
+            # point. About uses its own right content scroll surface, so the
+            # sidebar wheel does not hide the top of the About card.
+            for ($j=0;$j -lt 4;$j++) {
+                [MttSettingsCaptionProbe]::ScrollSettings($hwnd,$leftX,$leftY,120)
+                Start-Sleep -Milliseconds 250
+            }
+            $version=@()
+            for ($j=0;$j -lt 20;$j++) {
+                Start-Sleep -Milliseconds 200
+                $version=@(Get-SettingsBodyExact '버전' 'content')
+                if ($version.Count -eq 1 -and @(Get-SettingsBodyExact '저장소' 'content').Count -eq 1) { break }
+            }
+            if ($version.Count -ne 1 -or @(Get-SettingsBodyExact '저장소' 'content').Count -ne 1) { throw 'Actual About content did not open.' }
+            Start-Sleep -Milliseconds 500
+            if (@(Get-SettingsBodyExact '버전' 'content').Count -ne 1 -or @(Get-SettingsBodyExact '저장소' 'content').Count -ne 1) { throw 'About content changed before the visual capture.' }
             Assert-NoUpdateControls
+            Capture-Settings '04-about-no-updates-top'
+            $r=$version[0].Current.BoundingRectangle
+            $scrollX=[int]($r.Left+$r.Width/2);$scrollY=[int]($r.Top+$r.Height/2)
+            # Inspect the entire small About page, not just its initially visible top.
+            for ($j=0;$j -lt 6;$j++) {
+                [MttSettingsCaptionProbe]::ScrollSettings($hwnd,$scrollX,$scrollY,-120)
+                Start-Sleep -Milliseconds 200
+                Assert-NoUpdateControls
+            }
+            Start-Sleep -Milliseconds 500
+            if (@(Get-SettingsBodyExact '서드파티' 'content').Count -ne 1) { throw 'Could not prove the final About content is reachable.' }
+            Assert-NoUpdateControls
+            Capture-Settings '05-about-no-updates-bottom'
+        } catch {
+            Capture-Settings '99-about-failure'
+            # Only fixture application descendants, useful if a clipped or stale
+            # accessibility node appears again; retain exact names and bounds.
+            $root=[Windows.Automation.AutomationElement]::FromHandle($hwnd)
+            $root.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) | ForEach-Object {
+                if ($_.Current.Name -in @('정보','버전','저장소','서드파티','업데이트','일반')) {
+                    [pscustomobject]@{Name=$_.Current.Name;Bounds=$_.Current.BoundingRectangle.ToString();Offscreen=$_.Current.IsOffscreen;Type=$_.Current.ControlType.ProgrammaticName}
+                }
+            } | ConvertTo-Json -Depth 3 | Set-Content -Encoding UTF8 (Join-Path $out.FullName 'about-failure-uia.json')
+            throw
         }
-        Start-Sleep -Milliseconds 500
-        if (@(Get-VisibleExact '서드파티').Count -ne 1) { throw 'Could not prove the final About content is reachable.' }
-        Assert-NoUpdateControls
-        Capture-Settings '05-about-no-updates-bottom'
         Write-Host 'PASS: actual About top and final third-party legal row visible with no update controls; fixed upstream endpoint absent in exact executable.'
     }
 } finally {

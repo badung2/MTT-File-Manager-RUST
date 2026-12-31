@@ -32,6 +32,7 @@ public sealed class OpenAnimationCapture {
         public int CoherentMixed;
         public int ActualStructure;
         public int DiscriminatingPixels;
+        public bool FixedCoordinateCoherent,CenteredCoherent;
     }
     public sealed class CenteredSample {
         public double Ms,CenterAlpha,LeftAlpha,RightAlpha,TopAlpha,BottomAlpha,MinimumEdgeBaseline;
@@ -52,7 +53,7 @@ public sealed class OpenAnimationCapture {
         public int StructureWitnesses;
         public int TransitionalFrames;
         public int BlankChangedFrames;
-        public int CoherentOpeningFrames;
+        public int CoherentOpeningFrames,FixedCoordinateCoherentFrames;
         public int CenteredOpeningFrames,VisibleRootSamples,VisibleRootGeometryChanges;
         public long ObservedRootHwnd;
         public CenteredSample[] CenteredSamples;
@@ -446,8 +447,25 @@ public sealed class OpenAnimationCapture {
                     int scaledStructure=CountScaledStructure(original,final,actual,pairs,x,y,w,h,center.Alpha);
                     bool centered=geometry&&center.Alpha>.15&&center.Alpha<.92&&edges<.18&&center.Alpha-edges>.12&&minBase>=.65
                         &&scaledStructure>=Math.Max(3,pairs.Count*.15);
+                    if(centered){
+                        // Use precisely this captured frame. The old fixed-coordinate
+                        // spatial test is not valid when the approved scale moves
+                        // text and icons. Preserve ALL its color/black/final gates;
+                        // replace only the spatial witness with the stronger real
+                        // transformed-content + four-edge + geometry evidence.
+                        Sample sample=Array.Find(result.Samples,v=>v.Ms==elapsed);
+                        if(sample==null)throw new InvalidOperationException("Missing matching actual centered-frame sample.");
+                        centered=sample.CoherentMixed>=sample.DiscriminatingPixels*.15
+                            &&sample.Black<sample.DiscriminatingPixels*.90&&sample.Final<sample.DiscriminatingPixels*.90;
+                        if(centered){
+                            sample.CenteredCoherent=true;
+                            result.CenteredOpeningFrames++;
+                            if(!sample.FixedCoordinateCoherent)result.CoherentOpeningFrames++;
+                            if(result.FirstNonblankContentMs<0||elapsed<result.FirstNonblankContentMs)
+                                result.FirstNonblankContentMs=elapsed;
+                        }
+                    }
                     observations.Add(new CenteredSample{Ms=elapsed,CenterAlpha=center.Alpha,LeftAlpha=le.Alpha,RightAlpha=ri.Alpha,TopAlpha=to.Alpha,BottomAlpha=bo.Alpha,MinimumEdgeBaseline=minBase,Centered=centered,ExactRootGeometry=geometry,ScaledActualStructure=scaledStructure,StructureWitnesses=pairs.Count,Image=name});
-                    if(centered)result.CenteredOpeningFrames++;
                 }
             }
         }
@@ -503,7 +521,9 @@ public sealed class OpenAnimationCapture {
                 if(SpatialMatch(original[i],original[j],final[i],final[j],f.Pixels[i],f.Pixels[j]))sample.ActualStructure++;
             }
             bool actualStructure=!appOpening||sample.ActualStructure>=Math.Max(3,pairs.Count*.15);
-            if(actualStructure && sample.CoherentMixed>=mask.Count*.15 && sample.Black<mask.Count*.90 && sample.Final<mask.Count*.90)result.CoherentOpeningFrames++;
+            if(actualStructure && sample.CoherentMixed>=mask.Count*.15 && sample.Black<mask.Count*.90 && sample.Final<mask.Count*.90){
+                sample.FixedCoordinateCoherent=true;result.FixedCoordinateCoherentFrames++;result.CoherentOpeningFrames++;
+            }
             if(result.FirstNonblankContentMs<0 && actualStructure && sample.Black<mask.Count*.90 && (sample.CoherentMixed>=mask.Count*.15 || sample.Final>=mask.Count*.10))result.FirstNonblankContentMs=elapsed;
             if(result.MarkToFirstNearFinalMs<0 && sample.Final>=mask.Count*.90)result.MarkToFirstNearFinalMs=elapsed;
             if(result.MarkToFirstNearFinalMs<0 && sample.Changed>=mask.Count*.05 && sample.Final<mask.Count*.90)result.TransitionalFrames++;
@@ -576,7 +596,7 @@ function Complete-Capture([double]$nativeMs,[double]$visibleMs=-1,[double]$marke
     $r.FirstNativeVisibleMs=$visibleMs;$r.ActualForegroundMs=$foregroundMs;$r.AccessibleMarkerMs=$markerMs;$r.NativeResponseMs=$responseMs
     $results.Cases.Add($r)
     $results|ConvertTo-Json -Depth 9|Set-Content -LiteralPath (Join-Path $out.FullName 'opening-animation.json') -Encoding UTF8
-    Write-Host (@{Stage=$r.Stage;MarkEpochMs=$r.MarkEpochMs;FirstChangedMs=$r.MarkToFirstChangedMs;NearFinalMs=$r.MarkToFirstNearFinalMs;TransitionFrames=$r.TransitionalFrames;BlankChangedFrames=$r.BlankChangedFrames;CoherentOpeningFrames=$r.CoherentOpeningFrames;FirstNonblankContentMs=$r.FirstNonblankContentMs;MedianSampleMs=$r.MedianIntervalMs;Samples=$r.DiscriminatingPixels;StructureWitnesses=$r.StructureWitnesses;NativeCallMs=$r.NativeCallMs;FirstNativeVisibleMs=$visibleMs;ActualForegroundMs=$foregroundMs;AccessibleMarkerMs=$markerMs;NativeResponseMs=$responseMs;LauncherPid=$r.LauncherPid;LauncherObservedMs=$r.LauncherObservedMs;LauncherCreatedMs=$r.LauncherCreatedMs}|ConvertTo-Json -Compress)
+    Write-Host (@{Stage=$r.Stage;MarkEpochMs=$r.MarkEpochMs;FirstChangedMs=$r.MarkToFirstChangedMs;NearFinalMs=$r.MarkToFirstNearFinalMs;TransitionFrames=$r.TransitionalFrames;BlankChangedFrames=$r.BlankChangedFrames;CoherentOpeningFrames=$r.CoherentOpeningFrames;FixedCoordinateCoherentFrames=$r.FixedCoordinateCoherentFrames;CenteredOpeningFrames=$r.CenteredOpeningFrames;FirstNonblankContentMs=$r.FirstNonblankContentMs;MedianSampleMs=$r.MedianIntervalMs;Samples=$r.DiscriminatingPixels;StructureWitnesses=$r.StructureWitnesses;NativeCallMs=$r.NativeCallMs;FirstNativeVisibleMs=$visibleMs;ActualForegroundMs=$foregroundMs;AccessibleMarkerMs=$markerMs;NativeResponseMs=$responseMs;LauncherPid=$r.LauncherPid;LauncherObservedMs=$r.LauncherObservedMs;LauncherCreatedMs=$r.LauncherCreatedMs}|ConvertTo-Json -Compress)
 }
 function Window-Evidence([string]$stage,[IntPtr]$hwnd){
     $p=[OpenAnimationCapture]::Pid($hwnd);$b=[OpenAnimationCapture]::Bounds($hwnd)
