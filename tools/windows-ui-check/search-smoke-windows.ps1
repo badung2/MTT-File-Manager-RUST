@@ -60,7 +60,7 @@ public static class LocalSearchCapture {
         EnumWindows((hwnd, _) => {
             uint pid;
             GetWindowThreadProcessId(hwnd, out pid);
-            if (pid != target || !IsWindowVisible(hwnd) || Cloaked(hwnd) || !Title(hwnd).Contains("MTT File Manager"))
+            if (pid != target || !IsWindowVisible(hwnd) || Cloaked(hwnd) || !(Title(hwnd).Contains("BD Explorer") || Title(hwnd).Contains("MTT File Manager")))
                 return true;
             result = hwnd;
             return false;
@@ -143,14 +143,15 @@ $out = New-Item -ItemType Directory -Path (Join-Path $env:GITHUB_WORKSPACE 'loca
 $ws = New-Object -ComObject WScript.Shell
 
 function Capture-Window {
-    param([IntPtr]$Handle,[string]$Name)
-    # Accessibility state can be committed before the WGPU swapchain presents
-    # the corresponding frame. Nudge this verified app HWND, wait for repaint
-    # and DWM composition, and only then take the actual pixels.
-    $null = [LocalSearchCapture]::PostAppMove($Handle,8,40)
-    Start-Sleep -Milliseconds 800
-    $null = [LocalSearchCapture]::PostAppMove($Handle,9,41)
-    Start-Sleep -Milliseconds 1400
+    param([IntPtr]$Handle,[string]$Name,[switch]$KeepPointer)
+    # The source previews and no-hover captures must keep the actual row under
+    # the mouse. For other captures, nudge the app to flush the last WGPU frame.
+    if (-not $KeepPointer) {
+        $null = [LocalSearchCapture]::PostAppMove($Handle,8,40)
+        Start-Sleep -Milliseconds 800
+        $null = [LocalSearchCapture]::PostAppMove($Handle,9,41)
+        Start-Sleep -Milliseconds 1400
+    }
     $null = [LocalSearchCapture]::DwmFlush()
     $rect = New-Object LocalSearchCapture+Rect
     if (-not [LocalSearchCapture]::GetWindowRect($Handle,[ref]$rect)) { throw 'Missing app bounds.' }
@@ -343,6 +344,9 @@ try {
         Start-Sleep -Seconds 1
     }
     if ($hwnd -eq [IntPtr]::Zero) { throw 'No visible MTT app window.' }
+    if (-not [LocalSearchCapture]::Title($hwnd).Contains('BD Explorer')) {
+        throw 'The actual candidate window title does not show BD Explorer.'
+    }
     $null = [LocalSearchCapture]::ShowWindowAsync($hwnd,3)
     Ensure-Foreground $hwnd $app.Id
     $folder = Wait-Visible $hwnd $folderLabel
@@ -353,13 +357,13 @@ try {
     Capture-Window $hwnd 'legacy-tags-hidden-main'
     Move-ToRow $hwnd 'other.txt'
     Assert-NoFilePopup $hwnd
-    Capture-Window $hwnd 'normal-file-hover-no-popup'
+    Capture-Window $hwnd 'normal-file-hover-no-popup' -KeepPointer
     Input-Search $hwnd $folder 'mttproof'
     $null = Wait-Visible $hwnd '항목 1개'
     Capture-Window $hwnd 'folder-name-recursive'
     Move-ToRow $hwnd 'mttproof-name.txt'
     Assert-NoFilePopup $hwnd
-    Capture-Window $hwnd 'filename-search-hover-no-popup'
+    Capture-Window $hwnd 'filename-search-hover-no-popup' -KeepPointer
     Write-Host 'Folder mode returned exactly one deep filename match.'
 
     $folder = Wait-Visible $hwnd $folderLabel
@@ -380,7 +384,7 @@ try {
     Capture-Window $hwnd 'cp949-korean-content'
     Move-ToRow $hwnd 'legacy.asp'
     Assert-SourceContext $hwnd '2행 · 일치하는 행 1개' 'CP949-BEFORE' '레거시한글' 'CP949-AFTER'
-    Capture-Window $hwnd 'cp949-source-hover'
+    Capture-Window $hwnd 'cp949-source-hover' -KeepPointer
     Input-Search $hwnd $document '유니코드한글'
     $null = Wait-Visible $hwnd '항목 1개'
     Start-Sleep -Milliseconds 750
@@ -388,12 +392,12 @@ try {
     Capture-Window $hwnd 'utf16-korean-content'
     Move-ToRow $hwnd 'module.vbs'
     Assert-SourceContext $hwnd '3행 · 일치하는 행 1개' 'UTF16-BEFORE' '유니코드한글' 'UTF16-AFTER'
-    Capture-Window $hwnd 'utf16-source-hover'
+    Capture-Window $hwnd 'utf16-source-hover' -KeepPointer
     Input-Search $hwnd $document 'mttproof'
     $null = Wait-Visible $hwnd '4개 항목'
     Move-ToRow $hwnd 'mttproof-name.txt'
     Assert-NoFilePopup $hwnd
-    Capture-Window $hwnd 'document-name-only-hover-no-popup'
+    Capture-Window $hwnd 'document-name-only-hover-no-popup' -KeepPointer
     Write-Host 'Korean-only CP949 and UTF16 queries returned exactly one unique content match each.'
 
     Click-Element $document $hwnd

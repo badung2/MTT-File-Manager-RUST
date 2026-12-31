@@ -15,6 +15,10 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32.SafeHandles;
 
+[assembly: AssemblyTitle("BD Explorer Portable")]
+[assembly: AssemblyDescription("BD Explorer Portable")]
+[assembly: AssemblyProduct("BD Explorer")]
+
 internal static class PortableLauncher
 {
     private const string AppName = "mtt-file-manager.exe";
@@ -424,7 +428,7 @@ internal static class PortableLauncher
             {
                 link.SetPath(launcher);
                 link.SetWorkingDirectory(directory);
-                link.SetDescription("MTT File Manager (Portable)");
+                link.SetDescription("BD Explorer (Portable)");
                 link.SetIconLocation(explorer, 0);
                 ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(temporary, false);
             }
@@ -494,7 +498,7 @@ internal static class PortableLauncher
                         start.WorkingDirectory = target;
                         using (Process app = Process.Start(start))
                         {
-                            if (app == null) throw new IOException("Could not start MTT");
+                            if (app == null) throw new IOException("Could not start BD Explorer");
                             app.WaitForExit();
                             return app.ExitCode;
                         }
@@ -510,13 +514,13 @@ internal static class PortableLauncher
                 Console.Error.WriteLine(ex.ToString());
             else if (createShortcut)
                 MessageBox.Show("Could not create the MTT shortcut.\r\n" + ex.Message,
-                    "MTT Portable", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    "BD Explorer Portable", MessageBoxButtons.OK, MessageBoxIcon.Error);
             else if (verifyOnly)
                 Console.Error.WriteLine(ex.Message);
             else
-                MessageBox.Show("Portable MTT could not be started.\r\n" + ex.Message +
+                MessageBox.Show("Portable BD Explorer could not be started.\r\n" + ex.Message +
                     "\r\nCache: " + root + "\r\nAny damaged cache has not been overwritten.",
-                    "MTT Portable", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    "BD Explorer Portable", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
     }

@@ -1,11 +1,100 @@
-param([Parameter(Mandatory=$true)][string]$Candidate, [ValidateSet('picker','preselected','installed')][string]$Mode='picker')
+param(
+    [Parameter(Mandatory=$true)][string]$Candidate,
+    [ValidateSet('picker','preselected','installed')][string]$Mode='picker',
+    [string]$BaselineCandidate
+)
 $ErrorActionPreference='Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'This proof is only for a disposable GitHub Actions runner.' }
 Add-Type -AssemblyName System.Drawing,System.Windows.Forms,UIAutomationClient,UIAutomationTypes
 Add-Type @'
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using System.Text;
+// Read only the live descendants of the verified MTT process. Working
+// set may count shared pages twice; PrivateUsage is committed private bytes.
+public static class MttOwnedMetrics {
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+    private struct Entry {
+        public uint size, usage, pid;
+        public UIntPtr heap;
+        public uint module, threads, parent;
+        public int priority;
+        public uint flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst=260)] public string name;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Counters {
+        public uint size, faults;
+        public UIntPtr peakWS, ws, peakPaged, paged, peakNonPaged, nonPaged, pagefile, peakPagefile, privateUsage;
+    }
+    [DllImport("kernel32.dll", SetLastError=true)] private static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] private static extern bool Process32First(IntPtr h, ref Entry entry);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] private static extern bool Process32Next(IntPtr h, ref Entry entry);
+    [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError=true)] private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("psapi.dll", SetLastError=true)] private static extern bool GetProcessMemoryInfo(IntPtr process, ref Counters counters, uint size);
+
+    public sealed class Row {
+        public uint Pid {get;set;}
+        public string Name {get;set;}
+        public long CreationUtcTicks {get;set;}
+        public double CpuMilliseconds {get;set;}
+        public ulong WorkingSetBytes {get;set;}
+        public ulong PrivateCommitBytes {get;set;}
+    }
+    private static Row Metrics(Entry e) {
+        IntPtr handle=OpenProcess(0x1000,false,e.pid);
+        if(handle==IntPtr.Zero) return null;
+        try {
+            using(var proc=Process.GetProcessById((int)e.pid)) {
+                var counters=new Counters();
+                counters.size=(uint)Marshal.SizeOf(typeof(Counters));
+                if (!GetProcessMemoryInfo(handle,ref counters,counters.size)) return null;
+                return new Row {
+                    Pid=e.pid, Name=e.name, CreationUtcTicks=proc.StartTime.ToUniversalTime().Ticks,
+                    CpuMilliseconds=proc.TotalProcessorTime.TotalMilliseconds,
+                    WorkingSetBytes=counters.ws.ToUInt64(), PrivateCommitBytes=counters.privateUsage.ToUInt64()
+                };
+            }
+        } catch(ArgumentException) {return null;}
+        catch(InvalidOperationException) {return null;}
+        catch(System.ComponentModel.Win32Exception) {return null;}
+        finally {CloseHandle(handle);}
+    }
+    public static Row[] Capture(uint root) {
+        var entries=new List<Entry>();
+        IntPtr h=CreateToolhelp32Snapshot(2,0);
+        if(h==new IntPtr(-1)) throw new System.ComponentModel.Win32Exception();
+        try {
+            var e=new Entry(); e.size=(uint)Marshal.SizeOf(typeof(Entry));
+            if(Process32First(h,ref e)) do {entries.Add(e);} while(Process32Next(h,ref e));
+        } finally {CloseHandle(h);}
+        var selected=new HashSet<uint>(); selected.Add(root);
+        bool changed;
+        do {
+            changed=false;
+            foreach (var e in entries)
+                if(selected.Contains(e.parent) && selected.Add(e.pid)) changed=true;
+        } while(changed);
+        var output=new List<Row>();
+        long rootTime=0;
+        foreach(var e in entries) if(e.pid==root) {
+            var row=Metrics(e); if(row==null) throw new InvalidOperationException("MTT process not measurable.");
+            rootTime=row.CreationUtcTicks; output.Add(row); break;
+        }
+        if(rootTime==0) throw new InvalidOperationException("MTT process missing.");
+        foreach(var e in entries)
+            if(e.pid!=root && selected.Contains(e.pid)) {
+                var row=Metrics(e);
+                if(row!=null && row.CreationUtcTicks>=rootTime) output.Add(row);
+            }
+        return output.ToArray();
+    }
+}
+
 public static class ArgusDesktopProbe {
     [StructLayout(LayoutKind.Sequential)] public struct R { public int L,T,Rt,B; }
     [StructLayout(LayoutKind.Sequential)] public struct P { public int X,Y; }
@@ -19,6 +108,62 @@ public static class ArgusDesktopProbe {
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd,out R rect);
+    [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd,out R rect);
+    [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hwnd,ref P point);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls,string text);
+    [DllImport("user32.dll",EntryPoint="SendMessageTimeoutW",SetLastError=true)] private static extern IntPtr SendMessageTimeout(IntPtr hwnd,uint msg,IntPtr wparam,IntPtr lparam,uint flags,uint timeout,out IntPtr result);
+    [StructLayout(LayoutKind.Sequential)] private struct TrayIdentifier {
+        public uint size;
+        public IntPtr hwnd;
+        public uint id;
+        public Guid guid;
+    }
+    [DllImport("shell32.dll")] private static extern int Shell_NotifyIconGetRect(ref TrayIdentifier identifier,out R rect);
+
+    public static bool Responds(IntPtr hwnd) {
+        IntPtr result;
+        return SendMessageTimeout(hwnd,0,IntPtr.Zero,IntPtr.Zero,2,120,out result)!=IntPtr.Zero;
+    }
+    public static void ClickMainClose(IntPtr hwnd) { ClickMainClose(hwnd,false); }
+    public static void ClickMainClose(IntPtr hwnd,bool fast) {
+        R client; P origin=new P();
+        if(!GetClientRect(hwnd,out client) || !ClientToScreen(hwnd,ref origin))
+            throw new InvalidOperationException("No MTT client rectangle.");
+        double scale=GetDpiForWindow(hwnd)/96.0;
+        int x=origin.X+client.Rt-(int)Math.Round(23*scale), y=origin.Y+(int)Math.Round(18*scale);
+        IntPtr target=At(x,y);
+        if(GetAncestor(target,2)!=hwnd || Pid(target)!=Pid(hwnd))
+            throw new InvalidOperationException("Refusing to click a close button outside the verified MTT root.");
+        if(fast) Click(x,y,0,30,0);
+        else Click(x,y);
+    }
+    // The exact Argus v0.10.1 tray identity format is pinned by its upstream
+    // tray_identity.rs golden test. GUID lookup is independent of tooltip and
+    // distinguishes separate Argus processes in the same Windows notification area.
+    public static Guid ArgusGuid(string identifier,string executable) {
+        var path=executable.Replace('/','\\');
+        var normalized=new StringBuilder();
+        foreach(char c in path) normalized.Append(c>='A' && c<='Z' ? (char)(c+32) : c);
+        path=normalized.ToString();
+        if(path.StartsWith(@"\\?\unc\",StringComparison.Ordinal)) path=@"\\"+path.Substring(8);
+        else if(path.StartsWith(@"\\?\",StringComparison.Ordinal)) path=path.Substring(4);
+        var prefix=Encoding.UTF8.GetBytes("argus.tray-icon.v1\0"+identifier+"\0");
+        var suffix=Encoding.Unicode.GetBytes(path);
+        byte[] bytes=new byte[prefix.Length+suffix.Length];
+        Buffer.BlockCopy(prefix,0,bytes,0,prefix.Length);
+        Buffer.BlockCopy(suffix,0,bytes,prefix.Length,suffix.Length);
+        byte[] hash;
+        using(var sha=SHA256.Create()) hash=sha.ComputeHash(bytes);
+        hash[6]=(byte)((hash[6]&15)|128);
+        hash[8]=(byte)((hash[8]&63)|128);
+        return Guid.ParseExact(BitConverter.ToString(hash,0,16).Replace("-",""),"N");
+    }
+    public static int TrayResult(Guid guid) {
+        var identity=new TrayIdentifier {size=(uint)Marshal.SizeOf(typeof(TrayIdentifier)),guid=guid};
+        R rect;
+        return Shell_NotifyIconGetRect(ref identity,out rect);
+    }
+
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd,uint flags);
@@ -87,7 +232,7 @@ public static class ArgusDesktopProbe {
             uint cloak;
             var title=new StringBuilder(256);
             GetWindowText(hwnd,title,title.Capacity);
-            if(Pid(hwnd)!=wanted || !IsWindowVisible(hwnd) || !title.ToString().Contains("MTT File Manager")
+            if(Pid(hwnd)!=wanted || !IsWindowVisible(hwnd) || !(title.ToString().Contains("BD Explorer") || title.ToString().Contains("MTT File Manager"))
                 || (DwmGetWindowAttribute(hwnd,14,out cloak,4)==0 && cloak!=0)) return true;
             found=hwnd; return false;
         },IntPtr.Zero);
@@ -124,9 +269,161 @@ with sqlite3.connect(p) as db:
         ("minimize_to_tray","false"),("window_is_maximized","false"),("window_width","900"),("window_height","660")])
     if os.environ["MTT_ARGUS_TEST_MODE"]=="preselected":
         db.execute("INSERT INTO user_preferences VALUES (?,?)",("argus_portable_executable",os.environ["MTT_ARGUS_TEST_SOURCE"]))
+    if os.environ["MTT_ARGUS_TEST_MODE"]=="installed":
+        db.execute("DELETE FROM user_preferences WHERE key='argus_portable_executable'")
 '@ | python -
 if ($LASTEXITCODE) { throw 'Fixture preferences failed' }
 
+$telemetryPath=Join-Path $shots 'argus-resource-comparison.json'
+$telemetry=[ordered]@{
+    os=(Get-CimInstance Win32_OperatingSystem).Caption
+    logicalProcessors=[Environment]::ProcessorCount
+    binarySha256=(Get-FileHash -LiteralPath $Candidate -Algorithm SHA256).Hash
+    note='Same runner, exact executable, same fixture and starting preferences. Ordered fresh process launches, not cold OS boots. Working set sums can include shared resident pages twice. Private commit uses PROCESS_MEMORY_COUNTERS_EX.PrivateUsage. CPU is percent of one logical core and uses only stable live identities observed at both endpoints. Processes born and exited between endpoints are not counted.'
+    timings_ms=[ordered]@{}
+    phases=@()
+    tray_proof=@()
+    close_proof=@()
+}
+function Write-Telemetry {
+    $telemetry | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $telemetryPath -Encoding UTF8
+}
+# A failed lookup is paired with a positive control below. Never click or
+# remove an icon to force an absence, and never identify an icon by name alone.
+if ([ArgusDesktopProbe]::ArgusGuid('dev.argus.taskmanager','C:\Program Files\Argus\argus.exe') -ne [Guid]'0caa9b7e-74ed-8890-a7b4-8161052a40f6') {
+    throw 'Pinned Argus tray-GUID test vector mismatch.'
+}
+function Get-OwnedArgusGuid([uint32]$PidToInspect) {
+    $process=Get-CimInstance Win32_Process -Filter "ProcessId=$PidToInspect"
+    $id=[regex]::Match($process.CommandLine,'--identifier\s+"?(dev\.argus\.taskmanager\.mtt\.[0-9a-fA-F]{32})')
+    if (-not $id.Success -or -not $process.ExecutablePath) { throw 'Cannot identify exact owned Argus tray GUID.' }
+    [ArgusDesktopProbe]::ArgusGuid($id.Groups[1].Value,$process.ExecutablePath)
+}
+function Assert-NoOwnedTray([string]$Stage,[Guid]$Owned) {
+    if ([ArgusDesktopProbe]::FindWindow('Shell_TrayWnd',$null) -eq [IntPtr]::Zero) {
+        throw 'No active Windows notification area for the Argus tray check.'
+    }
+    $result=[ArgusDesktopProbe]::TrayResult($Owned)
+    $telemetry.tray_proof+= [ordered]@{ stage=$Stage; guid=$Owned.ToString(); lookupHresult=$result; absent=($result -ne 0) }
+    Write-Telemetry
+    if ($result -eq 0) { throw "Owned Argus icon registered in notification area (including overflow): $Stage" }
+    Write-Host "Owned Argus tray GUID not located at $Stage (HRESULT $result)."
+}
+function Start-ExternalArgusFixture {
+    $identifier='dev.argus.taskmanager.mtt.external.'+[Guid]::NewGuid().ToString('N')
+    $oldRoaming=$env:APPDATA; $oldLocal=$env:LOCALAPPDATA
+    try {
+        $env:APPDATA=Join-Path $fixture.FullName 'external-roaming'
+        $env:LOCALAPPDATA=Join-Path $fixture.FullName 'external-local'
+        $profile=(New-Item -ItemType Directory -Path (Join-Path $env:APPDATA $identifier) -Force).FullName
+        $null=New-Item -ItemType Directory -Path $env:LOCALAPPDATA -Force
+        Set-Content -LiteralPath (Join-Path $profile 'settings.json') -Encoding Ascii -Value '{"onboarding":999,"seenVersion":"0.10.1","closeToTray":false,"trayVisible":true,"hotkeyEnabled":false,"updateCheck":false,"updateNotify":false}'
+        $exactArgusPath=(Resolve-Path -LiteralPath $argus).Path
+        $p=Start-Process -FilePath $exactArgusPath -ArgumentList @('--identifier',$identifier,'--opaque-window') -WorkingDirectory (Split-Path $argus) -PassThru
+        return [pscustomobject]@{
+            Process=$p
+            Guid=[ArgusDesktopProbe]::ArgusGuid($identifier,$exactArgusPath)
+        }
+    } finally {
+        $env:APPDATA=$oldRoaming; $env:LOCALAPPDATA=$oldLocal
+    }
+}
+function Find-TrayOverflowButton {
+    $handle=[ArgusDesktopProbe]::FindWindow('Shell_TrayWnd',$null)
+    if ($handle -eq [IntPtr]::Zero) { return }
+    $taskbar=[Windows.Automation.AutomationElement]::FromHandle($handle)
+    $buttons=$taskbar.FindAll([Windows.Automation.TreeScope]::Descendants,
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button))
+    foreach ($b in $buttons) {
+        if ($b.Current.Name -match 'show hidden icons|notification area overflow|system tray overflow' -or
+            $b.Current.AutomationId -eq 'SystemTrayOverflowButton') { return $b }
+    }
+}
+function Find-VisibleTrayOverflow {
+    foreach ($class in @('TopLevelWindowForOverflowXamlIsland','NotifyIconOverflowWindow')) {
+        $window=[ArgusDesktopProbe]::FindWindow($class,$null)
+        if ($window -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::IsWindowVisible($window)) {
+            return $window
+        }
+    }
+}
+function Verify-TrayWithControl([string]$Stage,[Guid]$Owned,[Guid]$Control) {
+    # GUID lookup addresses the registered icon rather than visibility of its
+    # pin. Also open and observe the notification overflow when available.
+    $overflow=Find-TrayOverflowButton
+    $invoked=$false
+    $expanded=$false
+    try {
+        if ($overflow) {
+            try {
+                $pattern=$overflow.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
+                $pattern.Invoke()
+                $invoked=$true
+                $null=Wait-Until { Find-VisibleTrayOverflow } 'visible notification overflow window' 3
+                $expanded=$true
+            } catch {
+                Write-Warning "Notification overflow visibility not independently confirmed: $($_.Exception.Message)"
+            }
+        }
+        $null=Wait-Until { [ArgusDesktopProbe]::TrayResult($Control) -eq 0 } 'independent Argus tray positive control' 8
+        Assert-NoOwnedTray $Stage $Owned
+        $last=$telemetry.tray_proof[-1]
+        $last['independentPositiveControl']=$true
+        $last['overflowInvokeCompleted']=$invoked
+        $last['overflowVisibleConfirmed']=$expanded
+        Write-Telemetry
+        Write-Host "Independent Argus tray positive control verified; overflow visible independently confirmed: $expanded."
+    } finally {
+        if ($invoked) {
+            try { (Find-TrayOverflowButton).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() } catch {}
+        }
+    }
+}
+
+function Measure-OwnedIdle([string]$Phase,[int]$Root,[uint32]$Argus=0) {
+    $first=@([MttOwnedMetrics]::Capture([uint32]$Root))
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    Start-Sleep -Milliseconds 2000
+    $second=@([MttOwnedMetrics]::Capture([uint32]$Root))
+    $duration=$watch.Elapsed.TotalMilliseconds
+    $old=@{}
+    foreach ($row in $first) { $old["$($row.Pid):$($row.CreationUtcTicks)"]=$row }
+    $current=@()
+    foreach($row in $second) {
+        $key="$($row.Pid):$($row.CreationUtcTicks)"
+        $previous=$old[$key]
+        $cpu=$null
+        if ($previous) { $cpu=[Math]::Max(0,($row.CpuMilliseconds-$previous.CpuMilliseconds)*100/$duration) }
+        $current+= [ordered]@{
+            name=$row.Name; pid=$row.Pid; creationUtcTicks=$row.CreationUtcTicks
+            workingSetMiB=[Math]::Round($row.WorkingSetBytes/1MB,3)
+            privateCommitMiB=[Math]::Round($row.PrivateCommitBytes/1MB,3)
+            cpuOneCorePercent=if($null -eq $cpu){$null}else{[Math]::Round($cpu,3)}
+        }
+    }
+    $endKeys=@($second | ForEach-Object { "$($_.Pid):$($_.CreationUtcTicks)" })
+    $lost=@($first | Where-Object { "$($_.Pid):$($_.CreationUtcTicks)" -notin $endKeys })
+    $new=@($current | Where-Object { $null -eq $_.cpuOneCorePercent })
+    $mt=@($current | Where-Object { $_.pid -eq $Root })
+    $ar=@($current | Where-Object { $_.pid -eq $Argus })
+    if ($mt.Count -ne 1 -or ($Argus -ne 0 -and $ar.Count -ne 1)) { throw "$Phase did not measure its owned application process(es)." }
+    if ($Argus -eq 0 -and @($current | Where-Object { $_.name -eq 'argus.exe' }).Count) { throw 'MTT-only baseline unexpectedly ran Argus.' }
+    $sum=[ordered]@{
+        workingSetMiB=[Math]::Round(($current | ForEach-Object { $_.workingSetMiB } | Measure-Object -Sum).Sum,3)
+        privateCommitMiB=[Math]::Round(($current | ForEach-Object { $_.privateCommitMiB } | Measure-Object -Sum).Sum,3)
+        cpuOneCorePercent=[Math]::Round(($current | ForEach-Object { $_.cpuOneCorePercent } | Measure-Object -Sum).Sum,3)
+    }
+    $phaseResult=[ordered]@{
+        phase=$Phase; window_ms=[Math]::Round($duration,1); processCount=$current.Count
+        cpuCompleteForObservedProcesses=($lost.Count -eq 0 -and $new.Count -eq 0)
+        departedObserved=$lost.Count; newlyObserved=$new.Count
+        mtt=$mt[0]; argus=if($ar.Count -eq 1){$ar[0]}else{$null}; treeTotal=$sum; processes=$current
+    }
+    $telemetry.phases+= $phaseResult
+    Write-Telemetry
+    Write-Host ("{0}: tree {1:N2} MiB WS / {2:N2} MiB private commit, {3:N2}% one CPU core, {4} processes over {5:N0} ms; CPU stable identities: {6}" -f $Phase,$sum.workingSetMiB,$sum.privateCommitMiB,$sum.cpuOneCorePercent,$current.Count,$duration,$phaseResult.cpuCompleteForObservedProcesses)
+    Write-Host ($phaseResult | ConvertTo-Json -Depth 8 -Compress)
+}
 function Wait-Until([scriptblock]$Condition,[string]$Stage,[int]$Seconds=15) {
     $sw=[Diagnostics.Stopwatch]::StartNew()
     do {
@@ -220,7 +517,53 @@ function Open-Argus {
     Click-Name 'Task Manager' 460 70 -Fast
 }
 if ($Mode -eq 'installed') {
-    # Same exact executable and opaque renderer, with a new standalone profile.
+    if (-not $BaselineCandidate) { throw 'Installed resource comparison requires the exact unbundled release executable.' }
+    $baseline=(Resolve-Path -LiteralPath $BaselineCandidate).Path
+    if ((Get-FileHash -LiteralPath $baseline -Algorithm SHA256).Hash -ne $telemetry.binarySha256) { throw 'Baseline and bundled MTT executables differ.' }
+    if (Test-Path -LiteralPath (Join-Path (Split-Path $baseline) 'argus/Argus.exe')) { throw 'Baseline directory contains Argus.' }
+
+    # Save the logical SQLite state. Reapply it only after the baseline closes,
+    # so the same account, page, theme, geometry and settings start both runs.
+    $env:MTT_ARGUS_STATE_CHECKPOINT=Join-Path $fixture.FullName 'seeded-profile.sqlite'
+    @'
+import os,sqlite3
+with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as source:
+    with sqlite3.connect(os.environ["MTT_ARGUS_STATE_CHECKPOINT"]) as target:
+        source.backup(target)
+'@ | python -
+    if ($LASTEXITCODE) { throw 'Could not checkpoint the comparison profile.' }
+    $app=$null
+    $hwnd=[IntPtr]::Zero
+    try {
+        $startup=[Diagnostics.Stopwatch]::StartNew()
+        $app=Start-Process -FilePath $baseline -ArgumentList @('--open-folder',('"' + $fixture.FullName + '"')) -WorkingDirectory (Split-Path $baseline) -PassThru
+        $hwnd=Wait-Until {
+            $h=[ArgusDesktopProbe]::FindMtt([uint32]$app.Id)
+            if ($h -ne [IntPtr]::Zero) { $h }
+        } 'unbundled MTT visible main window' 55
+        $telemetry.timings_ms.mtt_only_visible=$startup.ElapsedMilliseconds
+        [ArgusDesktopProbe]::ShowWindowAsync($hwnd,3) | Out-Null
+        Start-Sleep -Milliseconds 700
+        [ArgusDesktopProbe]::SetWindowPos($hwnd,[IntPtr](-1),0,0,0,0,0x0013) | Out-Null
+        Ensure-Foreground
+        [ArgusDesktopProbe]::SetWindowPos($hwnd,[IntPtr](-2),0,0,0,0,0x0013) | Out-Null
+        Start-Sleep -Seconds 2
+        Measure-OwnedIdle 'mtt_only_idle' $app.Id
+    } finally {
+        if ($app -and -not $app.HasExited) {
+            $null=$app.CloseMainWindow()
+            if (-not $app.WaitForExit(12000)) { $app.Kill(); $app.WaitForExit() }
+        }
+        @'
+import os,sqlite3
+with sqlite3.connect(os.environ["MTT_ARGUS_STATE_CHECKPOINT"]) as source:
+    with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as target:
+        source.backup(target)
+'@ | python -
+        if ($LASTEXITCODE) { throw 'Could not restore the identical starting profile.' }
+    }
+    # Source executable and profile are fresh processes; OS file caches are not flushed.
+    # Same exact Argus executable and opaque renderer, with a new standalone profile.
     $raw=[Guid]::NewGuid().ToString('N')
     $identifier="dev.argus.taskmanager.mtt.probe.$raw"
     $oldRoaming=$env:APPDATA; $oldLocal=$env:LOCALAPPDATA
@@ -234,7 +577,9 @@ if ($Mode -eq 'installed') {
         $start=[Diagnostics.Stopwatch]::StartNew()
         $standalone=Start-Process -FilePath $argus -ArgumentList @('--identifier',$identifier,'--opaque-window') -WorkingDirectory (Split-Path $argus) -PassThru
         $null=Wait-Until { [ArgusDesktopProbe]::VisibleStandaloneArgus([uint32]$standalone.Id) } 'standalone Argus visible main window'
-        Write-Host "Baseline cold launch to visible standalone HWND: $($start.ElapsedMilliseconds) ms"
+        $telemetry.timings_ms.argus_standalone_visible=$start.ElapsedMilliseconds
+        Write-Telemetry
+        Write-Host "Baseline fresh-process launch to visible standalone HWND: $($start.ElapsedMilliseconds) ms"
     } finally {
         $env:APPDATA=$oldRoaming; $env:LOCALAPPDATA=$oldLocal
         if ($standalone -and -not $standalone.HasExited) {
@@ -244,27 +589,32 @@ if ($Mode -eq 'installed') {
     }
 }
 $startupWatch=[Diagnostics.Stopwatch]::StartNew()
+$externalFixture=$null
 $app=Start-Process -FilePath $Candidate -ArgumentList @('--open-folder',('"' + $fixture.FullName + '"')) -WorkingDirectory (Split-Path $Candidate) -PassThru
 try {
     $hwnd=Wait-Until {
         $h=[ArgusDesktopProbe]::FindMtt([uint32]$app.Id)
-        if ($h -ne [IntPtr]::Zero) { $h }
-    } 'visible MTT main window' 55
+        if ($h -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::Responds($h)) { $h }
+    } 'visible and responsive MTT main window' 55
+    $mttFirstResponsiveUtc=[DateTime]::UtcNow
+    $telemetry.timings_ms.mtt_bundle_visible=$startupWatch.ElapsedMilliseconds
+    Write-Telemetry
     Write-Host "MTT was visible before opening Argus: $($startupWatch.ElapsedMilliseconds) ms"
     if ($Mode -eq 'installed') {
         $prepared=Wait-Until { [ArgusDesktopProbe]::EmbeddedArgus($hwnd) } 'Argus prewarmed under MTT before any click' 20
         $preparedId=[ArgusDesktopProbe]::Pid($prepared)
+        $spawnAfterVisible=((Get-Process -Id $preparedId).StartTime.ToUniversalTime()-$mttFirstResponsiveUtc).TotalMilliseconds
+        $telemetry.timings_ms.argus_spawn_after_mtt_responsive=[Math]::Round($spawnAfterVisible,1)
+        Write-Telemetry
+        if ($spawnAfterVisible -lt 0) { throw 'Argus spawned before the first observed responsive visible MTT window.' }
+        $ownedGuid=Get-OwnedArgusGuid $preparedId
+        Assert-NoOwnedTray 'initial-hidden' $ownedGuid
         if ([ArgusDesktopProbe]::IsWindowVisible($prepared)) { throw 'Prewarm unexpectedly showed its UI.' }
         if ([ArgusDesktopProbe]::VisibleStandaloneArgus($preparedId) -ne [IntPtr]::Zero) { throw 'An external Argus desktop window appeared.' }
         if ([ArgusDesktopProbe]::FindPicker([uint32]$app.Id) -ne [IntPtr]::Zero) { throw 'Installed MTT opened a file picker during startup.' }
+        $telemetry.timings_ms.argus_hidden_embedded=$startupWatch.ElapsedMilliseconds
+        Write-Telemetry
         Write-Host "Argus attached but not visible: $($startupWatch.ElapsedMilliseconds) ms after MTT launch"
-        $idle=[Diagnostics.Stopwatch]::StartNew()
-        $first=Get-Process -Id $preparedId
-        $beforeCpu=$first.TotalProcessorTime.TotalMilliseconds
-        Start-Sleep -Seconds 2
-        $second=Get-Process -Id $preparedId
-        $cpu=($second.TotalProcessorTime.TotalMilliseconds-$beforeCpu)*100/$idle.ElapsedMilliseconds
-        Write-Host ('Hidden Argus working set {0:N1} MiB; private bytes {1:N1} MiB; avg {2:N1}% of one core over {3} ms' -f ($second.WorkingSet64/1MB),($second.PrivateMemorySize64/1MB),$cpu,$idle.ElapsedMilliseconds)
     }
     [ArgusDesktopProbe]::ShowWindowAsync($hwnd,3) | Out-Null
     Start-Sleep -Milliseconds 700
@@ -273,6 +623,7 @@ try {
     [ArgusDesktopProbe]::SetWindowPos($hwnd,[IntPtr](-2),0,0,0,0,0x0013) | Out-Null
     Start-Sleep -Seconds 2
     Write-Host "Actual MTT DPI: $([ArgusDesktopProbe]::GetDpiForWindow($hwnd))"
+    if ($Mode -eq 'installed') { Measure-OwnedIdle 'mtt_argus_prewarmed_hidden_idle' $app.Id $preparedId }
     Capture '00-explorer-before'
     Open-Argus
     if ($Mode -eq 'picker') {
@@ -294,7 +645,10 @@ try {
     $argusId=[ArgusDesktopProbe]::Pid($child)
     if ($Mode -eq 'installed') {
         if ($argusId -ne $preparedId) { throw 'Click did not reuse the prepared instance.' }
+        Assert-NoOwnedTray 'first-visible-tab' $ownedGuid
         if ([ArgusDesktopProbe]::FindPicker([uint32]$app.Id) -ne [IntPtr]::Zero) { throw 'Installed MTT opened a file picker.' }
+        $telemetry.timings_ms.argus_tab_selected_visible=$clickMs
+        Write-Telemetry
         Write-Host "Menu select to embedded child visible: $clickMs ms"
         $bounds=(Find-Name 'Close Task Manager').Current.BoundingRectangle
         $position=Rect $hwnd
@@ -306,6 +660,8 @@ try {
             throw 'Dragging changed the pinned Argus tab or its embedded child.'
         }
         Write-Host 'Pinned Argus tab stays first and does not reorder.'
+        Start-Sleep -Seconds 2
+        Measure-OwnedIdle 'mtt_argus_tab_open_idle' $app.Id $argusId
     }
 
     $view=Rect $child
@@ -343,7 +699,12 @@ try {
     Click-Name 'Close Task Manager' 110 18
     if ($Mode -eq 'installed') {
         if (Probe-Child) { throw 'Closing the installed tab did not hide Argus.' }
+        Assert-NoOwnedTray 'tab-closed-prewarmed' $ownedGuid
         if (-not (Get-Process -Id $argusId -ErrorAction SilentlyContinue)) { throw 'Closing the bundled tab stopped its prewarmed process.' }
+        # Re-maximize to match the initial file-manager idle comparison.
+        [ArgusDesktopProbe]::ShowWindowAsync($hwnd,3) | Out-Null
+        Start-Sleep -Seconds 2
+        Measure-OwnedIdle 'mtt_argus_tab_closed_idle' $app.Id $argusId
     } else {
         $null=Wait-Until { -not (Get-Process -Id $argusId -ErrorAction SilentlyContinue) } 'owned process exits after tab close'
         Write-Host 'PASS tab close ends only the manually picked process'
@@ -365,9 +726,95 @@ try {
     Write-Host 'PASS --task-manager reused the visible MTT window and verified saved Argus path'
     Capture '07-mtt-argus-shortcut'
     $id3=[ArgusDesktopProbe]::Pid($child)
-    $null=$app.CloseMainWindow()
-    $null=Wait-Until { -not (Get-Process -Id $id3 -ErrorAction SilentlyContinue) } 'closing MTT also closes the only owned child'
-    Write-Host 'PASS closing MTT cleans its embedded Argus'
+    if ($Mode -eq 'installed') {
+        # Introduce the independent instance only AFTER the matched resource
+        # comparisons. It uses another identifier and another profile.
+        $externalFixture=Start-ExternalArgusFixture
+        $externalWindow=Wait-Until {
+            [ArgusDesktopProbe]::VisibleStandaloneArgus([uint32]$externalFixture.Process.Id)
+        } 'independent Argus visible window'
+        [ArgusDesktopProbe]::ShowWindowAsync($externalWindow,0) | Out-Null
+        Verify-TrayWithControl 'visible-tab-before-X' $ownedGuid $externalFixture.Guid
+        Ensure-Foreground
+        Capture '08-mtt-before-main-X'
+        $owned=Get-Process -Id $id3
+        [ArgusDesktopProbe]::ClickMainClose($hwnd)
+        if (-not $app.WaitForExit(12000)) { throw 'Actual MTT top-right X did not exit the application.' }
+        if (-not $owned.WaitForExit(10000)) { throw 'Owned Argus survived actual MTT top-right X.' }
+        if ($externalFixture.Process.HasExited) { throw 'MTT X also stopped unrelated standalone Argus.' }
+        Verify-TrayWithControl 'visible-tab-after-X' $ownedGuid $externalFixture.Guid
+        $telemetry.close_proof+= [ordered]@{ path='actual-main-X-visible-Argus'; ownedExited=$true; externalAlive=$true }
+        Write-Telemetry
+
+        # Exercise the other shutdown path too: prewarm hidden, do not open
+        # Task Manager, close the actual MTT window with its own X button.
+        $app=Start-Process -FilePath $Candidate -ArgumentList @('--open-folder',('"' + $fixture.FullName + '"')) -WorkingDirectory (Split-Path $Candidate) -PassThru
+        $hwnd=Wait-Until {
+            $h=[ArgusDesktopProbe]::FindMtt([uint32]$app.Id)
+            if ($h -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::Responds($h)) { $h }
+        } 'second MTT launch' 55
+        $hidden=Wait-Until { [ArgusDesktopProbe]::EmbeddedArgus($hwnd) } 'second launch prewarmed hidden Argus' 20
+        if ([ArgusDesktopProbe]::IsWindowVisible($hidden)) { throw 'Independent second launch showed Argus without a tab.' }
+        $owned=Get-Process -Id ([ArgusDesktopProbe]::Pid($hidden))
+        $ownedGuid=Get-OwnedArgusGuid $owned.Id
+        Verify-TrayWithControl 'hidden-before-X' $ownedGuid $externalFixture.Guid
+        Ensure-Foreground
+        Capture '09-mtt-hidden-before-main-X'
+        [ArgusDesktopProbe]::ClickMainClose($hwnd)
+        if (-not $app.WaitForExit(12000)) { throw 'Second actual MTT X did not exit.' }
+        if (-not $owned.WaitForExit(10000)) { throw 'Hidden prewarmed Argus survived MTT X.' }
+        if ($externalFixture.Process.HasExited) { throw 'Second MTT X killed unrelated standalone Argus.' }
+        Verify-TrayWithControl 'hidden-after-X' $ownedGuid $externalFixture.Guid
+        $telemetry.close_proof+= [ordered]@{ path='actual-main-X-hidden-Argus'; ownedExited=$true; externalAlive=$true }
+        Write-Telemetry
+        # Immediate X during launch scheduling: no delay, no Argus tab click.
+        # A second near-deadline close exercises the pending-spawn boundary.
+        # Neither assumes the worker was actually in CreateProcess when clicked.
+        foreach ($extraDelay in @(0,400)) {
+            $earlyLaunch=[Diagnostics.Stopwatch]::StartNew()
+            $app=Start-Process -FilePath $Candidate -ArgumentList @('--open-folder',('"' + $fixture.FullName + '"')) -WorkingDirectory (Split-Path $Candidate) -PassThru
+            $hwnd=Wait-Until {
+                $h=[ArgusDesktopProbe]::FindMtt([uint32]$app.Id)
+                if ($h -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::Responds($h)) { $h }
+            } 'early-close MTT visible and responsive' 55
+            $earlyVisibleMs=$earlyLaunch.ElapsedMilliseconds
+            if ([ArgusDesktopProbe]::GetForegroundWindow() -ne $hwnd) {
+                [ArgusDesktopProbe]::SetForegroundWindow($hwnd) | Out-Null
+            }
+            if ($extraDelay) { Start-Sleep -Milliseconds $extraDelay }
+            # Observe any direct Argus child present before X without reading
+            # arbitrary process details. After X, the stale parent PID still
+            # identifies any live orphan from this invocation.
+            $rootPid=$app.Id
+            $beforeX=@([MttOwnedMetrics]::Capture([uint32]$rootPid) | Where-Object { $_.Name -eq 'argus.exe' })
+            $earlyTrayGuids=@($beforeX | ForEach-Object { Get-OwnedArgusGuid $_.Pid })
+            $earlyClickMs=$earlyLaunch.ElapsedMilliseconds
+            [ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
+            if (-not $app.WaitForExit(12000)) { throw 'Early actual main-window X did not exit MTT.' }
+            Start-Sleep -Milliseconds 1000
+            $remaining=@(Get-CimInstance Win32_Process -Filter "Name='argus.exe' AND ParentProcessId=$rootPid")
+            if ($remaining.Count) { throw "Early actual MTT X orphaned owned Argus PID(s): $($remaining.ProcessId -join ', ')." }
+            foreach ($guid in $earlyTrayGuids) { Assert-NoOwnedTray 'early-X-after-exit' $guid }
+            if ($externalFixture.Process.HasExited -or [ArgusDesktopProbe]::TrayResult($externalFixture.Guid) -ne 0) {
+                throw 'Early actual MTT X affected the independent Argus fixture.'
+            }
+            $telemetry.close_proof+= [ordered]@{
+                path=if($extraDelay -eq 0){'actual-main-X-immediate'}else{'actual-main-X-near-prewarm-deadline'}
+                visibleToClick_ms=($earlyClickMs-$earlyVisibleMs)
+                requestedExtraDelay_ms=$extraDelay
+                observedArgusChildrenBeforeX=$beforeX.Count
+                remainingOwnedArgusProcesses=$remaining.Count
+                checkedTrayGuids=$earlyTrayGuids.Count
+                externalAlive=$true
+            }
+            Write-Telemetry
+        }
+        Write-Host 'PASS actual main-window X cleaned visible and hidden owned Argus, and no direct Argus child survived either early-X check; external Argus and its tray icon survived.'
+    } else {
+        $null=$app.CloseMainWindow()
+        $null=Wait-Until { -not (Get-Process -Id $id3 -ErrorAction SilentlyContinue) } 'WM_CLOSE also closes the only owned child'
+        Write-Host 'PASS WM_CLOSE cleans the manually picked Argus'
+    }
 } catch {
     if ($hwnd) { try { Capture 'failed-stage' } catch {} }
     throw
@@ -375,6 +822,16 @@ try {
     if (-not $app.HasExited) {
         $null=$app.CloseMainWindow()
         if (-not $app.WaitForExit(3500)) { $app.Kill() }
+    }
+    if ($externalFixture -and -not $externalFixture.Process.HasExited) {
+        if (Get-Variable externalWindow -ErrorAction SilentlyContinue) {
+            [ArgusDesktopProbe]::ShowWindowAsync($externalWindow,5) | Out-Null
+        }
+        $null=$externalFixture.Process.CloseMainWindow()
+        if (-not $externalFixture.Process.WaitForExit(4000)) {
+            $externalFixture.Process.Kill()
+            $externalFixture.Process.WaitForExit()
+        }
     }
     if ($Mode -ne 'installed') { Remove-Item -LiteralPath $argus -Force -ErrorAction SilentlyContinue }
 }

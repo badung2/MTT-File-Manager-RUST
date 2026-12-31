@@ -91,7 +91,7 @@ fn try_popup(app: &ImageViewerApp, ctx: &egui::Context) -> Option<PopupOutcome> 
     }) {
         Ok(outcome) => Some(outcome),
         Err(error) => {
-            log::debug!("[ShellMenu] Native popup unavailable; using MTT menu: {error}");
+            log::debug!("[ShellMenu] Native popup unavailable; using BD Explorer menu: {error}");
             None
         }
     }

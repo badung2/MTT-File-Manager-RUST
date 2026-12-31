@@ -79,13 +79,15 @@ def main():
     missing = REQUIRED - result.keys()
     if missing:
         raise ValueError("Missing required files: " + ", ".join(sorted(missing)))
-    docs = ("\ufeffMTT File Manager KR portable (Windows 11 x64)\r\n\r\n"
+    docs = ("\ufeffBD Explorer portable (Windows 11 x64)\r\n\r\n"
             "This executable includes a genuine tar.xz payload, but no libmpv DLL.\r\n"
             "Explorer and related local features do not need internet. Video playback and\r\n"
             "some video thumbnails require the separate optional mpv runtime. Use the\r\n"
             "multi-file ZIP with its original verified first-run downloader for those features.\r\n"
             "A preinstalled Microsoft Visual C++ x64 runtime is required. If missing,\r\n"
             "https://aka.ms/vc14/vc_redist.x64.exe is Microsoft's official installer.\r\n"
+            "BD Explorer always requests administrator rights. Its verified payload is extracted\r\n"
+            "to an administrator-only ProgramData cache; existing preferences remain unchanged.\r\n"
             "Do not add arbitrary DLLs to the immutable portable cache.\r\n"
             "All upstream license notices are retained in this directory.\r\n").encode("utf-8")
     docname = "PORTABLE-READ-ME.txt"

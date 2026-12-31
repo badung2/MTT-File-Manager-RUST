@@ -1,19 +1,19 @@
-# MTT File Manager
+# BD Explorer
 
 ## 한국어 Windows 포크
 
-이 저장소는 [MTTamurex와 기여자들의 MTT File Manager](https://github.com/MTTamurex/MTT-File-Manager-RUST)를 바탕으로 한 비공식 포크입니다. Microsoft 또는 Windows 파일 탐색기의 공식 제품이 아닙니다.
+BD Explorer는 [MTTamurex와 기여자들의 MTT File Manager](https://github.com/MTTamurex/MTT-File-Manager-RUST)를 바탕으로 한 비공식 포크입니다. Microsoft 또는 Windows 파일 탐색기의 공식 제품이 아닙니다. 이 포크의 제품명만 BD Explorer로 변경하며, 기존 설치 경로, 내부 실행 파일 이름, 서비스 ID, 저장된 설정과 색인 캐시는 유지합니다.
 
 - **한국어:** 설정의 일반 탭에서 `한국어`를 선택할 수 있습니다. 저장된 언어 및 설치 시 지정한 언어가 없는 경우, Windows 표시 언어가 한국어이면 자동 선택됩니다.
-- **아이콘:** 기본 폴더 아이콘은 실행 중 Windows Shell에서 가져옵니다. 메인 창, 작업표시줄의 실행 중 아이콘, 알림 영역과 바로가기는 해당 PC의 `explorer.exe` 아이콘을 사용합니다. 포터블 EXE 파일 자체의 아이콘은 MTT 것으로 유지합니다. 탐색기 아이콘이 표시되는 포터블 바로가기가 필요하면 EXE가 있는 폴더의 PowerShell에서 `./MTT-File-Manager-KR-Portable-x64.exe --create-shortcut`을 한 번 실행하세요. 같은 폴더에 `.lnk`가 생깁니다. 자동으로 만들거나 기존 바로가기를 덮어쓰지 않습니다.
+- **아이콘:** 기본 폴더 아이콘은 실행 중 Windows Shell에서 가져옵니다. 메인 창, 작업표시줄의 실행 중 아이콘, 알림 영역과 바로가기는 해당 PC의 `explorer.exe` 아이콘을 사용합니다. 포터블 EXE 파일 자체의 아이콘은 원본 MTT 것으로 유지합니다. 탐색기 아이콘이 표시되는 포터블 바로가기가 필요하면 EXE가 있는 폴더의 PowerShell에서 `./BD-Explorer-Portable-x64.exe --create-shortcut`을 한 번 실행하세요. 같은 폴더에 `.lnk`가 생깁니다. 자동으로 만들거나 기존 바로가기를 덮어쓰지 않습니다.
 - **글꼴:** 기본 UI 글꼴은 시스템에 Segoe UI Variable이 있으면 우선 사용하고, 한국어는 맑은 고딕을 우선 사용합니다. Windows DirectWrite의 기본 모니터 설정으로 글리프를 렌더링합니다. Windows ClearType이 활성화된 지원 불투명 WGPU 창에서는 영어 글자에 RGB ClearType을 사용하고, 한글 및 투명·미지원 화면에는 네이티브 회색조를 사용합니다. 줄바꿈, 선택, 커서와 IME 입력은 기존 egui 경로를 유지하며 사용자 지정 및 미지원 글꼴(기본값이 아닌 가변 글꼴 축 포함)도 기존 방식으로 표시합니다. Windows 글꼴을 배포하지 않으며 Windows 파일 탐색기와 픽셀 단위의 동일성까지 보장하지는 않습니다.
-- **설치판:** [Windows 빌드](https://github.com/badung2/MTT-File-Manager-RUST/actions)의 성공한 실행에서 `MTT-File-Manager-KR-Setup-x64` 결과물을 내려받아 압축을 풀고 `MTT-File-Manager-KR-Setup-x64.exe`를 실행하세요. 설치 시 관리자 권한으로 `C:\Program Files\MTT File Manager`에 프로그램과 검색 색인 서비스를 등록합니다. 이후 시작 메뉴에서 일반 사용자 권한으로 실행할 수 있습니다. 설치판은 기본 탐색기 설정을 변경하지 않으며 업그레이드 시 사용자 설정과 검색 색인 캐시를 보존합니다.
+- **설치판:** [Windows 빌드](https://github.com/badung2/MTT-File-Manager-RUST/actions)의 성공한 실행에서 `BD-Explorer-Setup-x64` 결과물을 내려받아 압축을 풀고 `BD-Explorer-Setup-x64.exe`를 실행하세요. 설치 시 관리자 권한으로 `C:\Program Files\MTT File Manager`에 프로그램과 검색 색인 서비스를 등록합니다. 이후 시작 메뉴에서 **BD Explorer**를 실행하면 관리자 권한을 요청합니다. 기존 설치 경로·설정을 유지하기 위해 내부 이름과 경로는 바꾸지 않습니다. 설치판은 기본 탐색기 설정을 변경하지 않으며 업그레이드 시 사용자 설정과 검색 색인 캐시를 보존합니다.
 - **태그:** 이 포크에서는 MTT 자체 태그 메뉴, 자동 태그, 태그 검색·보기 기능을 사용하지 않습니다. 기존 태그 레코드는 삭제하지 않고 보존합니다.
-- **포터블:** `MTT-File-Manager-KR-Portable-XZ-x64` 결과물은 단일 실행 파일입니다. 서비스를 설치하지 않으므로 내장 전체 드라이브 색인에는 설치판을 권장합니다. 현재 폴더와 하위 폴더의 파일 이름 및 텍스트 내용 검색은 포터블에서도 사용할 수 있습니다. 동영상 기능을 사용하려면 [별도 libmpv DLL 설치 방법](installer/VIDEO-RUNTIME.md)을 참고하세요. 설치판 및 포터블은 libmpv DLL을 포함하지 않습니다.
+- **포터블:** `BD-Explorer-Portable-XZ-x64` 결과물은 단일 실행 파일입니다. 서비스를 설치하지 않으므로 내장 전체 드라이브 색인에는 설치판을 권장합니다. 현재 폴더와 하위 폴더의 파일 이름 및 텍스트 내용 검색은 포터블에서도 사용할 수 있습니다. 동영상 기능을 사용하려면 [별도 libmpv DLL 설치 방법](installer/VIDEO-RUNTIME.md)을 참고하세요. 설치판 및 포터블은 libmpv DLL을 포함하지 않습니다.
 
 원본 저작권은 MTTamurex와 기여자들에 있습니다. 이 저장소에서 작성한 코드는 [Apache License 2.0](LICENSE)을 따르며, MIT로 변경하지 않았습니다. 원본 [NOTICE](NOTICE), [별도 구성요소 라이선스](THIRD_PARTY_NOTICES.md), [전문과 출처](third_party_licenses/)를 보존했습니다. 이 포크는 한국어 번역, 시스템 아이콘·글꼴 적용, 검색 및 설치 개선, Windows CI를 추가했습니다.
 
-The Korean Windows fork preserves the original Apache-2.0 license and copyright of MTTamurex and contributors. Third-party components keep their own terms. The upstream installer links below refer to the original project, not this fork's [Windows CI builds](https://github.com/badung2/MTT-File-Manager-RUST/actions).
+The Korean Windows fork preserves the original Apache-2.0 license and copyright of MTTamurex and contributors. Third-party components keep their own terms. The upstream product description, installer links and update channel below refer to the original MTT project, not this fork's [Windows CI builds](https://github.com/badung2/MTT-File-Manager-RUST/actions).
 
 MTT File Manager is a native Windows file manager built in Rust, designed to combine a familiar user experience with advanced features, productivity, and performance.
 

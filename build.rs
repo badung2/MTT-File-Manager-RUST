@@ -46,8 +46,8 @@ fn main() {
         if icon_path.exists() {
             let mut res = winresource::WindowsResource::new();
             res.set_icon(icon_path.to_str().unwrap());
-            res.set("FileDescription", "MTT File Manager");
-            res.set("ProductName", "MTT File Manager");
+            res.set("FileDescription", "BD Explorer");
+            res.set("ProductName", "BD Explorer");
             res.set("CompanyName", "MTT");
 
             // Embed application manifest for Per-Monitor V2 DPI awareness

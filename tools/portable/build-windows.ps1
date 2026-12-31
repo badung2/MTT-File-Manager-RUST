@@ -14,7 +14,7 @@ python (Join-Path $PSScriptRoot 'prepare_payload.py') $source $work
 if ($LASTEXITCODE -ne 0) { throw "XZ payload creation failed ($LASTEXITCODE)" }
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) { throw '.NET Framework 4.x compiler unavailable' }
-$exe = Join-Path $out 'MTT-File-Manager-KR-Portable-x64.exe'
+$exe = Join-Path $out 'BD-Explorer-Portable-x64.exe'
 $options = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/warnaserror+', '/reference:System.Windows.Forms.dll',
     '/reference:System.dll', ('/win32manifest:'+(Join-Path $PSScriptRoot 'launcher.manifest')), ('/out:'+ $exe), ('/resource:'+(Join-Path $work 'payload.tar.xz')+',mtt.payload.tar.xz'),
     ('/resource:'+(Join-Path $work 'payload.manifest')+',mtt.payload.manifest'))

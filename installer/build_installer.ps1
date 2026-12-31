@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Build MTT File Manager release + installer.
+    Build BD Explorer release + installer.
 .DESCRIPTION
     1. Builds the Rust project in release mode
     2. Compiles the Inno Setup installer (.iss → Setup .exe)
@@ -42,7 +42,7 @@ $binaries = @('mtt-file-manager.exe', 'mtt-search-service.exe')
 . (Join-Path $PSScriptRoot 'build_paths.ps1')
 $buildRoots = @(Get-InstallerBuildRoots $RepoRoot)
 
-Write-Host "`n=== MTT File Manager Installer Build ===" -ForegroundColor Cyan
+Write-Host "`n=== BD Explorer Installer Build ===" -ForegroundColor Cyan
 Write-Host "Variant: $Variant" -ForegroundColor Cyan
 
 # ── Step 1: Cargo build ────────────────────────────────────────────────
@@ -272,7 +272,7 @@ $outputDir = "$RepoRoot\installer\output"
 $versionLine = Select-String -LiteralPath $issFile -Pattern '^#define MyAppVersion\s+"([^"]+)"'
 $version = $versionLine.Matches[0].Groups[1].Value
 $suffix = if ($Variant -eq 'NoUpdate') { '-no-update' } else { '' }
-$installer = Get-Item -LiteralPath (Join-Path $outputDir "MTT-File-Manager-Setup-$version$suffix.exe")
+$installer = Get-Item -LiteralPath (Join-Path $outputDir "BD-Explorer-Setup-$version$suffix.exe")
 
 Write-Host "`n=== Build complete ===" -ForegroundColor Green
 Write-Host "Installer: $($installer.FullName)" -ForegroundColor Cyan

@@ -176,7 +176,7 @@ fn create(state: &mut State) -> Option<HWND> {
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             class.lpszClassName,
-            w!("MTT File Manager"),
+            w!("BD Explorer"),
             WS_POPUP,
             bounds.left,
             bounds.top,

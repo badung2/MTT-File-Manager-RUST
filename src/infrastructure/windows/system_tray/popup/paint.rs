@@ -190,7 +190,7 @@ pub(super) fn paint(dc: HDC, state: &State) {
     }
     text(
         dc,
-        "MTT File Manager",
+        "BD Explorer",
         rect(50, 6, width - 114, 40),
         r.bold.0,
         c.text,

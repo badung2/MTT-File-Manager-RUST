@@ -61,7 +61,7 @@ public static class NativeAppCapture {
         EnumWindows((hwnd, _) => {
             uint pid;
             GetWindowThreadProcessId(hwnd, out pid);
-            if (pid != target || !IsWindowVisible(hwnd) || Cloaked(hwnd) || !Title(hwnd).Contains("MTT File Manager"))
+            if (pid != target || !IsWindowVisible(hwnd) || Cloaked(hwnd) || !(Title(hwnd).Contains("BD Explorer") || Title(hwnd).Contains("MTT File Manager")))
                 return true;
             result = hwnd;
             return false;

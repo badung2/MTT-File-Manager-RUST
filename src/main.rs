@@ -321,6 +321,7 @@ fn run_main_app_attempt(
     let icon_owner = &explorer_icons;
     let run = move || {
         eframe::run_native(
+            // Preserve the existing eframe persistence key; the viewport owns its visible title.
             "MTT File Manager",
             options,
             Box::new(move |cc| {
@@ -788,7 +789,7 @@ fn main() -> eframe::Result<()> {
     if task_manager {
         if let Some(hwnd) = app_instances::find_main_window() {
             if !app_instances::request_task_manager(hwnd) {
-                log::warn!("Existing MTT window did not accept the Task Manager tab request");
+                log::warn!("Existing BD Explorer window did not accept the Task Manager tab request");
             }
             return Ok(());
         }
@@ -823,7 +824,7 @@ fn main() -> eframe::Result<()> {
     }
     startup_lock.hold_until_window_ready();
 
-    log::info!("MTT File Manager starting");
+    log::info!("BD Explorer starting");
     start_temporary_startup_priority_boost();
     // Load fonts while the GPU device and window are being created.
     ImageViewerApp::trace_startup_memory("before-font-prefetch");
@@ -848,7 +849,7 @@ fn main() -> eframe::Result<()> {
         .with_maximized(false) // NOT maximized at creation
         .with_inner_size([800.0, 600.0]) // Small initial size (will be maximized in update)
         .with_min_inner_size([800.0, 520.0])
-        .with_title("MTT File Manager")
+        .with_title("BD Explorer")
         // Enable floating tab previews and optional window effects. The root
         // swapchain remains opaque by default (vendor/egui-wgpu/PATCHES.md).
         .with_transparent(

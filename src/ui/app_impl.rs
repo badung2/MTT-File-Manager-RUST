@@ -693,15 +693,20 @@ impl eframe::App for ImageViewerApp {
             .then(|| settings_window::disable_background(ui));
 
         #[cfg(all(windows, feature = "argus-experiment"))]
+        let argus_ui_ready = self.startup_tick >= app::lifecycle::STARTUP_REVEAL_TICK
+            && self.startup_cloak.is_none()
+            && self.last_ui_exit.is_some()
+            && self.native_hwnd.is_some_and(|hwnd| unsafe {
+                windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd)
+            }.as_bool());
+        #[cfg(all(windows, feature = "argus-experiment"))]
         {
-            self.argus_tab.prewarm(ctx);
+            self.argus_tab.schedule_prewarm(ctx, argus_ui_ready);
             self.argus_tab.prepare(ctx, self.native_hwnd, &self.app_state_db);
         }
 
         #[cfg(all(windows, feature = "argus-experiment"))]
-        if self.native_hwnd.is_some_and(|hwnd| unsafe {
-            windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd)
-        }.as_bool())
+        if argus_ui_ready
             && !self.navigation_state.show_settings_window
             && !cleanup_blocks_frame
             && !palette_blocks_frame

@@ -113,7 +113,7 @@ public static class MttWindowIcons
                 return true;
             var title = new StringBuilder(512);
             GetWindowText(hwnd, title, title.Capacity);
-            if (!title.ToString().Contains("MTT File Manager")) return true;
+            if (!(title.ToString().Contains("BD Explorer") || title.ToString().Contains("MTT File Manager"))) return true;
             result = hwnd;
             return false;
         }, IntPtr.Zero);

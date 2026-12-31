@@ -133,7 +133,7 @@ jobs:
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: MTT-File-Manager-KR-windows-x64
+          name: BD-Explorer-Windows-x64
           path: dist/windows-x64/
           if-no-files-found: error
           retention-days: 7
@@ -150,18 +150,18 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: MTT-File-Manager-KR-windows-x64
+          name: BD-Explorer-Windows-x64
           path: native-app-hybrid
       - name: Build and verify the self-extracting executable
         run: |
           $matches = @(Get-ChildItem -LiteralPath native-app-hybrid -Recurse -Filter 'mtt-file-manager.exe' -File)
           if ($matches.Count -ne 1) { throw 'Expected one built executable.' }
           ./tools/portable/build-windows.ps1 -ReleaseDirectory $matches[0].Directory.FullName -OutputDirectory portable-build -Icon appicon.ico
-          ./tools/portable/smoke-windows.ps1 -Launcher portable-build/MTT-File-Manager-KR-Portable-x64.exe -Manifest portable-build/build-input/payload.manifest -LaunchApp
+          ./tools/portable/smoke-windows.ps1 -Launcher portable-build/BD-Explorer-Portable-x64.exe -Manifest portable-build/build-input/payload.manifest -LaunchApp
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: MTT-File-Manager-KR-Portable-XZ-x64
-          path: portable-build/MTT-File-Manager-KR-Portable-x64.exe
+          name: BD-Explorer-Portable-XZ-x64
+          path: portable-build/BD-Explorer-Portable-x64.exe
           if-no-files-found: error
           retention-days: 7
 
@@ -175,7 +175,7 @@ jobs:
       - *checkout
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: MTT-File-Manager-KR-windows-x64
+          name: BD-Explorer-Windows-x64
           path: tested-release
       - name: Build setup from the same release and verify lifecycle
         run: |
@@ -190,19 +190,19 @@ jobs:
           $argusStage = Join-Path $env:RUNNER_TEMP 'mtt-argus-stage'
           ./installer/stage-argus.ps1 -OutputDirectory $argusStage
           ./installer/package-release.ps1 -ReleaseDirectory $matches[0].Directory.FullName -OutputDirectory installer-output -ArgusBundleDirectory $argusStage
-          powershell.exe -NoProfile -Sta -File installer/tests/smoke-installed.ps1 -Installer installer-output/MTT-File-Manager-KR-Setup-x64.exe -ReleaseDirectory $matches[0].Directory.FullName -DisposableCi
+          powershell.exe -NoProfile -Sta -File installer/tests/smoke-installed.ps1 -Installer installer-output/BD-Explorer-Setup-x64.exe -ReleaseDirectory $matches[0].Directory.FullName -DisposableCi
           if ($LASTEXITCODE) { throw 'Installer lifecycle test failed' }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: MTT-File-Manager-KR-Setup-x64
-          path: installer-output/MTT-File-Manager-KR-Setup-x64.exe
+          name: BD-Explorer-Setup-x64
+          path: installer-output/BD-Explorer-Setup-x64.exe
           if-no-files-found: error
           retention-days: 7
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
-          name: MTT-Argus-Installed-UI-Proof
+          name: BD-Explorer-Argus-Installed-UI-Proof
           path: ${{ runner.temp }}/mtt-argus-actual-shots/
           if-no-files-found: ignore
           retention-days: 7
@@ -216,7 +216,7 @@ jobs:
       - *checkout
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: MTT-File-Manager-KR-windows-x64
+          name: BD-Explorer-Windows-x64
           path: tested-release
       - name: Search recursive PHP/CP949/UTF16 content and verify inert legacy tags
         run: |
@@ -225,8 +225,79 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
-          name: MTT-local-search-UI-proof
+          name: BD-Explorer-Local-Search-UI-Proof
           path: local-search-ui-captures/
+          if-no-files-found: warn
+          retention-days: 7
+
+  native-shell-proof:
+    name: Verify the real elevated Windows Shell menu and selected paths
+    runs-on: windows-2025
+    needs: release-build
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Windows-x64
+          path: tested-release
+      - name: Exercise native file, folder, multi-selection and registered Shell verb
+        run: |
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/native-shell-smoke.ps1 -Candidate tested-release -ExpectElevated -ExplorerTransfer
+          if ($LASTEXITCODE) { throw 'Actual Windows Shell menu test failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Native-Shell-Proof
+          path: native-shell-proof/
+          if-no-files-found: warn
+          retention-days: 7
+
+  navigation-response-proof:
+    name: Measure MTT and Explorer wheel and drag response with desktop pixels
+    runs-on: windows-2025
+    needs: release-build
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Windows-x64
+          path: tested-release
+      - name: Measure idle and active-search input-to-pixels
+        run: |
+          pwsh -STA -NoProfile -File tools/windows-ui-check/response-smoke.ps1 -Candidate tested-release
+          if ($LASTEXITCODE) { throw 'Desktop responsiveness probe failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Navigation-Response-Proof
+          path: response-proof/
+          if-no-files-found: warn
+          retention-days: 7
+
+  selection-proof:
+    name: Verify Explorer-style selection and exact clipboard rows from the release
+    runs-on: windows-2025
+    needs: release-build
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Windows-x64
+          path: tested-release
+      - name: Verify actual click, Ctrl, Shift, keyboard and deselection
+        run: |
+          python -m pip install --disable-pip-version-check Pillow
+          if ($LASTEXITCODE) { throw 'Image comparison dependency installation failed' }
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/selection-smoke.ps1 -Candidate tested-release -Theme light -ViewMode list
+          if ($LASTEXITCODE) { throw 'Desktop selection proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Selection-Proof
+          path: selection-proof-light-list/
           if-no-files-found: warn
           retention-days: 7
 
@@ -239,7 +310,7 @@ jobs:
       - *checkout
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: MTT-File-Manager-KR-windows-x64
+          name: BD-Explorer-Windows-x64
           path: tested-release
       - name: Verify formerly intercepted points, actual close and independent settings drag
         run: |
@@ -255,7 +326,7 @@ jobs:
       - *checkout
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: MTT-File-Manager-KR-windows-x64
+          name: BD-Explorer-Windows-x64
           path: tested-release
       - name: Capture actual x64 app under Windows 11 and verify theme brightness and native text
         run: |
@@ -264,7 +335,7 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
-          name: MTT-native-theme-UI-proof
+          name: BD-Explorer-Native-Theme-UI-Proof
           path: native-ui-captures/
           if-no-files-found: warn
           retention-days: 7

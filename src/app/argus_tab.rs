@@ -8,7 +8,10 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        mpsc::{self, Receiver, Sender, TryRecvError},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use windows::{
@@ -38,6 +41,7 @@ const X64_HASH: &str = "812d1f60254ccd0c14a24a18b55605aa0f109dde2b6a08b99feb15e0
 const ARM64_HASH: &str = "b8ade7ec7317ece340038a92fa12fac32d272f2c6bbb7e1ed6c2bc832b884712";
 const ID: &str = "dev.argus.taskmanager.mtt";
 const PREF: &str = "argus_portable_executable";
+const PREWARM_DELAY: Duration = Duration::from_millis(400);
 
 // Elevated Argus must not load an executable, adjacent DLL, or profile from
 // the launching user's writable Temp directory. Allocate a new private
@@ -102,7 +106,11 @@ struct OwnedArgus {
 }
 
 impl OwnedArgus {
-    fn launch(path: PathBuf) -> io::Result<Self> {
+    fn launch(
+        path: PathBuf,
+        cancelled: &Mutex<bool>,
+        sender: &Sender<io::Result<Self>>,
+    ) -> io::Result<()> {
         let (directory, suffix) = ArgusDirectory::create()?;
         let executable = directory.0.join("argus.exe");
         let mut source = File::open(path)?;
@@ -143,6 +151,14 @@ impl OwnedArgus {
             profile.join("settings.json"),
             r#"{"onboarding":999,"seenVersion":"0.10.1","closeToTray":false,"trayVisible":false,"trayCard":false,"hotkeyEnabled":false,"updateCheck":false,"updateNotify":false}"#,
         )?;
+        // Only hold the gate for OS process creation, job assignment and
+        // ownership handoff. Closing MTT during a slow copy/hash never waits
+        // for that work and the worker will not launch afterwards. Closing
+        // during CreateProcess cannot exit before the child is accounted for.
+        let permit = cancelled.lock().unwrap_or_else(|e| e.into_inner());
+        if *permit {
+            return Ok(());
+        }
         let child = Command::new(executable)
             .args(["--identifier", &identifier, "--opaque-window", "--hidden"])
             .current_dir(&directory.0)
@@ -156,8 +172,12 @@ impl OwnedArgus {
             .stderr(Stdio::null())
             .spawn()?;
         // MTT can use process::exit or forced teardown, so do not rely on Drop alone.
-        crate::viewer_processes::assign_to_job(&child);
-        Ok(Self { child, _directory: directory })
+        let owned = Self { child, _directory: directory };
+        crate::viewer_processes::assign_to_job(&owned.child);
+        // The exact OwnedArgus is either received or dropped while this gate
+        // is held. Drop kills it even if nested Job Object assignment failed.
+        let _ = sender.send(Ok(owned));
+        Ok(())
     }
 
     fn shutdown(&mut self) {
@@ -184,9 +204,11 @@ pub(crate) struct ArgusTab {
     pub selected: bool,
     executable: Option<PathBuf>,
     checked_bundle: bool,
+    prewarm_at: Option<Instant>,
     bundled: bool,
     started: Option<Instant>,
     pending: Option<Receiver<io::Result<OwnedArgus>>>,
+    pending_cancel: Option<Arc<Mutex<bool>>>,
     process: Option<OwnedArgus>,
     deadline: Option<Instant>,
     panel: Option<HWND>,
@@ -197,11 +219,34 @@ pub(crate) struct ArgusTab {
 }
 
 impl ArgusTab {
-    pub fn prewarm(&mut self, ctx: &egui::Context) {
+    // The automatic launch is deliberately delayed until MTT has shown and
+    // completed a frame. An explicit task-manager action can start it at once.
+    pub fn schedule_prewarm(&mut self, ctx: &egui::Context, ui_ready: bool) {
+        if self.checked_bundle {
+            return;
+        }
+        if !ui_ready {
+            self.prewarm_at = None;
+            return;
+        }
+        let now = Instant::now();
+        let due = *self.prewarm_at.get_or_insert_with(|| {
+            log::info!("[Argus] MTT visible; prewarming after {} ms", PREWARM_DELAY.as_millis());
+            now + PREWARM_DELAY
+        });
+        if now < due {
+            ctx.request_repaint_after(due - now);
+            return;
+        }
+        self.prewarm(ctx);
+    }
+
+    fn prewarm(&mut self, ctx: &egui::Context) {
         if self.checked_bundle {
             return;
         }
         self.checked_bundle = true;
+        self.prewarm_at = None;
         let bundled = std::env::current_exe().ok().and_then(|exe| {
             exe.parent().map(|parent| parent.join("argus").join("Argus.exe"))
         });
@@ -220,11 +265,15 @@ impl ArgusTab {
         self.deadline = Some(now + Duration::from_secs(15));
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
+        let cancelled = Arc::new(Mutex::new(false));
+        self.pending_cancel = Some(Arc::clone(&cancelled));
         let ctx = ctx.clone();
         if let Err(error) = std::thread::Builder::new()
             .name("mtt-argus-start".into())
             .spawn(move || {
-                let _ = tx.send(OwnedArgus::launch(path));
+                if let Err(error) = OwnedArgus::launch(path, &cancelled, &tx) {
+                    let _ = tx.send(Err(error));
+                }
                 ctx.request_repaint();
             })
         {
@@ -252,7 +301,11 @@ impl ArgusTab {
         }
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
-                Ok(Ok(process)) => { self.process = Some(process); self.pending = None; }
+                Ok(Ok(process)) => {
+                    self.process = Some(process);
+                    self.pending = None;
+                    self.pending_cancel = None;
+                }
                 Ok(Err(error)) => self.fail(error.to_string()),
                 Err(TryRecvError::Disconnected) => self.fail("Argus launch worker stopped"),
                 Err(TryRecvError::Empty) => {}
@@ -401,7 +454,15 @@ impl ArgusTab {
 
     fn stop(&mut self, wait: bool) {
         self.hide();
-        self.pending = None;
+        if let Some(cancelled) = self.pending_cancel.take() {
+            let mut cancelled = cancelled.lock().unwrap_or_else(|e| e.into_inner());
+            *cancelled = true;
+            // A value sent just before cancellation is owned by this receiver;
+            // dropping it also runs OwnedArgus::drop before MTT may exit.
+            self.pending = None;
+        } else {
+            self.pending = None;
+        }
         self.deadline = None;
         let child = self.child.take();
         if let Some(mut process) = self.process.take() {

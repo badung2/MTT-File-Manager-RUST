@@ -66,6 +66,17 @@ function Assert-Installed {
             throw "Installed binary does not match verified build: $name"
         }
     }
+    $versionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $install 'mtt-file-manager.exe'))
+    if ($versionInfo.ProductName -ne 'BD Explorer' -or $versionInfo.FileDescription -ne 'BD Explorer') {
+        throw 'Installed Windows product metadata does not show BD Explorer.'
+    }
+    $entry = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E3A9F1B2-7C4D-4E5F-8A1B-2C3D4E5F6A7B}_is1'
+    if ((Get-ItemProperty -LiteralPath $entry).DisplayName -notlike 'BD Explorer*') {
+        throw 'Installer did not preserve the uninstall identity with the new BD Explorer display name.'
+    }
+    $commonPrograms = [Environment]::GetFolderPath('CommonPrograms')
+    $commonLink = Join-Path $commonPrograms 'BD Explorer\BD Explorer.lnk'
+    if (-not (Test-Path -LiteralPath $commonLink)) { throw 'BD Explorer Start menu shortcut not found.' }
     if (Test-Path (Join-Path $install 'libmpv-2.dll')) { throw 'Unverified libmpv was bundled.' }
     . (Join-Path $PSScriptRoot '../verify-argus-staging.ps1')
     $null = Get-VerifiedArgusBundle (Join-Path $install 'argus')
@@ -118,7 +129,7 @@ try {
     $null = $app.CloseMainWindow()
     if (-not $app.WaitForExit(12000)) { $app.Kill(); $app.WaitForExit() }
     $argusProof = Join-Path $PSScriptRoot '../../tools/windows-ui-check/argus-tab-smoke.ps1'
-    & $argusProof -Candidate $appArgs.FilePath -Mode installed
+    & $argusProof -Candidate $appArgs.FilePath -Mode installed -BaselineCandidate (Join-Path $release 'mtt-file-manager.exe')
     $userState = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MTT-File-Manager/state/app_state.db'
     # Verify a standard-user token cannot modify the elevated application's
     # installation directory, without changing process or filesystem policy.

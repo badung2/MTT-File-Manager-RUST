@@ -7,7 +7,7 @@ use crate::infrastructure::everything_search::Unavailable;
 use crate::workers::global_search_worker::{SearchEngine, SearchSource};
 
 const ENGINES: [(SearchEngine, &str); 2] = [
-    (SearchEngine::Mtt, "MTT"),
+    (SearchEngine::Mtt, "BD Explorer"),
     (SearchEngine::Everything, "Everything"),
 ];
 
@@ -15,7 +15,7 @@ pub(super) fn engine_name(engine: SearchEngine) -> &'static str {
     ENGINES
         .iter()
         .find(|(candidate, _)| *candidate == engine)
-        .map_or("MTT", |(_, name)| name)
+        .map_or("BD Explorer", |(_, name)| name)
 }
 
 pub(super) fn regex_hint(search: &GlobalSearchState) -> String {

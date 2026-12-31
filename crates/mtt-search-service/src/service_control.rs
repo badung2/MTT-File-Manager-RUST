@@ -13,7 +13,7 @@ mod runtime;
 pub use runtime::run_as_service;
 
 const SERVICE_NAME: &str = "MTTFileManagerSearch";
-const SERVICE_DISPLAY_NAME: &str = "MTT File Manager Search Indexer";
+const SERVICE_DISPLAY_NAME: &str = "BD Explorer Search Indexer";
 
 /// Install the service into the Windows Service Control Manager.
 pub fn install_service() {

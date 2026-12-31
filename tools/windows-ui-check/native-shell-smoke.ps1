@@ -1,0 +1,647 @@
+﻿param(
+    [Parameter(Mandatory=$true)][string]$Candidate,
+    [switch]$ExpectElevated,
+    [switch]$ExplorerTransfer
+)
+# Uses only disposable runner input, fixtures and GUID-scoped user registry entries.
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true') {
+    throw 'Run this synthetic desktop test on a disposable GitHub Actions runner.'
+}
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+public static class LocalSearchCapture {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
+    [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr hwnd, ref Point point);
+    [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("dwmapi.dll")] public static extern int DwmFlush();
+    public static bool PostAppMove(IntPtr hwnd, int clientX, int clientY) {
+        return PostMessage(hwnd,0x0200,IntPtr.Zero,new IntPtr((clientY << 16) | (clientX & 0xffff)));
+    }
+
+    public static bool PostAppClick(IntPtr hwnd, int x, int y) {
+        var pt = new Point { X=x, Y=y };
+        if (!ScreenToClient(hwnd,ref pt) || pt.X < 0 || pt.Y < 0) return false;
+        var lp = new IntPtr((pt.Y << 16) | (pt.X & 0xffff));
+        return PostMessage(hwnd, 0x0200, IntPtr.Zero, lp) &&
+            PostMessage(hwnd, 0x0201, new IntPtr(1), lp) &&
+            PostMessage(hwnd, 0x0202, IntPtr.Zero, lp);
+    }
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd, int command);
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Point { public int X, Y; }
+    private delegate bool EnumWindowCallback(IntPtr hwnd, IntPtr data);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowCallback callback, IntPtr data);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out uint value, int size);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int size);
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point pos);
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    public static string Title(IntPtr hwnd) {
+        var title = new StringBuilder(512);
+        GetWindowText(hwnd,title,title.Capacity);
+        return title.ToString();
+    }
+    public static bool Cloaked(IntPtr hwnd) {
+        uint state;
+        return DwmGetWindowAttribute(hwnd, 14, out state, 4) == 0 && state != 0;
+    }
+    public static IntPtr FindVisibleMainWindow(uint target) {
+        var result = IntPtr.Zero;
+        EnumWindows((hwnd, _) => {
+            uint pid;
+            GetWindowThreadProcessId(hwnd, out pid);
+            if (pid != target || !IsWindowVisible(hwnd) || Cloaked(hwnd) || !(Title(hwnd).Contains("BD Explorer") || Title(hwnd).Contains("MTT File Manager")))
+                return true;
+            result = hwnd;
+            return false;
+        }, IntPtr.Zero);
+        return result;
+    }
+    public static bool ForegroundByClick(IntPtr hwnd, int x, int y) {
+        // Only this disposable runner. Put the verified test app above the
+        // runner console, then let an ordinary click give it keyboard focus.
+        SetWindowPos(hwnd, new IntPtr(-1), 0, 0, 0, 0, 0x0013);
+        Thread.Sleep(700);
+        var hit = GetAncestor(WindowFromPoint(new Point { X=x, Y=y }), 2);
+        if (hit != hwnd) {
+            Console.WriteLine("Focus point {0},{1}: foreground=\"{2}\", hit=\"{3}\", target cloaked={4}", x, y, Title(GetForegroundWindow()), Title(hit), Cloaked(hwnd));
+            return false;
+        }
+        SetCursorPos(x,y);
+        mouse_event(0x0002,0,0,0,UIntPtr.Zero);
+        mouse_event(0x0004,0,0,0,UIntPtr.Zero);
+        return true;
+    }
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd,StringBuilder name,int size);
+    [DllImport("shell32.dll")] public static extern void SHChangeNotify(uint eventId,uint flags,IntPtr a,IntPtr b);
+    [DllImport("advapi32.dll",SetLastError=true)] private static extern bool OpenProcessToken(IntPtr process,uint access,out IntPtr token);
+    [DllImport("advapi32.dll",SetLastError=true)] private static extern bool GetTokenInformation(IntPtr token,int kind,out uint value,uint bytes,out uint returned);
+    [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("advapi32.dll",EntryPoint="GetTokenInformation",SetLastError=true)] private static extern bool GetTokenInformationBuffer(IntPtr token,int kind,IntPtr data,uint bytes,out uint returned);
+    [DllImport("advapi32.dll")] private static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+    [DllImport("advapi32.dll")] private static extern IntPtr GetSidSubAuthority(IntPtr sid,uint index);
+    public static uint IntegrityRid(IntPtr process) {
+        IntPtr token;
+        if(!OpenProcessToken(process,8,out token)) throw new System.ComponentModel.Win32Exception();
+        try {
+            uint n;
+            GetTokenInformationBuffer(token,25,IntPtr.Zero,0,out n);
+            if(n==0) throw new System.ComponentModel.Win32Exception();
+            IntPtr buffer=Marshal.AllocHGlobal((int)n);
+            try {
+                if(!GetTokenInformationBuffer(token,25,buffer,n,out n)) throw new System.ComponentModel.Win32Exception();
+                IntPtr sid=Marshal.ReadIntPtr(buffer);
+                byte count=Marshal.ReadByte(GetSidSubAuthorityCount(sid));
+                if(count==0) throw new InvalidOperationException("Empty integrity SID");
+                return unchecked((uint)Marshal.ReadInt32(GetSidSubAuthority(sid,(uint)count-1)));
+            } finally { Marshal.FreeHGlobal(buffer); }
+        } finally { CloseHandle(token); }
+    }
+    public static uint ProcessId(IntPtr hwnd) {
+        uint pid; GetWindowThreadProcessId(hwnd,out pid); return pid;
+    }
+    public static bool RemoveTopmost(IntPtr hwnd) {
+        return SetWindowPos(hwnd,new IntPtr(-2),0,0,0,0,0x0013);
+    }
+    public static IntPtr FindExplorerFixture(string uniqueFolderName) {
+        IntPtr found=IntPtr.Zero;
+        EnumWindows((hwnd, data) => {
+            if(!IsWindowVisible(hwnd) || Cloaked(hwnd)) return true;
+            var name=new StringBuilder(64);
+            GetClassName(hwnd,name,name.Capacity);
+            if(name.ToString()!="CabinetWClass" && name.ToString()!="ExploreWClass") return true;
+            if(Title(hwnd).IndexOf(uniqueFolderName,StringComparison.OrdinalIgnoreCase)<0) return true;
+            uint pid;
+            GetWindowThreadProcessId(hwnd,out pid);
+            using(var process=System.Diagnostics.Process.GetProcessById((int)pid)) {
+                if(!String.Equals(process.ProcessName,"explorer",StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            found=hwnd; return false;
+        },IntPtr.Zero);
+        return found;
+    }
+    public static bool CloseFixtureExplorer(IntPtr hwnd,string uniqueFolderName) {
+        if(FindExplorerFixture(uniqueFolderName)!=hwnd) return false;
+        return PostMessage(hwnd,0x0010,IntPtr.Zero,IntPtr.Zero);
+    }
+    public static bool Elevated(IntPtr process) {
+        IntPtr token;
+        if(!OpenProcessToken(process,8,out token)) throw new System.ComponentModel.Win32Exception();
+        try {
+            uint value, n;
+            if(!GetTokenInformation(token,20,out value,4,out n)) throw new System.ComponentModel.Win32Exception();
+            return value!=0;
+        } finally { CloseHandle(token); }
+    }
+    public static IntPtr FindPopup(uint target) {
+        IntPtr found=IntPtr.Zero;
+        EnumWindows((hwnd, data) => {
+            if(!IsWindowVisible(hwnd)) return true;
+            uint pid;
+            GetWindowThreadProcessId(hwnd,out pid);
+            if(pid!=target) return true;
+            var name=new StringBuilder(64);
+            GetClassName(hwnd,name,name.Capacity);
+            if(name.ToString()!="#32768") return true;
+            found=hwnd;
+            return false;
+        },IntPtr.Zero);
+        return found;
+    }
+    public static bool OwnPoint(IntPtr hwnd, int x, int y) {
+        return GetAncestor(WindowFromPoint(new Point { X=x,Y=y }), 2)==hwnd;
+    }
+    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, int data, UIntPtr extra);
+}
+'@
+$null = [LocalSearchCapture]::SetThreadDpiAwarenessContext([IntPtr](-4))
+$os = Get-CimInstance Win32_OperatingSystem
+if ($os.Caption -notlike '*Windows*') { throw 'Capture must use a Windows desktop runner.' }
+Write-Host "$($os.Caption) build $($os.BuildNumber)"
+
+
+
+
+$rootApp = @(Get-ChildItem -LiteralPath $Candidate -Recurse -Filter 'mtt-file-manager.exe' -File)
+if ($rootApp.Count -ne 1) { throw 'Expected exactly one built MTT app.' }
+$exe=$rootApp[0].FullName
+Write-Host ("App SHA256: " + (Get-FileHash -LiteralPath $exe).Hash)
+$localAppData=[Environment]::GetFolderPath('LocalApplicationData')
+$state=Join-Path $localAppData 'MTT-File-Manager\state\app_state.db'
+if (Test-Path $state) { throw 'Expected blank runner profile.' }
+$uid=[Guid]::NewGuid().ToString('N')
+$fixture=New-Item -ItemType Directory -Path (Join-Path $localAppData "MTT-Shell-Proof-$uid")
+$child=New-Item -ItemType Directory -Path (Join-Path $fixture.FullName 'Folder')
+$alpha=Join-Path $fixture.FullName 'Alpha.txt'
+$bravo=Join-Path $fixture.FullName 'Bravo.txt'
+$extension=".mttsmoke$uid"
+$probeName="NativeVerb$extension"
+$probe=Join-Path $fixture.FullName $probeName
+$outer=Join-Path $fixture.FullName 'ShellSearchOuter.txt'
+$inner=Join-Path $child.FullName 'ShellSearchInner.txt'
+foreach ($path in @($alpha,$bravo,$probe,$outer,$inner)) {
+    [IO.File]::WriteAllText($path,'Synthetic Shell proof')
+}
+$out=New-Item -ItemType Directory -Path (Join-Path $env:GITHUB_WORKSPACE 'native-shell-proof') -Force
+$marker=Join-Path $fixture.FullName 'verb-marker'
+$commandScript=Join-Path $fixture.FullName 'verb-handler.ps1'
+@'
+param([string]$File)
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'verb-marker'), $File)
+'@ | Set-Content -LiteralPath $commandScript -Encoding Unicode
+$progId="MTT.NativePopupSmoke.$uid"
+$classes='HKCU:\Software\Classes'
+$extKey=Join-Path $classes $extension
+$progKey=Join-Path $classes $progId
+$verbLabel='MTT disposable native Shell verb proof'
+$env:MTT_FIXTURE_STATE=$state
+@'
+import json,os,sqlite3
+from pathlib import Path
+p=Path(os.environ["MTT_FIXTURE_STATE"])
+p.parent.mkdir(parents=True,exist_ok=True)
+with sqlite3.connect(p) as db:
+    db.execute("CREATE TABLE user_preferences (key TEXT PRIMARY KEY,value TEXT)")
+    db.executemany("INSERT INTO user_preferences VALUES (?,?)", [
+        ("language","ko-KR"),("theme_mode","light"),("view_mode","grid"),
+        ("interface_scale","1"),("list_stripes_enabled","false"),("show_preview_panel","false"),
+        ("hover_preview","false"),("dual_panel_enabled","false"),("minimize_to_tray","false"),
+        ("window_is_maximized","false"),("window_width","1100"),("window_height","700"),
+    ])
+'@ | python -
+if ($LASTEXITCODE) { throw 'Failed to seed fixture profile.' }
+$ws=New-Object -ComObject WScript.Shell
+
+function Find-Element {
+    param($Root,[string]$Name)
+    $condition = [Windows.Automation.PropertyCondition]::new(
+        [Windows.Automation.AutomationElement]::NameProperty,$Name
+    )
+    $Root.FindFirst([Windows.Automation.TreeScope]::Descendants,$condition)
+}
+
+function Click-Element {
+    param($Element,[IntPtr]$Handle)
+    $invoke = $null
+    if ($Element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)) {
+        $invoke.Invoke()
+        return
+    }
+    $bounds = $Element.Current.BoundingRectangle
+    if ($bounds.IsEmpty -or $Element.Current.IsOffscreen) { throw 'UI element is not visible.' }
+    $px = [int]($bounds.Left+$bounds.Width/2)
+    $py = [int]($bounds.Top+$bounds.Height/2)
+    if ([LocalSearchCapture]::GetForegroundWindow() -ne $Handle) {
+        if (-not [LocalSearchCapture]::PostAppClick($Handle,$px,$py)) { throw 'Could not click verified app control.' }
+    } else {
+        $null = [LocalSearchCapture]::SetCursorPos($px,$py)
+        [LocalSearchCapture]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero)
+        [LocalSearchCapture]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero)
+    }
+}
+
+
+function Wait-Visible {
+    param([IntPtr]$Handle,[string]$Label,[int]$Seconds=20)
+    $until = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        $root = [Windows.Automation.AutomationElement]::FromHandle($Handle)
+        $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$Label)
+        $element = $root.FindAll([Windows.Automation.TreeScope]::Descendants,$condition) | Where-Object { -not $_.Current.IsOffscreen -and -not $_.Current.BoundingRectangle.IsEmpty } | Select-Object -First 1
+        if ($element -and -not $element.Current.IsOffscreen) { return $element }
+        Start-Sleep -Milliseconds 200
+    } while ([DateTime]::UtcNow -lt $until)
+    throw "Expected visible UI element '$Label'."
+}
+function Ensure-Foreground([IntPtr]$Handle,[int]$ProcessId) {
+    for ($i=0;$i -lt 5;$i++) {
+        if ([LocalSearchCapture]::GetForegroundWindow() -eq $Handle) { return }
+        $old = [LocalSearchCapture]::GetForegroundWindow()
+        if ([LocalSearchCapture]::Title($old) -eq 'Microsoft account') {
+            $null = [LocalSearchCapture]::ShowWindowAsync($old,6)
+        }
+        $null = $ws.AppActivate($ProcessId)
+        $null = [LocalSearchCapture]::SetForegroundWindow($Handle)
+        Start-Sleep -Milliseconds 400
+    }
+    if ([LocalSearchCapture]::GetForegroundWindow() -ne $Handle) {
+        $target = New-Object LocalSearchCapture+Rect
+        if (-not [LocalSearchCapture]::GetWindowRect($Handle,[ref]$target)) { throw 'Missing MTT bounds' }
+        $screen = [Windows.Forms.Screen]::FromHandle($Handle).WorkingArea
+        $visible = [Drawing.Rectangle]::Intersect($screen,[Drawing.Rectangle]::FromLTRB($target.Left,$target.Top,$target.Right,$target.Bottom))
+        $null = [LocalSearchCapture]::ForegroundByClick($Handle,[int]($visible.Left + .65*$visible.Width),[int]($visible.Top + .80*$visible.Height))
+    }
+    if ([LocalSearchCapture]::GetForegroundWindow() -ne $Handle) { throw 'MTT is not in the foreground; keyboard input was not sent.' }
+}
+
+function Get-WindowBounds([IntPtr]$Handle) {
+    $r=New-Object LocalSearchCapture+Rect
+    if (-not [LocalSearchCapture]::GetWindowRect($Handle,[ref]$r)) { throw 'Missing window bounds' }
+    return $r
+}
+function Move-Real([IntPtr]$Handle,[int]$x,[int]$y) {
+    $r=Get-WindowBounds $Handle
+    $screenX=$r.Left+$x; $screenY=$r.Top+$y
+    if ([LocalSearchCapture]::GetForegroundWindow() -ne $Handle -or -not [LocalSearchCapture]::OwnPoint($Handle,$screenX,$screenY)) { throw "Refuse pointer outside verified target at $x,$y" }
+    $null=[LocalSearchCapture]::SetCursorPos($screenX,$screenY)
+}
+function Click-Real([IntPtr]$Handle,[int]$x,[int]$y,[ValidateSet('Ctrl','Shift','None')][string]$Modifier='None') {
+    Move-Real $Handle $x $y
+    Start-Sleep -Milliseconds 150
+    $vk = if ($Modifier -eq 'Ctrl') { 0x11 } elseif ($Modifier -eq 'Shift') { 0x10 } else { 0 }
+    if ($vk) {
+        [LocalSearchCapture]::keybd_event([byte]$vk,0,0,[UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 450
+    }
+    try {
+        if ($vk -and [LocalSearchCapture]::GetAsyncKeyState($vk) -ge 0) { throw "Modifier $Modifier not held before the click." }
+        [LocalSearchCapture]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 110
+        [LocalSearchCapture]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero)
+        if ($vk) {
+            # Winit can sample modifier state during a later frame. Keep the key
+            # down until both pointer events have been processed by the actual app.
+            Start-Sleep -Milliseconds 500
+            if ([LocalSearchCapture]::GetAsyncKeyState($vk) -ge 0) { throw "Modifier $Modifier unexpectedly released." }
+        }
+    } finally { if ($vk) { [LocalSearchCapture]::keybd_event([byte]$vk,0,2,[UIntPtr]::Zero) } }
+}
+function Confirm-FocusedText([IntPtr]$Handle,[string]$Expected) {
+    if ([LocalSearchCapture]::GetForegroundWindow() -ne $Handle) { throw 'MTT lost focus.' }
+    # Clipboard contains synthetic test text only. Empty first so a missing
+    # Copy event cannot be mistaken for a successful exact input assertion.
+    [Windows.Forms.Clipboard]::Clear()
+    [Windows.Forms.SendKeys]::SendWait('^a')
+    Start-Sleep -Milliseconds 300
+    [Windows.Forms.SendKeys]::SendWait('^c')
+    Start-Sleep -Milliseconds 400
+    $actual = [Windows.Forms.Clipboard]::GetText()
+    [Windows.Forms.SendKeys]::SendWait('{RIGHT}')
+    if ($actual -cne $Expected) { throw "Expected exact focused query '$Expected', got '$actual'." }
+    Write-Host "Verified exact query text: $Expected"
+}
+function Input-Search([IntPtr]$Handle, $Mode, [string]$Text) {
+    if ([LocalSearchCapture]::GetForegroundWindow() -ne $Handle) { throw 'MTT lost focus.' }
+    $b = $Mode.Current.BoundingRectangle
+    $px = [int]($b.Left - 100)
+    $py = [int]($b.Top + $b.Height/2)
+    $null = [LocalSearchCapture]::SetCursorPos($px,$py)
+    [LocalSearchCapture]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero)
+    [LocalSearchCapture]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 400
+    if ([LocalSearchCapture]::GetForegroundWindow() -ne $Handle) { throw 'MTT lost focus.' }
+    # Do not issue selection and paste in one WGPU input pass.
+    [Windows.Forms.SendKeys]::SendWait('^a')
+    Start-Sleep -Milliseconds 400
+    [Windows.Forms.Clipboard]::SetText($Text)
+    [Windows.Forms.SendKeys]::SendWait('^v')
+    Start-Sleep -Milliseconds 500
+    Confirm-FocusedText $Handle $Text
+}
+
+function Wait-Menu([int]$ProcessId,[int]$Seconds=12) {
+    $deadline=[DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        $menu=[LocalSearchCapture]::FindPopup([uint32]$ProcessId)
+        if ($menu -ne [IntPtr]::Zero) { Start-Sleep -Milliseconds 250; return $menu }
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'No actual native Win32 #32768 menu for this MTT process.'
+}
+function Wait-MenuClosed([int]$ProcessId) {
+    $end=[DateTime]::UtcNow.AddSeconds(5)
+    do {
+        if ([LocalSearchCapture]::FindPopup([uint32]$ProcessId) -eq [IntPtr]::Zero) {
+            Start-Sleep -Milliseconds 600
+            if ([LocalSearchCapture]::FindPopup([uint32]$ProcessId) -eq [IntPtr]::Zero) { return }
+        }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $end)
+    throw 'Native menu did not dismiss.'
+}
+function Menu-Items([IntPtr]$Menu) {
+    $root=[Windows.Automation.AutomationElement]::FromHandle($Menu)
+    $root.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) |
+        Where-Object { $_.Current.ControlType -eq [Windows.Automation.ControlType]::MenuItem -and -not $_.Current.IsOffscreen -and -not $_.Current.BoundingRectangle.IsEmpty }
+}
+function Capture-Rect([IntPtr]$Handle,[string]$Phase) {
+    $r=Get-WindowBounds $Handle
+    $screen=[Windows.Forms.Screen]::FromHandle($Handle).Bounds
+    $rect=[Drawing.Rectangle]::Intersect($screen,[Drawing.Rectangle]::FromLTRB($r.Left,$r.Top,$r.Right,$r.Bottom))
+    if ($rect.Width -le 0 -or $rect.Height -le 0) { throw 'Empty capture rectangle' }
+    $bitmap=[Drawing.Bitmap]::new($rect.Width,$rect.Height)
+    $g=[Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $null=[LocalSearchCapture]::DwmFlush()
+        $g.CopyFromScreen($rect.Left,$rect.Top,0,0,$rect.Size)
+        $bitmap.Save((Join-Path $out.FullName "$Phase.png"),[Drawing.Imaging.ImageFormat]::Png)
+    } finally { $g.Dispose(); $bitmap.Dispose() }
+}
+function Record-Menu([IntPtr]$Menu,[string]$Phase) {
+    $names=@(Menu-Items $Menu | ForEach-Object { $_.Current.Name })
+    if ($names.Count -eq 0) { throw 'Actual native popup has no readable menu items.' }
+    Write-Host "$Phase real #32768 menu: $($names -join ' | ')"
+    $names | Set-Content -LiteralPath (Join-Path $out.FullName "$Phase.txt") -Encoding UTF8
+    Capture-Rect $Menu $Phase
+}
+function Menu-Action([IntPtr]$Menu,[string]$Pattern) {
+    $item=Menu-Items $Menu | Where-Object { ($_.Current.Name -replace '&','') -match $Pattern -and $_.Current.IsEnabled } | Select-Object -First 1
+    if (-not $item) { throw "Native menu lacks enabled command matching '$Pattern'." }
+    $b=$item.Current.BoundingRectangle
+    $x=[int]($b.Left+$b.Width/2); $y=[int]($b.Top+$b.Height/2)
+    if (-not [LocalSearchCapture]::OwnPoint($Menu,$x,$y)) { throw 'Refuse click outside verified native menu.' }
+    $null=[LocalSearchCapture]::SetCursorPos($x,$y)
+    [LocalSearchCapture]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 100
+    [LocalSearchCapture]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+}
+function Item-Point([IntPtr]$Handle,[string]$Name) {
+    $element=Wait-Visible $Handle $Name
+    $r=Get-WindowBounds $Handle
+    $b=$element.Current.BoundingRectangle
+    $point=@([int]($b.Left+$b.Width/2-$r.Left),[int]($b.Top+$b.Height/2-$r.Top))
+    if ($point[0] -lt 200 -or $point[1] -lt 110) { throw "Item '$Name' is outside the expected grid." }
+    return $point
+}
+function Right-Real([IntPtr]$Handle,[int]$x,[int]$y) {
+    Move-Real $Handle $x $y
+    Start-Sleep -Milliseconds 150
+    [LocalSearchCapture]::mouse_event(8,0,0,0,[UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 100
+    [LocalSearchCapture]::mouse_event(16,0,0,0,[UIntPtr]::Zero)
+}
+function Right-Item([IntPtr]$Handle,[string]$Name) {
+    $p=Item-Point $Handle $Name
+    Right-Real $Handle $p[0] $p[1]
+    Wait-Menu $app.Id
+}
+function Escape-Menu([IntPtr]$Handle) {
+    if ([LocalSearchCapture]::FindPopup([uint32]$app.Id) -eq [IntPtr]::Zero) { throw 'Expected native popup before Esc.' }
+    if ([LocalSearchCapture]::GetForegroundWindow() -ne $Handle) { throw 'Menu owner is not the foreground window.' }
+    [Windows.Forms.SendKeys]::SendWait('{ESC}')
+    Wait-MenuClosed $app.Id
+    if ([LocalSearchCapture]::GetForegroundWindow() -ne $Handle) { throw 'Menu dismissal lost owner focus.' }
+    $root=[Windows.Automation.AutomationElement]::FromHandle($Handle)
+    foreach ($name in @('Show more options','더 많은 옵션','추가 옵션 표시','Open in MTT','MTT에서 열기')) {
+        $el=Find-Element $root $name
+        if ($el -and -not $el.Current.IsOffscreen -and -not $el.Current.BoundingRectangle.IsEmpty) {
+            throw "Unexpected fallback UI visible after native Escape: '$name'"
+        }
+    }
+}
+function Assert-Clipboard([string[]]$Expected) {
+    $deadline=[DateTime]::UtcNow.AddSeconds(8)
+    $expectedSorted=@($Expected | ForEach-Object { [IO.Path]::GetFullPath($_).ToLowerInvariant() } | Sort-Object)
+    do {
+        Start-Sleep -Milliseconds 200
+        try { $actual=@([Windows.Forms.Clipboard]::GetFileDropList() | ForEach-Object { [IO.Path]::GetFullPath($_).ToLowerInvariant() } | Sort-Object) } catch { continue }
+        if (($actual -join '|') -ceq ($expectedSorted -join '|')) {
+            Write-Host "Exact CF_HDROP: $($actual -join ' | ')"
+            return
+        }
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Expected exact clipboard paths $($expectedSorted -join '|'), actual $($actual -join '|')."
+}
+function Assert-ExplorerPaste([IntPtr]$MttHandle,[string[]]$Sources) {
+    $destination=New-Item -ItemType Directory -Path (Join-Path $localAppData "MTT-Explorer-Transfer-$uid") -ErrorAction Stop
+    $expected=@($Sources | ForEach-Object { [IO.Path]::GetFileName($_) } | Sort-Object)
+    $hashes=@{}
+    foreach ($source in $Sources) { $hashes[$source]=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash }
+    $explorer=[IntPtr]::Zero
+    try {
+        # The clipboard was populated by the real MTT native Copy command.
+        Assert-Clipboard $Sources
+        $null=[LocalSearchCapture]::RemoveTopmost($MttHandle)
+        $explorerExecutable=Join-Path $env:WINDIR 'explorer.exe'
+        $null=Start-Process -FilePath $explorerExecutable -ArgumentList ('"{0}"' -f $destination.FullName)
+        $deadline=[DateTime]::UtcNow.AddSeconds(15)
+        do {
+            $explorer=[LocalSearchCapture]::FindExplorerFixture($destination.Name)
+            if ($explorer -ne [IntPtr]::Zero) { break }
+            Start-Sleep -Milliseconds 300
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if ($explorer -eq [IntPtr]::Zero) { throw 'No actual Explorer window with the unique disposable folder title.' }
+        $explorerPid=[LocalSearchCapture]::ProcessId($explorer)
+        $explorerProcess=[Diagnostics.Process]::GetProcessById([int]$explorerPid)
+        try {
+            $mttRid=[LocalSearchCapture]::IntegrityRid($app.Handle)
+            $explorerRid=[LocalSearchCapture]::IntegrityRid($explorerProcess.Handle)
+            $record=[ordered]@{
+                mtt_pid=$app.Id
+                mtt_integrity_rid=('0x{0:X}' -f $mttRid)
+                mtt_elevated=[LocalSearchCapture]::Elevated($app.Handle)
+                explorer_pid=$explorerPid
+                explorer_integrity_rid=('0x{0:X}' -f $explorerRid)
+                explorer_elevated=[LocalSearchCapture]::Elevated($explorerProcess.Handle)
+                cross_integrity=($mttRid -ne $explorerRid)
+                drag='not measured (clipboard transfer only)'
+            }
+            $record | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out.FullName 'explorer-transfer-integrity.json') -Encoding UTF8
+            Write-Host "MTT integrity=$($record.mtt_integrity_rid) elevated=$($record.mtt_elevated); Explorer integrity=$($record.explorer_integrity_rid) elevated=$($record.explorer_elevated)."
+        } finally { $explorerProcess.Dispose() }
+
+        Ensure-Foreground $explorer ([int]$explorerPid)
+        if ([LocalSearchCapture]::FindExplorerFixture($destination.Name) -ne $explorer -or [LocalSearchCapture]::GetForegroundWindow() -ne $explorer) {
+            throw 'Refuse paste outside the exact disposable Explorer window.'
+        }
+        Assert-Clipboard $Sources
+        [Windows.Forms.SendKeys]::SendWait('^v')
+        $deadline=[DateTime]::UtcNow.AddSeconds(20)
+        do {
+            $actual=@(Get-ChildItem -LiteralPath $destination.FullName -File | ForEach-Object Name | Sort-Object)
+            if (($actual -join '|') -ceq ($expected -join '|')) {
+                $allMatch=$true
+                foreach ($source in $Sources) {
+                    $copy=Join-Path $destination.FullName ([IO.Path]::GetFileName($source))
+                    if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -cne $hashes[$source]) { $allMatch=$false; break }
+                }
+                if ($allMatch) { break }
+            }
+            Start-Sleep -Milliseconds 300
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if (($actual -join '|') -cne ($expected -join '|') -or -not $allMatch) {
+            throw 'Actual Explorer paste did not yield both expected SHA256-identical files.'
+        }
+        foreach ($source in $Sources) {
+            if (!(Test-Path -LiteralPath $source) -or (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -cne $hashes[$source]) {
+                throw 'The MTT source file was removed or altered by copy.'
+            }
+        }
+        if ([LocalSearchCapture]::GetForegroundWindow() -eq $explorer) { Capture-Rect $explorer '02b-explorer-paste' }
+        Write-Host "Explorer Ctrl+V produced exact copies with SHA256 match, source untouched: $($actual -join ' | ')."
+    } finally {
+        if ($explorer -ne [IntPtr]::Zero) {
+            $null=[LocalSearchCapture]::CloseFixtureExplorer($explorer,$destination.Name)
+        }
+        Ensure-Foreground $MttHandle $app.Id
+    }
+}
+$app=$null
+$registeredExt=$false
+$registeredProg=$false
+try {
+    if ((Test-Path $extKey) -or (Test-Path $progKey)) { throw 'Unexpected proof registry collision.' }
+    # Per-user static Shell association, not an app-side fake item.
+    $null=New-Item -Path $extKey
+    $registeredExt=$true
+    Set-Item -LiteralPath $extKey -Value $progId
+    $null=New-Item -Path $progKey
+    $registeredProg=$true
+    Set-Item -LiteralPath $progKey -Value 'MTT synthetic shell proof file'
+    $verbKey=Join-Path $progKey 'shell\mtt_native_popup_proof'
+    $null=New-Item -Path $verbKey -Force
+    Set-Item -LiteralPath $verbKey -Value $verbLabel
+    $commandKey=Join-Path $verbKey 'command'
+    $null=New-Item -Path $commandKey
+    $powerShell=Join-Path $PSHOME 'powershell.exe'
+    if (-not (Test-Path $powerShell)) { $powerShell=(Get-Command powershell.exe).Source }
+    Set-Item -LiteralPath $commandKey -Value ('"{0}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{1}" "%1"' -f $powerShell,$commandScript)
+    [LocalSearchCapture]::SHChangeNotify(0x08000000,0,[IntPtr]::Zero,[IntPtr]::Zero)
+
+    $app=Start-Process -FilePath $exe -ArgumentList @('--open-folder',('"{0}"' -f $fixture.FullName)) -WorkingDirectory (Split-Path $exe) -PassThru
+    $hwnd=[IntPtr]::Zero
+    for ($attempt=0;$attempt -lt 45;$attempt++) {
+        $app.Refresh()
+        if ($app.HasExited) { throw "Application exited: $($app.ExitCode)" }
+        $hwnd=[LocalSearchCapture]::FindVisibleMainWindow([uint32]$app.Id)
+        if ($hwnd -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Seconds 1
+    }
+    if ($hwnd -eq [IntPtr]::Zero) { throw 'No visible MTT window' }
+    $elevated=[LocalSearchCapture]::Elevated($app.Handle)
+    Write-Host "Actual MTT token elevated=$elevated"
+    if ($ExpectElevated -and -not $elevated) { throw 'Expected actual elevated candidate process.' }
+    $null=[LocalSearchCapture]::ShowWindowAsync($hwnd,3)
+    Ensure-Foreground $hwnd $app.Id
+    $null=Wait-Visible $hwnd 'Alpha.txt'
+    $r=Get-WindowBounds $hwnd
+    if ([LocalSearchCapture]::GetDpiForWindow($hwnd) -ne 96 -or ($r.Right-$r.Left) -lt 950 -or ($r.Bottom-$r.Top) -lt 650) {
+        throw 'Unexpected desktop geometry; refuse unverified pointer.'
+    }
+
+    [Windows.Forms.Clipboard]::Clear()
+    $menu=Right-Item $hwnd 'Alpha.txt'
+    Record-Menu $menu '01-single-file'
+    Menu-Action $menu '^(Copy|복사)(?:\t.*)?$'
+    Wait-MenuClosed $app.Id
+    Assert-Clipboard @($alpha)
+
+    $p=Item-Point $hwnd 'Alpha.txt'
+    Click-Real $hwnd $p[0] $p[1]
+    $p=Item-Point $hwnd 'Bravo.txt'
+    Click-Real $hwnd $p[0] $p[1] -Modifier Ctrl
+    [Windows.Forms.Clipboard]::Clear()
+    $menu=Right-Item $hwnd 'Alpha.txt'
+    Record-Menu $menu '02-multi-file'
+    Menu-Action $menu '^(Copy|복사)(?:\t.*)?$'
+    Wait-MenuClosed $app.Id
+    Assert-Clipboard @($alpha,$bravo)
+    if ($ExplorerTransfer) { Assert-ExplorerPaste $hwnd @($alpha,$bravo) }
+
+    $menu=Right-Item $hwnd 'Folder'
+    Record-Menu $menu '03-folder'
+    Escape-Menu $hwnd
+    # The previous grid row was visible in the upper half; the lower half is
+    # blank content for this small fixture on the verified 96-DPI maximized UI.
+    Right-Real $hwnd 330 530
+    $menu=Wait-Menu $app.Id
+    Record-Menu $menu '04-folder-background'
+    $newItem=Menu-Items $menu | Where-Object { ($_.Current.Name -replace '&','') -match '^(New|새로 만들기)$' } | Select-Object -First 1
+    if (-not $newItem) { throw 'Folder background native menu lacks New submenu.' }
+    Escape-Menu $hwnd
+    $menu=Right-Item $hwnd $probeName
+    Record-Menu $menu '05-registered-native-verb'
+    Menu-Action $menu ('^'+[regex]::Escape($verbLabel)+'$')
+    Wait-MenuClosed $app.Id
+    $deadline=[DateTime]::UtcNow.AddSeconds(12)
+    do {
+        if (Test-Path -LiteralPath $marker) { break }
+        Start-Sleep -Milliseconds 250
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if (-not (Test-Path -LiteralPath $marker)) { throw 'The registered actual native Shell verb did not execute.' }
+    if ([IO.File]::ReadAllText($marker) -ine $probe) { throw 'Shell verb executed for the wrong target path.' }
+    Write-Host 'Real registered Shell verb invoked for exact fixture path.'
+
+    # Search result from a deeper folder must still resolve to the actual item.
+    $searchMode=Wait-Visible $hwnd '파일·폴더 이름 검색 (하위 폴더 포함). 클릭하면 내용 검색으로 전환합니다.'
+    Input-Search $hwnd $searchMode 'ShellSearchInner'
+    $null=Wait-Visible $hwnd 'ShellSearchInner.txt'
+    [Windows.Forms.Clipboard]::Clear()
+    $menu=Right-Item $hwnd 'ShellSearchInner.txt'
+    Record-Menu $menu '06-recursive-search-result'
+    Menu-Action $menu '^(Copy|복사)(?:\t.*)?$'
+    Wait-MenuClosed $app.Id
+    Assert-Clipboard @($inner)
+    Write-Host 'PASS: elevated status, native popup class, single/multi selection, folder/background, actual Shell verb and recursive search file.'
+} finally {
+    if ($app) {
+        $app.Refresh()
+        if (-not $app.HasExited) {
+            if ([LocalSearchCapture]::FindPopup([uint32]$app.Id) -ne [IntPtr]::Zero -and [LocalSearchCapture]::GetForegroundWindow() -eq $hwnd) {
+                [Windows.Forms.SendKeys]::SendWait('{ESC}')
+            }
+            $null=$app.CloseMainWindow()
+            if (-not $app.WaitForExit(10000)) { $app.Kill(); $app.WaitForExit() }
+        }
+    }
+    if ($registeredExt) { Remove-Item -LiteralPath $extKey -Recurse -Force }
+    if ($registeredProg) { Remove-Item -LiteralPath $progKey -Recurse -Force }
+    [LocalSearchCapture]::SHChangeNotify(0x08000000,0,[IntPtr]::Zero,[IntPtr]::Zero)
+}

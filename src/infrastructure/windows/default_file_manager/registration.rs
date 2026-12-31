@@ -247,7 +247,7 @@ fn check_class_owner(reg: &impl Registry, class: &str, command: &str) -> Result<
         .read(&command_key, "")?
         .is_some_and(|value| !value.eq_ignore_ascii_case(command))
     {
-        return Err("The MTT folder verb belongs to another installation.".into());
+        return Err("The BD Explorer folder verb belongs to another installation.".into());
     }
     Ok(())
 }

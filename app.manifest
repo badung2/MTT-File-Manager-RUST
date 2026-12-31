@@ -7,6 +7,8 @@
     type="win32"
   />
 
+  <description>BD Explorer</description>
+
   <!-- Per-Monitor V2 DPI awareness: avoids DWM bitmap-scaling overhead
        and ensures crisp rendering on high-DPI displays. -->
   <application xmlns="urn:schemas-microsoft-com:asm.v3">

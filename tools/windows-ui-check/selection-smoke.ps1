@@ -60,7 +60,7 @@ public static class LocalSearchCapture {
         EnumWindows((hwnd, _) => {
             uint pid;
             GetWindowThreadProcessId(hwnd, out pid);
-            if (pid != target || !IsWindowVisible(hwnd) || Cloaked(hwnd) || !Title(hwnd).Contains("MTT File Manager"))
+            if (pid != target || !IsWindowVisible(hwnd) || Cloaked(hwnd) || !(Title(hwnd).Contains("BD Explorer") || Title(hwnd).Contains("MTT File Manager")))
                 return true;
             result = hwnd;
             return false;
@@ -85,7 +85,6 @@ public static class LocalSearchCapture {
     public static bool OwnPoint(IntPtr hwnd, int x, int y) {
         return GetAncestor(WindowFromPoint(new Point { X=x,Y=y }), 2)==hwnd;
     }
-    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
     [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, int data, UIntPtr extra);
@@ -321,7 +320,22 @@ try {
         $points=@([int[]]@(585,148),[int[]]@(585,172),[int[]]@(585,196))
         $emptyX=650
     } else {
-        $points=@([int[]]@(270,182),[int[]]@(270,206),[int[]]@(270,230))
+        # Prefer the actual details-row bounds. The integrated build exposes
+        # each row as a named accessibility item, so toolbar changes need not
+        # shift these clicks away from the underlying filenames.
+        $points=@()
+        foreach ($name in @('Alpha.txt','Bravo.txt','Charlie.txt')) {
+            $el=Wait-Visible $hwnd $name
+            $b=$el.Current.BoundingRectangle
+            if ($b.IsEmpty -or $b.Left -lt ($r.Left+190) -or $b.Top -lt ($r.Top+120) -or
+                $b.Left -gt ($r.Left+732) -or $b.Bottom -gt ($r.Bottom-35)) {
+                throw "Details row '$name' outside expected file pane: $b"
+            }
+            $x=[int]($b.Left+[Math]::Min(62.0,$b.Width/2)-$r.Left)
+            $y=[int]($b.Top+$b.Height/2-$r.Top)
+            $points+=,[int[]]@($x,$y)
+            Write-Host "Details $name bounds=$b; click=$x,$y"
+        }
     }
     function Click-Item([int]$index,[string]$Modifier='None') {
         Click-Real $hwnd $points[$index][0] $points[$index][1] -Modifier $Modifier

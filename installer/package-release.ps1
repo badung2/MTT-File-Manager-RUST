@@ -28,9 +28,9 @@ $iscc = @(
 if (-not $iscc) { throw 'Inno Setup 6.5+ compiler not found.' }
 $destination = (New-Item -ItemType Directory -Path $OutputDirectory -Force).FullName
 $setup = Join-Path $PSScriptRoot 'setup.iss'
-& $iscc "/DBuildOutputDir=$release" "/DArgusBundleDir=$argusBundle" "/O$destination" '/FMTT-File-Manager-KR-Setup-x64' $setup
+& $iscc "/DBuildOutputDir=$release" "/DArgusBundleDir=$argusBundle" "/O$destination" '/FBD-Explorer-Setup-x64' $setup
 if ($LASTEXITCODE) { throw "Installer compiler failed: $LASTEXITCODE" }
-$installer = Join-Path $destination 'MTT-File-Manager-KR-Setup-x64.exe'
+$installer = Join-Path $destination 'BD-Explorer-Setup-x64.exe'
 if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw 'Expected installer was not created.' }
 Get-Item -LiteralPath $installer | Select-Object Name, Length
 Get-FileHash -LiteralPath $installer -Algorithm SHA256
