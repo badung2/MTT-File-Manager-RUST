@@ -1,0 +1,436 @@
+name: BD Explorer embedded Argus and remote sidebar verification
+
+on:
+  push:
+    branches: [magi/20261231-argus-sftp-candidate-ci]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  CARGO_BUILD_JOBS: '4'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_RELEASE_LTO: thin
+
+jobs:
+  argus-build:
+    name: Build pinned modified Argus and corresponding source
+    runs-on: windows-2025
+    timeout-minutes: 120
+    outputs:
+      sha256: ${{ steps.argus.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26.15.1'
+      - name: Install pinned Argus Rust toolchain
+        run: |
+          rustup toolchain install 1.101.0-x86_64-pc-windows-msvc --profile minimal --no-self-update
+          if ($LASTEXITCODE) { throw 'Argus Rust installation failed' }
+      - name: Verify source and build embedded Argus before compiling BD Explorer
+        id: argus
+        run: |
+          ./installer/stage-argus.ps1 -OutputDirectory argus-stage
+          $manifest = Get-Content -LiteralPath argus-stage/Argus-bundle.json -Raw | ConvertFrom-Json
+          . ./installer/verify-argus-staging.ps1
+          $null = Get-VerifiedArgusBundle argus-stage $manifest.binary_sha256
+          "sha256=$($manifest.binary_sha256)" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: BD-Explorer-Argus-Embedded-Bundle
+          path: argus-stage/
+          if-no-files-found: error
+          retention-days: 7
+
+  workspace-tests:
+    name: Windows workspace tests
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - &checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - &toolchain
+        name: Set up Rust 1.99 and build toolchain
+        run: |
+          rustup toolchain install 1.99.0-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          rustup run 1.99.0-x86_64-pc-windows-msvc rustc -Vv
+          if ($LASTEXITCODE) { throw 'Rust toolchain is unavailable' }
+          # Cargo links the checked-in mpv.lib; preserve the native MSVC/SDK search paths.
+          "CARGO_ENCODED_RUSTFLAGS=-Lnative=$env:GITHUB_WORKSPACE" >> $env:GITHUB_ENV
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio C++ toolchain was not found' }
+          $devcmd = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          $command = 'call "{0}" -no_logo -arch=x64 -host_arch=x64 && set' -f $devcmd
+          $vars = & cmd.exe /c $command
+          if ($LASTEXITCODE) { throw 'VsDevCmd failed' }
+          $vars | Where-Object { $_ -match '^(LIB|INCLUDE)=' } | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          if (-not ($vars -match '^LIB=') -or -not ($vars -match '^INCLUDE=')) { throw 'MSVC environment is incomplete' }
+
+      - &pdfium
+        name: Fetch and verify PDFium
+        run: |
+          # Keep DLL versions/hashes synchronized with third_party_licenses/PROVENANCE.md.
+          $runtime = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'mtt-runtime')).FullName
+          $pdfUrl = 'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8230/pdfium-win-x64.tgz'
+          $pdfArchive = Join-Path $runtime 'pdfium.tgz'
+          curl.exe --fail --location --retry 3 --connect-timeout 15 --max-time 180 --output $pdfArchive $pdfUrl
+          if ($LASTEXITCODE) { throw 'PDFium download failed' }
+          if ((Get-FileHash -LiteralPath $pdfArchive).Hash -ne '87e9e231c61305fb571cd18e2fa19f9d95a2f3604bd2214a82153da9bfaebdfa') {
+            throw 'PDFium archive SHA-256 mismatch'
+          }
+          tar.exe -xf $pdfArchive -C $runtime
+          if ($LASTEXITCODE) { throw 'PDFium extraction failed' }
+          $pdfBin = Join-Path $runtime 'bin'
+          if ((Get-FileHash -LiteralPath (Join-Path $pdfBin 'pdfium.dll')).Hash -ne '1E87882FD4E480FC1CED12D6FB5C1B39F0D920F00A228832422CC8BBC128CB8F') {
+            throw 'PDFium DLL SHA-256 mismatch'
+          }
+          "PDFIUM_DYNAMIC_LIB_PATH=$pdfBin" >> $env:GITHUB_ENV
+
+      - name: Fetch and verify libmpv for testing
+        run: |
+          $runtime = Join-Path $env:RUNNER_TEMP 'mtt-runtime'
+          $mpvFile = 'mpv-dev-x86_64-20260419-git-06f4ce7.7z'
+          $mpvArchive = Join-Path $runtime $mpvFile
+          $mpvUrl = "https://downloads.sourceforge.net/project/mpv-player-windows/libmpv/$mpvFile"
+          curl.exe --fail --location --retry 3 --connect-timeout 15 --max-time 180 --output $mpvArchive $mpvUrl
+          if ($LASTEXITCODE) { throw 'libmpv download failed' }
+          $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          & $sevenZip e $mpvArchive "-o$runtime" -y libmpv-2.dll
+          if ($LASTEXITCODE) { throw 'libmpv extraction failed' }
+          $mpvDll = Join-Path $runtime 'libmpv-2.dll'
+          if ((Get-FileHash -LiteralPath $mpvDll).Hash -ne 'AE7B7B6B3ECCC7AEEFF3CBEF30FD175F97B27F1B815F89D0BD0CCA926C8C2D99') {
+            throw 'libmpv DLL SHA-256 mismatch'
+          }
+          "MTT_TEST_MPV_DLL=$mpvDll" >> $env:GITHUB_ENV
+
+      - name: Verify exact vendored pointer cache unit tests
+        run: |
+          $test = Join-Path $env:RUNNER_TEMP 'bd-winit-pointer-test.exe'
+          rustup run 1.99.0-x86_64-pc-windows-msvc rustc --edition=2021 --test vendor/winit/src/platform_impl/windows/pointer_position.rs -o $test
+          if ($LASTEXITCODE) { throw 'Vendored pointer test compile failed' }
+          & $test --nocapture
+          if ($LASTEXITCODE) { throw 'Vendored pointer tests failed' }
+
+      - name: Run workspace tests
+        run: |
+          # The hosted runner's default TEMP may use the RUNNER~1 alias.
+          # Shell APIs return long paths; use a long-path test root on the
+          # profile's normal filesystem so both refer to the same spelling.
+          $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+          $testTemp = (New-Item -ItemType Directory -Path (Join-Path $localAppData 'MTT-CI-Test-Temp') -Force).FullName
+          $env:TEMP = $testTemp
+          $env:TMP = $testTemp
+          $debug = Join-Path $env:GITHUB_WORKSPACE 'target\debug'
+          $deps = (New-Item -ItemType Directory -Path (Join-Path $debug 'deps') -Force).FullName
+          Copy-Item -LiteralPath $env:MTT_TEST_MPV_DLL -Destination $debug
+          Copy-Item -LiteralPath $env:MTT_TEST_MPV_DLL -Destination $deps
+          $env:PATH = "$debug;$env:PATH"
+          ./.github/scripts/cargo-resource-retry.ps1 -Mode test
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Cargo-Test-Resource-Proof
+          path: cargo-resource-proof-test/
+          if-no-files-found: warn
+          retention-days: 7
+
+  release-build:
+    name: Windows release build (test artifact)
+    needs: argus-build
+    env:
+      BD_EXPLORER_EMBEDDED_ARGUS_SHA256: ${{ needs.argus-build.outputs.sha256 }}
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - *checkout
+      - *toolchain
+      - *pdfium
+
+      - name: Build x64 release
+        run: |
+          ./.github/scripts/cargo-resource-retry.ps1 -Mode build
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Cargo-Build-Resource-Proof
+          path: cargo-resource-proof-build/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Stage portable build and notices
+        run: |
+          $package = (New-Item -ItemType Directory -Path 'dist\windows-x64' -Force).FullName
+          Copy-Item -LiteralPath @(
+            'target\release\mtt-file-manager.exe',
+            'target\release\mtt-search-service.exe',
+            'target\release\pdfium.dll',
+            'target\release\mpv_ui',
+            'README.md', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'third_party_licenses'
+          ) -Destination $package -Recurse
+          # libmpv-2.dll is used for CI tests only and is not redistributed in this artifact.
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: BD-Explorer-Windows-x64
+          path: dist/windows-x64/
+          if-no-files-found: error
+          retention-days: 7
+
+
+  native-portable:
+    name: Package and smoke-test the single-file XZ executable
+    runs-on: windows-2025
+    needs: release-build
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Windows-x64
+          path: native-app-hybrid
+      - name: Build and verify the self-extracting executable
+        run: |
+          $matches = @(Get-ChildItem -LiteralPath native-app-hybrid -Recurse -Filter 'mtt-file-manager.exe' -File)
+          if ($matches.Count -ne 1) { throw 'Expected one built executable.' }
+          ./tools/portable/build-windows.ps1 -ReleaseDirectory $matches[0].Directory.FullName -OutputDirectory portable-build -Icon appicon.ico
+          ./tools/portable/smoke-windows.ps1 -Launcher portable-build/BD-Explorer-Portable-x64.exe -Manifest portable-build/build-input/payload.manifest -LaunchApp
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: BD-Explorer-Portable-XZ-x64
+          path: portable-build/BD-Explorer-Portable-x64.exe
+          if-no-files-found: error
+          retention-days: 7
+
+
+  installer-package:
+    name: Package exact Windows release with pinned Argus once
+    runs-on: windows-2025
+    needs: [release-build, argus-build]
+    env:
+      BD_EXPLORER_EMBEDDED_ARGUS_SHA256: ${{ needs.argus-build.outputs.sha256 }}
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - &release_artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Windows-x64
+          path: tested-release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Argus-Embedded-Bundle
+          path: argus-stage
+      - name: Build exact Setup and record checksums
+        run: |
+          $matches = @(Get-ChildItem -LiteralPath tested-release -Recurse -Filter mtt-file-manager.exe -File)
+          if ($matches.Count -ne 1) { throw 'Expected exactly one release executable' }
+          foreach ($script in @('installer/search_service_guard.ps1','installer/package-release.ps1','installer/stage-argus.ps1','installer/verify-argus-staging.ps1','installer/tests/smoke-installed.ps1','installer/tests/search-installed-ui.ps1','installer/tests/argus-installed-only.ps1','tools/windows-ui-check/argus-tab-smoke.ps1')) {
+            $tokens = $null; $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script),[ref]$tokens,[ref]$errors)
+            if ($errors.Count) { throw "$script syntax errors: $($errors | Out-String)" }
+          }
+          ./installer/tests/test_index_cache.ps1
+          ./installer/package-release.ps1 -ReleaseDirectory $matches[0].Directory.FullName -OutputDirectory installer-output -ArgusBundleDirectory argus-stage
+          $argusManifest = Get-Content -LiteralPath argus-stage/Argus-bundle.json -Raw | ConvertFrom-Json
+          if ($argusManifest.binary_sha256 -ne $env:BD_EXPLORER_EMBEDDED_ARGUS_SHA256) { throw 'Argus stage differs from the digest compiled into BD Explorer.' }
+          $manifest = [ordered]@{ commit=$env:GITHUB_SHA; binaries=[ordered]@{}; argus_binary_sha256=$argusManifest.binary_sha256; argus_source_sha256=$argusManifest.source_sha256; argus_source_tree=$argusManifest.modified_tree }
+          foreach ($name in @('mtt-file-manager.exe','mtt-search-service.exe','pdfium.dll')) {
+            $manifest.binaries[$name]=(Get-FileHash -LiteralPath (Join-Path $matches[0].Directory.FullName $name) -Algorithm SHA256).Hash
+          }
+          $manifest.setup=(Get-FileHash -LiteralPath installer-output/BD-Explorer-Setup-x64.exe -Algorithm SHA256).Hash
+          $manifest | ConvertTo-Json | Set-Content -LiteralPath installer-output/sha256.json -Encoding UTF8
+          Get-Content installer-output/sha256.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: BD-Explorer-Setup-x64-close-candidate
+          path: |
+            installer-output/BD-Explorer-Setup-x64.exe
+            installer-output/sha256.json
+          if-no-files-found: error
+          retention-days: 7
+
+  installer-lifecycle:
+    name: Independent installer protection, indexed search, upgrade and uninstall
+    runs-on: windows-2025
+    needs: [release-build, installer-package, argus-build]
+    env:
+      BD_EXPLORER_EMBEDDED_ARGUS_SHA256: ${{ needs.argus-build.outputs.sha256 }}
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *release_artifact
+      - &setup_artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Setup-x64-close-candidate
+          path: installer-output
+      - &verify_artifacts
+        name: Verify exact built release and packaged setup
+        run: |
+          $matches = @(Get-ChildItem -LiteralPath tested-release -Recurse -Filter mtt-file-manager.exe -File)
+          if ($matches.Count -ne 1) { throw 'Expected one candidate app.' }
+          $manifest = Get-Content -LiteralPath installer-output/sha256.json -Raw | ConvertFrom-Json
+          if ($manifest.commit -ne $env:GITHUB_SHA) { throw 'Artifact candidate commit mismatch.' }
+          if ($manifest.argus_binary_sha256 -ne $env:BD_EXPLORER_EMBEDDED_ARGUS_SHA256) { throw 'Packaged Argus digest does not match the compiled-in build value.' }
+          foreach ($name in @('mtt-file-manager.exe','mtt-search-service.exe','pdfium.dll')) {
+            if ((Get-FileHash -LiteralPath (Join-Path $matches[0].Directory.FullName $name)).Hash -ne $manifest.binaries.$name) { throw "Candidate binary changed: $name" }
+          }
+          if ((Get-FileHash -LiteralPath installer-output/BD-Explorer-Setup-x64.exe).Hash -ne $manifest.setup) { throw 'Candidate Setup changed.' }
+          "BD_RELEASE_DIR=$($matches[0].Directory.FullName)" >> $env:GITHUB_ENV
+          Get-Content installer-output/sha256.json
+      - name: Verify lifecycle without the unrelated Argus UI fixture
+        run: |
+          powershell.exe -NoProfile -Sta -File installer/tests/smoke-installed.ps1 -Installer installer-output/BD-Explorer-Setup-x64.exe -ReleaseDirectory "$env:BD_RELEASE_DIR" -DisposableCi -LifecycleOnly
+          if ($LASTEXITCODE) { throw 'Independent installer lifecycle proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Close-Installer-Lifecycle-Proof
+          path: ${{ runner.temp }}/mtt-installer-*/
+          if-no-files-found: warn
+          retention-days: 7
+
+  argus-lifecycle:
+    name: Actual installed Argus fixed-tab and true window-exit lifecycle
+    runs-on: windows-2025
+    needs: [release-build, installer-package, argus-build]
+    env:
+      BD_EXPLORER_EMBEDDED_ARGUS_SHA256: ${{ needs.argus-build.outputs.sha256 }}
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *release_artifact
+      - *setup_artifact
+      - *verify_artifacts
+      - name: Real installed desktop proof on the identical Setup
+        run: |
+          powershell.exe -NoProfile -Sta -File installer/tests/argus-installed-only.ps1 -Installer installer-output/BD-Explorer-Setup-x64.exe -ReleaseDirectory "$env:BD_RELEASE_DIR" -DisposableCi -ProofScope CloseAndTabs
+          if ($LASTEXITCODE) { throw 'Actual installed close lifecycle proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Close-Argus-Desktop-Proof
+          path: |
+            ${{ runner.temp }}/mtt-argus-actual-shots/
+            ${{ runner.temp }}/mtt-installer-argus-*/
+          if-no-files-found: warn
+          retention-days: 7
+
+  resident-argus-reentry:
+    name: Actual selected-Argus stationary X reentry and explicit tray Exit
+    runs-on: windows-2025
+    needs: [release-build, installer-package, argus-build]
+    env:
+      BD_EXPLORER_EMBEDDED_ARGUS_SHA256: ${{ needs.argus-build.outputs.sha256 }}
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *release_artifact
+      - *setup_artifact
+      - *verify_artifacts
+      - name: Real installed desktop proof on the identical Setup
+        run: |
+          powershell.exe -NoProfile -Sta -File installer/tests/argus-installed-only.ps1 -Installer installer-output/BD-Explorer-Setup-x64.exe -ReleaseDirectory "$env:BD_RELEASE_DIR" -DisposableCi -ProofScope ResidentOnly
+          if ($LASTEXITCODE) { throw 'Actual Argus resident reentry/tray Exit proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Resident-Argus-Reentry-Proof
+          path: |
+            ${{ runner.temp }}/mtt-argus-actual-shots/
+            ${{ runner.temp }}/mtt-installer-argus-*/
+          if-no-files-found: warn
+          retention-days: 7
+
+  resident-hidden-startup-and-explorer:
+    name: Actual protected hidden startup, Explorer stationary X reentry and settings OFF
+    runs-on: windows-2025
+    needs: [release-build, installer-package, argus-build]
+    env:
+      BD_EXPLORER_EMBEDDED_ARGUS_SHA256: ${{ needs.argus-build.outputs.sha256 }}
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *release_artifact
+      - *setup_artifact
+      - *verify_artifacts
+      - name: Real installed desktop proof on the identical Setup
+        run: |
+          powershell.exe -NoProfile -Sta -File installer/tests/argus-installed-only.ps1 -Installer installer-output/BD-Explorer-Setup-x64.exe -ReleaseDirectory "$env:BD_RELEASE_DIR" -DisposableCi -ProofScope ResidentStartupOnly
+          if ($LASTEXITCODE) { throw 'Actual hidden startup/Explorer resident reentry/OFF proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Resident-Hidden-Startup-Proof
+          path: |
+            ${{ runner.temp }}/mtt-argus-actual-shots/
+            ${{ runner.temp }}/mtt-installer-argus-*/
+          if-no-files-found: warn
+          retention-days: 7
+
+  resident-registration-proof:
+    name: Verify protected per-user Windows logon registration, opt-out and uninstall
+    runs-on: windows-2025
+    needs: [release-build, installer-package, argus-build]
+    env:
+      BD_EXPLORER_EMBEDDED_ARGUS_SHA256: ${{ needs.argus-build.outputs.sha256 }}
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *release_artifact
+      - *setup_artifact
+      - *verify_artifacts
+      - name: Exercise actual Task Scheduler metadata, ownership, upgrade and cleanup
+        run: |
+          powershell.exe -NoProfile -Sta -File installer/tests/resident-startup-smoke.ps1 -Installer installer-output/BD-Explorer-Setup-x64.exe -ReleaseDirectory "$env:BD_RELEASE_DIR" -DisposableCi
+          if ($LASTEXITCODE) { throw 'Protected per-user logon registration proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Resident-Startup-Registration-Proof
+          path: resident-startup-proof/
+          if-no-files-found: warn
+          retention-days: 7
+
+  sidebar-network-fill-proof:
+    name: Verify actual remote drive expansion, scroll, resize and navigation
+    runs-on: windows-2025
+    needs: release-build
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Windows-x64
+          path: tested-release
+      - name: Exercise disposable loopback drive tree as DRIVE_REMOTE
+        run: |
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/sidebar-network-fill-smoke.ps1 -Candidate tested-release -DisposableCi
+          if ($LASTEXITCODE) { throw 'Remote drive sidebar fill proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Remote-Sidebar-Fill-Proof
+          path: sidebar-network-fill-proof/
+          if-no-files-found: warn
+          retention-days: 7
