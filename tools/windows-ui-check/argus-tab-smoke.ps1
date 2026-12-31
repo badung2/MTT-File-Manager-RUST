@@ -881,26 +881,34 @@ function Invoke-ExactMttTrayExit {
         }
         try {
             $menu=Wait-Until {
-                $h=[ArgusDesktopProbe]::FindWindow('MTT.FileManager.TrayPopup',$null)
-                if ($h -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::Pid($h) -eq $app.Id -and [ArgusDesktopProbe]::IsWindowVisible($h)) { $h }
+                # Native popup explicitly has title BD Explorer. A PowerShell
+                # null converted to an empty string cannot match a titled
+                # window. Also inspect the genuinely foreground root from this
+                # exact PID/class, never a Shell or unrelated popup.
+                $h=[ArgusDesktopProbe]::FindWindow('MTT.FileManager.TrayPopup','BD Explorer')
+                if ($h -eq [IntPtr]::Zero) { $h=[ArgusDesktopProbe]::GetAncestor([ArgusDesktopProbe]::GetForegroundWindow(),2) }
+                if ($h -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::Pid($h) -eq $app.Id -and
+                    [ArgusDesktopProbe]::WindowClass($h) -ceq 'MTT.FileManager.TrayPopup' -and
+                    [ArgusDesktopProbe]::IsWindowVisible($h)) { $h }
             } 'actual tray instance menu for the verified MTT PID' 5
         } catch { $menu=[IntPtr]::Zero; Write-Warning "Actual verified product menu not yet visible: $($_.Exception.Message)" }
         if ($menu -ne [IntPtr]::Zero) { break }
     }
     if ($menu -eq [IntPtr]::Zero) { throw 'Could not reach actual tray menu from exact BD Explorer GUID and PID.' }
     Capture-ActualDesktop 'resident-tray-actual-product-popup'
-    # One disposable MTT instance: its row begins at the source layout's
-    # 52 logical pixel header, is 52 pixels high, and has a 36-pixel close
-    # area at the right. Confirm actual popup hit/ownership before clicking.
+    # Source popup/layout.rs: fixed two 24-logical-pixel footer rows.
+    # Click the actual bottom "Exit application" row (not an instance
+    # close glyph or a synthetic exit event). Capture the verified native
+    # popup first and require same-PID physical hit.
     $rect=Rect $menu
     $scale=[ArgusDesktopProbe]::GetDpiForWindow($menu)/96.0
-    $x=[int]($rect.Rt-18*$scale); $y=[int]($rect.T+78*$scale)
+    $x=[int]($rect.L+90*$scale); $y=[int]($rect.B-12*$scale)
     $at=[ArgusDesktopProbe]::At($x,$y)
     if ([ArgusDesktopProbe]::GetAncestor($at,2) -ne $menu -or [ArgusDesktopProbe]::Pid($at) -ne $app.Id) {
-        throw 'Refusing to click tray instance Exit outside the exact MTT menu.'
+        throw 'Refusing to click Exit application outside the exact MTT menu.'
     }
     [ArgusDesktopProbe]::Click($x,$y)
-    $null=Wait-Until { -not [ArgusDesktopProbe]::IsWindowVisible($menu) } 'tray instance close command consumed' 5
+    $null=Wait-Until { -not [ArgusDesktopProbe]::IsWindowVisible($menu) } 'actual Exit application menu command consumed' 5
 }
 $script:closeTimingFailures=@()
 $script:closeSampler=$null
