@@ -29,8 +29,14 @@ jobs:
           github-token: ${{ github.token }}
           path: tested-setup
       - name: Install exact preserved release and sample native desktop transitions
-        shell: pwsh
+        shell: powershell
         run: |
+          # The protected Setup guard runs Windows PowerShell 5.1. Do not pass
+          # PowerShell 7's module path across the process boundary.
+          $psDir=Split-Path (Get-Command powershell.exe -CommandType Application -ErrorAction Stop).Source
+          $env:PSModulePath=Join-Path $psDir 'Modules'
+          Import-Module Microsoft.PowerShell.Security -ErrorAction Stop
+          $null=Get-Acl -LiteralPath ([Environment]::GetFolderPath('ProgramFiles'))
           $root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'MTT File Manager'
           if ((Test-Path -LiteralPath $root) -or (Get-CimInstance Win32_Service -Filter "Name='MTTFileManagerSearch'") -or (Test-Path 'C:\ProgramData\MTT-File-Manager')) { throw 'Expected fresh disposable Windows Actions VM.' }
           $apps = @(Get-ChildItem -LiteralPath tested-release -Recurse -Filter mtt-file-manager.exe -File)
@@ -39,7 +45,9 @@ jobs:
           if ($setup.Count -ne 1 -or $apps.Count -ne 1 -or (Get-FileHash -LiteralPath $apps[0].FullName).Hash -ne $expected) { throw 'Wrong exact prior release artifacts.' }
           $output = New-Item -ItemType Directory -Path opening-animation-proof -Force
           function Run-Setup($path,$label) {
-            $p=Start-Process -FilePath $path -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',('/LOG="{0}"' -f (Join-Path $output.FullName ($label+'.log')))) -PassThru
+            $arguments=@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',('/LOG="{0}"' -f (Join-Path $output.FullName ($label+'.log'))))
+            if($label -eq 'install'){$arguments += '/LANG=korean'}
+            $p=Start-Process -FilePath $path -ArgumentList $arguments -PassThru
             if(-not $p.WaitForExit(240000)){throw "$label timed out."}
             if($p.ExitCode -ne 0){throw "$label exited $($p.ExitCode)."}
           }
