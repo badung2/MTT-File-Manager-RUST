@@ -1,0 +1,89 @@
+name: BD Explorer immutable C strict cadence four shards
+
+on:
+  push:
+    branches: [magi/20270101-c-cadence-shards]
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  BD_EXPLORER_EMBEDDED_ARGUS_SHA256: '9495514a9b65b47d75745a559a534586778f04a621d057ac6b96060af8831344'
+
+jobs:
+  rapid-cadence-proof:
+    name: Verify exact C rapid cadence ${{ matrix.mode }} / ${{ matrix.pointer }}
+    runs-on: windows-2025
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        mode: [max, normal]
+        pointer: [still, hover]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18355041788'
+          path: tested-release
+          run-id: 53023392105
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18354713090'
+          path: installer-output
+          run-id: 53023392105
+          github-token: ${{ github.token }}
+      - name: Verify exact immutable release and reviewed proof file syntax
+        run: |
+          $matches=@(Get-ChildItem -LiteralPath tested-release -Recurse -Filter mtt-file-manager.exe -File)
+          if ($matches.Count -ne 1) { throw 'Expected exactly one original candidate executable.' }
+          $expected=[ordered]@{
+            'mtt-file-manager.exe'='5CC937912FF75F5431282104F6780FC660CA3765C4466DAFAB042C2C0FDA6D02'
+            'mtt-search-service.exe'='2021CAD711B388BE26660257ACD5C0D9E91FC95998DBDC97F299DBDDF451F3AB'
+            'pdfium.dll'='1E87882FD4E480FC1CED12D6FB5C1B39F0D920F00A228832422CC8BBC128CB8F'
+          }
+          foreach ($name in $expected.Keys) {
+            if ((Get-FileHash -LiteralPath (Join-Path $matches[0].Directory.FullName $name)).Hash -ne $expected[$name]) { throw "Original candidate binary changed: $name" }
+          }
+          "BD_RELEASE_DIR=$($matches[0].Directory.FullName)" >> $env:GITHUB_ENV
+          foreach ($script in @('tools/windows-ui-check/settings-caption-smoke.ps1','tools/windows-ui-check/opening-animation-smoke.ps1','installer/tests/argus-installed-only.ps1')) {
+            $tokens=$null; $errors=$null
+            $null=[System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script),[ref]$tokens,[ref]$errors)
+            if ($errors.Count) { throw "$script syntax errors: $($errors | Out-String)" }
+          }
+          if ((git hash-object tools/windows-ui-check/opening-animation-smoke.ps1) -ne 'e75d17ffb17436f01d8e82be2d470ff5401d2713' -or (git hash-object installer/tests/argus-installed-only.ps1) -ne '68b2fea8ab112aec709ca9037b9ee10e51309c22') { throw 'Reviewed proof blob mismatch.' }
+          Write-Host "Original immutable run 53023392105 release 18355041788, app SHA256 $($expected['mtt-file-manager.exe']); no Cargo or packaging."
+      - name: Verify original immutable Setup and manifest
+        run: |
+          $manifest=Get-Content -LiteralPath installer-output/sha256.json -Raw | ConvertFrom-Json
+          if ($manifest.commit -ne '237850593e56793a69a296d81b75ef0a87e58d6a' -or $manifest.binaries.'mtt-file-manager.exe' -ne '5CC937912FF75F5431282104F6780FC660CA3765C4466DAFAB042C2C0FDA6D02') { throw 'Original build provenance mismatch.' }
+          if ($manifest.argus_binary_sha256 -ne $env:BD_EXPLORER_EMBEDDED_ARGUS_SHA256 -or $manifest.argus_source_sha256 -ne 'd2ca735e17bd2f2e8f6607bcdfb42eecb8c187a48e47f3b723ebef11198a5d42' -or $manifest.argus_source_tree -ne '77e61b2318299a102eeade58c595d0e0195c38ae') { throw 'Original Argus provenance mismatch.' }
+          foreach ($name in @('mtt-file-manager.exe','mtt-search-service.exe','pdfium.dll')) {
+            if ((Get-FileHash -LiteralPath (Join-Path $env:BD_RELEASE_DIR $name)).Hash -ne $manifest.binaries.$name) { throw "Original manifest binary mismatch: $name" }
+          }
+          $expectedSetup='209BACB161C4DC2558CEE1806A63520CA69EAF0BC02737E71ECD8CF7D6488072'
+          if ($manifest.setup -ne $expectedSetup -or (Get-FileHash -LiteralPath installer-output/BD-Explorer-Setup-x64.exe).Hash -ne $expectedSetup) { throw 'Original Setup mismatch.' }
+          Get-Content installer-output/sha256.json
+      - name: Verify five strict 250ms actual same-root resident cases
+        timeout-minutes: 8
+        run: |
+          powershell.exe -NoProfile -Sta -File installer/tests/argus-installed-only.ps1 -Installer installer-output/BD-Explorer-Setup-x64.exe -ReleaseDirectory "$env:BD_RELEASE_DIR" -DisposableCi -ProofScope OpeningAnimation -RapidCadence -RapidCadenceMode '${{ matrix.mode }}' -RapidCadencePointer '${{ matrix.pointer }}'
+          if ($LASTEXITCODE) { throw 'Actual C rapid cadence proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-C-Cadence-${{ matrix.mode }}-${{ matrix.pointer }}
+          path: |
+            opening-animation-proof/
+            ${{ runner.temp }}/mtt-installer-argus-*/
+          if-no-files-found: warn
+          retention-days: 7
