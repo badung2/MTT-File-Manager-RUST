@@ -166,7 +166,7 @@ pub(super) fn apply_ancestor_interactions(
                             })
                             .map(|item| item.path.clone()),
                     );
-                    app.context_menu.open(position, None, paths.clone(), false);
+                    app.context_menu.open(position, None, paths, false);
                     app.context_menu.primary_is_directory = Some(entry.is_dir);
                     app.context_menu.operation_directory = Some(chain[*column_index].clone());
                     app.capture_context_menu_panel_origin();
@@ -176,7 +176,6 @@ pub(super) fn apply_ancestor_interactions(
                             .filter(|item| item.is_dir)
                             .map(|item| item.path.as_path()),
                     );
-                    app.populate_context_menu(ui.ctx(), &paths, false, None);
                 }
             }
             MillerColumnAction::DragStarted(index) => {
@@ -187,10 +186,9 @@ pub(super) fn apply_ancestor_interactions(
             MillerColumnAction::EmptyClicked => app.clear_file_view_selection(),
             MillerColumnAction::EmptySecondaryClicked(position) => {
                 let paths = vec![chain[*column_index].clone()];
-                app.context_menu.open(position, None, paths.clone(), true);
+                app.context_menu.open(position, None, paths, true);
                 app.context_menu.primary_is_directory = Some(true);
                 app.capture_context_menu_panel_origin();
-                app.populate_context_menu(ui.ctx(), &paths, true, None);
             }
         }
     }

@@ -172,10 +172,17 @@ pub(crate) fn selection_has_single_parent(paths: &[std::path::PathBuf]) -> bool 
 
 /// Extracts native shell menu items for a path
 pub fn extract_shell_menu(hwnd: HWND, paths: &[std::path::PathBuf]) -> Result<ShellMenuContext> {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static CALL_COUNT: AtomicU32 = AtomicU32::new(0);
-    let call_num = CALL_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+    if paths.len() > 1 && paths.iter().all(|path| super::is_drive_root_path(path)) {
+        return drive_selection::extract(hwnd, paths);
+    }
+    extract_context_menu(selection_context_menu(hwnd, paths)?)
+}
 
+/// Bind every selected child to the same verified Shell parent, or fail the whole request.
+pub(super) fn selection_context_menu(
+    hwnd: HWND,
+    paths: &[std::path::PathBuf],
+) -> Result<IContextMenu> {
     if paths.is_empty() {
         return Err(Error::from_thread());
     }
@@ -186,17 +193,7 @@ pub fn extract_shell_menu(hwnd: HWND, paths: &[std::path::PathBuf]) -> Result<Sh
         ));
     }
 
-    if paths.len() > 1 && paths.iter().all(|path| super::is_drive_root_path(path)) {
-        return drive_selection::extract(hwnd, paths);
-    }
-
     unsafe {
-        log::debug!(
-            "[ShellMenu] ===== EXTRACTION #{} for: {:?} items =====",
-            call_num,
-            paths.len()
-        );
-
         // Parse all paths to PIDLs and collect children
         let mut pidls_to_free = PidlCleanupGuard::new(paths.len().saturating_mul(2));
         let mut child_pidls = Vec::with_capacity(paths.len());
@@ -266,10 +263,7 @@ pub fn extract_shell_menu(hwnd: HWND, paths: &[std::path::PathBuf]) -> Result<Sh
             return Err(Error::from_thread());
         };
 
-        // Get IContextMenu
-        let context_menu: IContextMenu = parent_folder.GetUIObjectOf(hwnd, &child_pidls, None)?;
-
-        extract_context_menu(context_menu)
+        parent_folder.GetUIObjectOf(hwnd, &child_pidls, None)
     }
 }
 
@@ -338,7 +332,7 @@ pub(crate) fn extract_context_menu(context_menu: IContextMenu) -> Result<ShellMe
 }
 
 /// Get command string (verb) for a menu item
-unsafe fn get_command_string(context_menu: &IContextMenu, cmd_id: u32) -> Option<String> {
+pub(super) unsafe fn get_command_string(context_menu: &IContextMenu, cmd_id: u32) -> Option<String> {
     // Avoid AccessViolationException on some items (NVIDIA, etc.)
     if cmd_id > 5000 {
         return None;
@@ -563,6 +557,19 @@ pub fn invoke_menu_command(
     screen_y: i32,
     working_directory: Option<&std::path::Path>,
 ) -> Result<()> {
+    invoke_menu_command_with_modifiers(
+        hwnd, context_menu, command_id, POINT { x: screen_x, y: screen_y }, working_directory, 0,
+    )
+}
+
+pub(super) fn invoke_menu_command_with_modifiers(
+    hwnd: HWND,
+    context_menu: &IContextMenu,
+    command_id: u32,
+    mut invoke_point: POINT,
+    working_directory: Option<&std::path::Path>,
+    modifiers: u32,
+) -> Result<()> {
     unsafe {
         // QueryContextMenu() was called with idCmdFirst = 1.
         // InvokeCommand expects a zero-based offset encoded as MAKEINTRESOURCE.
@@ -570,14 +577,10 @@ pub fn invoke_menu_command(
 
         // Use the real cursor position when available (screen coordinates),
         // because egui menu coordinates are not guaranteed to be absolute screen coords.
-        let mut invoke_point = POINT {
-            x: screen_x,
-            y: screen_y,
-        };
         let has_cursor_point = GetCursorPos(&mut invoke_point).is_ok();
 
         // Unicode + async improve compatibility with modern shell extensions (including cloud providers).
-        let mut invoke_mask = SEE_MASK_UNICODE | SEE_MASK_ASYNCOK;
+        let mut invoke_mask = SEE_MASK_UNICODE | SEE_MASK_ASYNCOK | modifiers;
         if has_cursor_point {
             invoke_mask |= CMIC_MASK_PTINVOKE;
         }

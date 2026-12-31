@@ -548,7 +548,6 @@ impl ImageViewerApp {
                 Some(grid_view::GridViewAction::EmptyAreaSecondaryClick) if !is_renaming => {
                     let path = PathBuf::from(&self.navigation_state.current_path);
                     let pointer_pos = ui.ctx().pointer_latest_pos().unwrap_or(egui::Pos2::ZERO);
-                    self.populate_context_menu(ui.ctx(), std::slice::from_ref(&path), true, None);
                     self.context_menu.open(pointer_pos, None, vec![path], true);
                     self.capture_context_menu_panel_origin();
                 }

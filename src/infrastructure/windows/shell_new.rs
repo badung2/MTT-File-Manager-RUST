@@ -11,7 +11,7 @@ use windows::core::{Result, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::{IShellFolder, SHBindToObject, SHParseDisplayName};
+use windows::Win32::UI::Shell::{IContextMenu, IShellFolder, SHBindToObject, SHParseDisplayName};
 
 use crate::infrastructure::windows::native_menu::{
     extract_background_context_menu, ShellMenuContext,
@@ -31,6 +31,15 @@ impl Drop for PidlGuard {
 /// Its `New` submenu remains backed by the original `IContextMenu`, allowing
 /// Shell `Command` and `Handler` entries to be invoked exactly as in Explorer.
 pub fn extract_background_menu(hwnd: HWND, folder_path: &Path) -> Result<ShellMenuContext> {
+    let folder = bind_background_folder(folder_path)?;
+    extract_background_context_menu(|| unsafe { folder.CreateViewObject(hwnd) })
+}
+
+pub(super) fn background_context_menu(hwnd: HWND, folder_path: &Path) -> Result<IContextMenu> {
+    unsafe { bind_background_folder(folder_path)?.CreateViewObject(hwnd) }
+}
+
+fn bind_background_folder(folder_path: &Path) -> Result<IShellFolder> {
     let path_wide: Vec<u16> = folder_path
         .as_os_str()
         .encode_wide()
@@ -41,7 +50,6 @@ pub fn extract_background_menu(hwnd: HWND, folder_path: &Path) -> Result<ShellMe
         let mut pidl = std::ptr::null_mut();
         SHParseDisplayName(PCWSTR(path_wide.as_ptr()), None, &mut pidl, 0, None)?;
         let pidl = PidlGuard(pidl);
-        let folder: IShellFolder = SHBindToObject(None, pidl.0, None)?;
-        extract_background_context_menu(|| folder.CreateViewObject(hwnd))
+        SHBindToObject(None, pidl.0, None)
     }
 }
