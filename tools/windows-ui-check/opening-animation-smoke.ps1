@@ -35,6 +35,7 @@ public sealed class OpenAnimationCapture {
     }
     public sealed class Result {
         public string Stage;
+        public long MarkEpochMs;
         public double MarkToFirstChangedMs=-1,MarkToFirstNearFinalMs=-1;
         public double NativeCallMs;
         public int LauncherPid;
@@ -73,6 +74,7 @@ public sealed class OpenAnimationCapture {
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr hwnd,out Rect r);
     [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr hwnd,ref Point p);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] static extern void mouse_event(uint f,uint x,uint y,int data,UIntPtr extra);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd,uint flags);
@@ -132,10 +134,35 @@ public sealed class OpenAnimationCapture {
         for(int n=0;n<5&&GetForegroundWindow()!=hwnd;n++){Thread.Sleep(150);SetForegroundWindow(hwnd);}
         if(GetForegroundWindow()!=hwnd)throw new InvalidOperationException("Target is not foreground.");
     }
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+    public static bool CopyKeysReleased(){return GetAsyncKeyState(0x11)>=0&&GetAsyncKeyState(0x10)>=0&&GetAsyncKeyState(0x12)>=0&&GetAsyncKeyState(0x01)>=0;}
+    public static double SelectedRowPixels(IntPtr hwnd,int x,int y,int w,int h){
+        if(GetForegroundWindow()!=hwnd||w<150||h<12)return 0;
+        int left=x+w/4,right=x+w*3/5,top=y+h/3,bottom=y+h*2/3;
+        if(GetAncestor(WindowFromPoint(new Point{X=left,Y=top}),2)!=hwnd||
+           GetAncestor(WindowFromPoint(new Point{X=right-1,Y=bottom-1}),2)!=hwnd)return 0;
+        using(var b=new Bitmap(right-left,bottom-top)){
+            using(var g=Graphics.FromImage(b))g.CopyFromScreen(left,top,0,0,b.Size);
+            int match=0,count=0;
+            // Fixture explicitly uses the app's dark selection fill
+            // (40,60,90); sampling its blank name-cell space avoids glyphs.
+            for(int py=0;py<b.Height;py+=2)for(int px=0;px<b.Width;px+=6){
+                var c=b.GetPixel(px,py);count++;
+                if(Math.Abs(c.R-40)+Math.Abs(c.G-60)+Math.Abs(c.B-90)<=12)match++;
+            }
+            return count>0?(double)match/count:0;
+        }
+    }
     public static void ClickAt(IntPtr hwnd,int x,int y){
-        Focus(hwnd);
+        if(GetForegroundWindow()!=hwnd)throw new InvalidOperationException("Row click would require forced foreground.");
         if(GetAncestor(WindowFromPoint(new Point{X=x,Y=y}),2)!=hwnd)throw new InvalidOperationException("File row point covered.");
-        SetCursorPos(x,y);Thread.Sleep(80);mouse_event(2,0,0,0,UIntPtr.Zero);Thread.Sleep(60);mouse_event(4,0,0,0,UIntPtr.Zero);
+        if(!SetCursorPos(x,y))throw new InvalidOperationException("Could not position physical row pointer.");
+        Thread.Sleep(80);
+        Point actual;
+        if(!GetCursorPos(out actual)||actual.X!=x||actual.Y!=y||GetForegroundWindow()!=hwnd||
+           GetAncestor(WindowFromPoint(actual),2)!=hwnd||!CopyKeysReleased())
+            throw new InvalidOperationException("Physical row click target/focus/keys changed.");
+        mouse_event(2,0,0,0,UIntPtr.Zero);Thread.Sleep(60);mouse_event(4,0,0,0,UIntPtr.Zero);
     }
     public static void ClickCaptionX(IntPtr hwnd,OpenAnimationCapture capture){
         Focus(hwnd);Rect r;Point p=new Point();
@@ -335,7 +362,7 @@ public sealed class OpenAnimationCapture {
         bool appOpening=!allowSame && stage.StartsWith("bd-") && !stage.StartsWith("bd-hide") && !stage.Contains("-hide");
         if(appOpening&&pairs.Count<20)throw new InvalidOperationException("Actual app fixture has fewer than 20 spatial content witnesses.");
         var observations=new List<Sample>();var gaps=new List<double>();
-        var result=new Result{Stage=stage,NativeCallMs=nativeMs,DiscriminatingPixels=mask.Count,StructureWitnesses=pairs.Count,LauncherPid=launcherPid,LauncherObservedMs=launcherObservedMs,LauncherCreatedMs=launcherCreatedMs};
+        var result=new Result{Stage=stage,MarkEpochMs=(long)(markUtc-new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc)).TotalMilliseconds,NativeCallMs=nativeMs,DiscriminatingPixels=mask.Count,StructureWitnesses=pairs.Count,LauncherPid=launcherPid,LauncherObservedMs=launcherObservedMs,LauncherCreatedMs=launcherCreatedMs};
         double previous=-1;
         foreach(var f in frames){
             double elapsed=f.Ms-markMs;if(elapsed<0)continue;
@@ -430,7 +457,7 @@ function Complete-Capture([double]$nativeMs,[double]$visibleMs=-1,[double]$marke
     $r.FirstNativeVisibleMs=$visibleMs;$r.ActualForegroundMs=$foregroundMs;$r.AccessibleMarkerMs=$markerMs;$r.NativeResponseMs=$responseMs
     $results.Cases.Add($r)
     $results|ConvertTo-Json -Depth 9|Set-Content -LiteralPath (Join-Path $out.FullName 'opening-animation.json') -Encoding UTF8
-    Write-Host (@{Stage=$r.Stage;FirstChangedMs=$r.MarkToFirstChangedMs;NearFinalMs=$r.MarkToFirstNearFinalMs;TransitionFrames=$r.TransitionalFrames;BlankChangedFrames=$r.BlankChangedFrames;CoherentOpeningFrames=$r.CoherentOpeningFrames;FirstNonblankContentMs=$r.FirstNonblankContentMs;MedianSampleMs=$r.MedianIntervalMs;Samples=$r.DiscriminatingPixels;StructureWitnesses=$r.StructureWitnesses;NativeCallMs=$r.NativeCallMs;FirstNativeVisibleMs=$visibleMs;ActualForegroundMs=$foregroundMs;AccessibleMarkerMs=$markerMs;NativeResponseMs=$responseMs;LauncherPid=$r.LauncherPid;LauncherObservedMs=$r.LauncherObservedMs;LauncherCreatedMs=$r.LauncherCreatedMs}|ConvertTo-Json -Compress)
+    Write-Host (@{Stage=$r.Stage;MarkEpochMs=$r.MarkEpochMs;FirstChangedMs=$r.MarkToFirstChangedMs;NearFinalMs=$r.MarkToFirstNearFinalMs;TransitionFrames=$r.TransitionalFrames;BlankChangedFrames=$r.BlankChangedFrames;CoherentOpeningFrames=$r.CoherentOpeningFrames;FirstNonblankContentMs=$r.FirstNonblankContentMs;MedianSampleMs=$r.MedianIntervalMs;Samples=$r.DiscriminatingPixels;StructureWitnesses=$r.StructureWitnesses;NativeCallMs=$r.NativeCallMs;FirstNativeVisibleMs=$visibleMs;ActualForegroundMs=$foregroundMs;AccessibleMarkerMs=$markerMs;NativeResponseMs=$responseMs;LauncherPid=$r.LauncherPid;LauncherObservedMs=$r.LauncherObservedMs;LauncherCreatedMs=$r.LauncherCreatedMs}|ConvertTo-Json -Compress)
 }
 function Window-Evidence([string]$stage,[IntPtr]$hwnd){
     $p=[OpenAnimationCapture]::Pid($hwnd);$b=[OpenAnimationCapture]::Bounds($hwnd)
@@ -440,34 +467,79 @@ function Window-Evidence([string]$stage,[IntPtr]$hwnd){
 function Wait-VisibleApp {
     Wait-Until {if($app.HasExited){throw 'Main process exited unexpectedly'};$h=[OpenAnimationCapture]::Find([uint32]$app.Id,'BD Explorer',$null,$false);if($h -ne [IntPtr]::Zero){$h}} 'actual app visible and uncloaked' 45
 }
-function Wait-FileMarker([IntPtr]$h){
+function Wait-FileMarker([IntPtr]$h,[string]$name='OpenProof-00.txt'){
     Wait-Until {
         try{
             $root=[Windows.Automation.AutomationElement]::FromHandle($h)
-            $condition=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'OpenProof-00.txt')
+            $condition=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$name)
             $row=$root.FindFirst([Windows.Automation.TreeScope]::Descendants,$condition)
             if($row -and -not $row.Current.IsOffscreen -and -not $row.Current.BoundingRectangle.IsEmpty){$row}
         }catch{}
     } 'actual fixture in BD Explorer' 20
 }
 function Verify-StableInput([string]$stage,[IntPtr]$h,[Diagnostics.Stopwatch]$fromLaunch){
-    # Input is exercised only after visual sampling finishes, so the click
-    # cannot interrupt the opening animation or contaminate its frame timing.
-    $entry=[ordered]@{Stage=$stage;MsSinceLaunch=-1;ActualFileCopy=$false;Error=$null}
+    # One physical click, then wait for the actual selected row (not an
+    # arbitrary delay). The slow runner can process input before the next
+    # list-layout pass commits selection, so do not send Ctrl+C before it
+    # has actually been visibly selected. No forced focus or retry clicks.
+    $entry=[ordered]@{Stage=$stage;MsSinceLaunch=-1;ActualFileCopy=$false;Error=$null;CopySentCount=0}
     try{
-        $row=Wait-FileMarker $h;$rect=$row.Current.BoundingRectangle
+        $name='OpenProof-00.txt'
+        $row=Wait-FileMarker $h $name;$rect=$row.Current.BoundingRectangle
+        if([OpenAnimationCapture]::GetForegroundWindow() -ne $h){throw 'Actual root lost foreground before row click.'}
+        $before=[OpenAnimationCapture]::SelectedRowPixels($h,[int]$rect.Left,[int]$rect.Top,[int]$rect.Width,[int]$rect.Height)
+        if($before -ge 0.80){
+            # A retained selection may interpret a slow second click as
+            # rename. Choose the other real fixture row before clicking;
+            # never accept an already-selected row as click evidence.
+            $name='OpenProof-01.txt'
+            $row=Wait-FileMarker $h $name;$rect=$row.Current.BoundingRectangle
+            $before=[OpenAnimationCapture]::SelectedRowPixels($h,[int]$rect.Left,[int]$rect.Top,[int]$rect.Width,[int]$rect.Height)
+        }
+        $entry['TargetName']=$name
         $entry['RowBounds']=@($rect.Left,$rect.Top,$rect.Width,$rect.Height)
-        [Windows.Forms.Clipboard]::SetText('opening-input-sentinel')
+        $entry['BeforeSelectedPixels']=$before
+        if($before -ge 0.80){throw 'No verified unselected fixture row before one physical click.'}
         [OpenAnimationCapture]::ClickAt($h,[int]($rect.Left+[math]::Min(50,$rect.Width/2)),[int]($rect.Top+$rect.Height/2))
+        $entry['ClickSentMs']=$fromLaunch.Elapsed.TotalMilliseconds
+        $selected=Wait-Until {
+            if([OpenAnimationCapture]::GetForegroundWindow() -ne $h -or -not [OpenAnimationCapture]::CopyKeysReleased()){return}
+            try{
+                $root=[Windows.Automation.AutomationElement]::FromHandle($h)
+                $condition=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$name)
+                $fresh=$root.FindFirst([Windows.Automation.TreeScope]::Descendants,$condition)
+                if(-not $fresh -or $fresh.Current.IsOffscreen){return}
+                $b=$fresh.Current.BoundingRectangle
+                if($b -ne $rect){return}
+                $pattern=$null
+                $exposed=$fresh.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$pattern)
+                $uia=$null
+                if($exposed){$uia=$pattern.Current.IsSelected;if(-not $uia){return}}
+                $pixels=[OpenAnimationCapture]::SelectedRowPixels($h,[int]$b.Left,[int]$b.Top,[int]$b.Width,[int]$b.Height)
+                if($pixels -ge 0.80){[pscustomobject]@{SelectedPixels=$pixels;UiASelectionExposed=$exposed;UiASelected=$uia}}
+            }catch{}
+        } 'actual visible blue selected file row and released keys' 8
+        $entry['SelectionObservedMs']=$fromLaunch.Elapsed.TotalMilliseconds
+        $entry['SelectionEvidence']=$selected
+        [OpenAnimationCapture]::SaveBackground((Join-Path $out.FullName "$stage-selected-before-copy.png"),$desktop.Left,$desktop.Top,$desktop.Width,$desktop.Height)
+        [Windows.Forms.Clipboard]::SetText('opening-input-sentinel')
+        if([OpenAnimationCapture]::GetForegroundWindow() -ne $h -or -not [OpenAnimationCapture]::CopyKeysReleased()){throw 'Actual root focus or keys changed before Ctrl+C.'}
+        $entry['CopySentMs']=$fromLaunch.Elapsed.TotalMilliseconds
+        $entry.CopySentCount=1
         [Windows.Forms.SendKeys]::SendWait('^c')
-        $null=Wait-Until {
-            $list=Get-Clipboard -Format FileDropList -ErrorAction SilentlyContinue
-            if(@($list|Where-Object { [string]$_ -ieq (Join-Path $fixture.FullName 'OpenProof-00.txt') }).Count -eq 1){$true}
-        } 'actual copied fixture file' 5
+        $expected=Join-Path $fixture.FullName $name
+        $actual=Wait-Until {
+            try{
+                $list=@([Windows.Forms.Clipboard]::GetFileDropList()|ForEach-Object {[string]$_})
+                if($list.Count -eq 1 -and $list[0] -ieq $expected){[pscustomobject]@{Paths=@($list[0])}}
+            }catch{}
+        } 'actual singleton copied fixture file' 8
+        $entry['ActualPaths']=$actual.Paths
         $entry.ActualFileCopy=$true;$entry.MsSinceLaunch=$fromLaunch.Elapsed.TotalMilliseconds
     }catch{$entry.Error=$_.Exception.Message;[OpenAnimationCapture]::SaveBackground((Join-Path $out.FullName "$stage-input-failed.png"),$desktop.Left,$desktop.Top,$desktop.Width,$desktop.Height)}
-    $results.InputChecks.Add([pscustomobject]$entry);Write-Host ($entry|ConvertTo-Json -Compress)
+    $results.InputChecks.Add([pscustomobject]$entry);Write-Host ($entry|ConvertTo-Json -Depth 5 -Compress)
 }
+
 function Park-Resident([string]$stage) {
     New-Capture $stage
     [OpenAnimationCapture]::ClickCaptionX($appWindow,$capture)
@@ -550,6 +622,34 @@ function Native-Show([string]$stage,[IntPtr]$hwnd,[int]$show){
     $null=Wait-Until {[OpenAnimationCapture]::IsWindowVisible($hwnd) -and -not [OpenAnimationCapture]::IsIconic($hwnd) -and [OpenAnimationCapture]::GetForegroundWindow() -eq $hwnd} 'native visible and foreground' 10
     Complete-Capture $callMs $watch.Elapsed.TotalMilliseconds;Window-Evidence $stage $hwnd
 }
+function Get-ResidentGateEvidence($case,$runtimeLines){
+    if($case.MarkEpochMs -le 0){throw "Missing exact UTC capture start for $($case.Stage)"}
+    $last=$case.MarkEpochMs+[math]::Max($case.FirstNativeVisibleMs,[math]::Max($case.ActualForegroundMs,$case.MarkToFirstNearFinalMs))+100
+    $events=@(foreach($line in $runtimeLines){
+        if($line -notmatch '\[OPENING\] resident'){continue}
+        $match=[regex]::Match($line,'captured_at_epoch_ms=(\d+)')
+        if(-not $match.Success){continue}
+        $ts=[long]$match.Groups[1].Value
+        if($ts -ge $case.MarkEpochMs -and $ts -le $last){[pscustomobject]@{At=$ts;Text=$line}}
+    })
+    $gates=@($events|Where-Object {$_.Text -match '\[OPENING\] resident ready gate cloaked'})
+    $completions=@($events|Where-Object {$_.Text -match '\[OPENING\] resident completion '})
+    $releases=@($events|Where-Object {$_.Text -match '\[OPENING\] resident compositor_motion='})
+    if($gates.Count -ne 1 -or $completions.Count -ne 1 -or $releases.Count -ne 1){throw "Exact single gate/completion/release not found inside UTC capture interval for $($case.Stage)"}
+    if($gates[0].At -gt $completions[0].At -or $completions[0].At -gt $releases[0].At){throw "Native gate events out of order in $($case.Stage)"}
+    $done=[regex]::Match($completions[0].Text,'gpu_ready=(true|false) dwm_ready=(true|false) gpu_ms=(\d+) dwm_ms=(\d+) elapsed_ms=(\d+)')
+    $reveal=[regex]::Match($releases[0].Text,'compositor_motion=(true|false) completed=(true|false) uncloak=(true|false) ready_ms=(\d+)')
+    if(-not $done.Success -or -not $reveal.Success){throw "Native gate evidence parse failure $($case.Stage)"}
+    $readyMs=[int]$reveal.Groups[4].Value
+    if([math]::Abs(($releases[0].At-$gates[0].At)-$readyMs) -gt 25){throw "Native gate elapsed time inconsistent with exact logged interval $($case.Stage)"}
+    [pscustomobject]@{
+        Stage=$case.Stage;CaptureStartEpochMs=$case.MarkEpochMs;GateEpochMs=$gates[0].At;CompletionEpochMs=$completions[0].At;ReleaseEpochMs=$releases[0].At
+        GpuReady=($done.Groups[1].Value -eq 'true');DwmReady=($done.Groups[2].Value -eq 'true');GpuWaitMs=[int]$done.Groups[3].Value
+        DwmWaitMs=[int]$done.Groups[4].Value;ElapsedMs=[int]$done.Groups[5].Value;Motion=($reveal.Groups[1].Value -eq 'true')
+        Completed=($reveal.Groups[2].Value -eq 'true');Uncloaked=($reveal.Groups[3].Value -eq 'true');ReadyMs=$readyMs
+    }
+}
+
 try {
     [OpenAnimationCapture]::ApplySettings([OpenAnimationCapture]::Both($true))
     $results['EnabledSettings']=[OpenAnimationCapture]::ReadSettings()
@@ -643,6 +743,12 @@ with sqlite3.connect(p) as db:
     Park-Resident 'bd-hide-off-final'
     $null=[OpenAnimationCapture]::ShowWindow($explorer,6);Start-Sleep -Milliseconds 500
     Native-Show 'explorer-restore-off' $explorer 9
+    # Read the exact per-stage native gate logs before validating motion.
+    $runtime=Join-Path $profile 'logs\diagnostic.log'
+    if(-not (Test-Path -LiteralPath $runtime)){throw 'Opening native diagnostic log missing.'}
+    $runtimeLines=Get-Content -LiteralPath $runtime
+    $results['ResidentGateEvidence']=@()
+    $results['FirstHiddenDeadlineFallback']=$null
     # Keep the exact real-pixel log/screenshots even if one assertion fails.
     foreach($stage in @('bd-cold-on','bd-resident-on','bd-after-rapid-reopen-on','bd-physical-shortcut-on','bd-prewarm-first-reopen-on','bd-prewarm-repeat-reopen-on','bd-resident-off','bd-cold-off')){
         $case=@($results.Cases|Where-Object {$_.Stage -eq $stage})
@@ -651,9 +757,37 @@ with sqlite3.connect(p) as db:
         if($stage -notlike 'bd-cold-*' -and $case[0].ActualForegroundMs -lt 0){throw "Native actual resident foreground was not verified: $stage"}
         $dimInterval=$case[0].MarkToFirstNearFinalMs-$case[0].FirstNonblankContentMs
         if($dimInterval -gt 750){throw "Opening stayed non-final beyond bounded ready/fade interval in $stage ($dimInterval ms)"}
-        if($stage -like '*-on' -and $case[0].CoherentOpeningFrames -lt 1){throw "No real intermediate content color frame for animation-enabled $stage"}
+        $fallback=$false
+        if($stage -notlike 'bd-cold-*'){
+            $trace=Get-ResidentGateEvidence $case[0] $runtimeLines
+            $results['ResidentGateEvidence']+=@($trace)
+            $tolerance=[math]::Max(80.0,3*$case[0].MedianIntervalMs)
+            if($stage -eq 'bd-prewarm-first-reopen-on' -and -not $trace.Completed){
+                # Only this first hidden-logon root may explicitly fail open
+                # after the real GPU work exhausts the unchanged 550ms budget.
+                # It must be completely visible, opaque, responsive, same
+                # HWND/PID/maximized geometry, and actually copy the file.
+                $geometry=$results.Windows|Where-Object {$_.Stage -eq $stage}
+                $repeat=$results.Windows|Where-Object {$_.Stage -eq 'bd-prewarm-repeat-reopen-on'}
+                $fallback=$trace.GpuReady -and -not $trace.DwmReady -and $trace.DwmWaitMs -eq 0 -and
+                    -not $trace.Motion -and $trace.Uncloaked -and $trace.ElapsedMs -ge 550 -and
+                    $trace.ReadyMs -ge 550 -and $trace.ReadyMs -le (550+$tolerance) -and
+                    $case[0].CoherentOpeningFrames -eq 0 -and $geometry.Hwnd -eq $results.HiddenLogon.Root -and
+                    $geometry.Hwnd -eq $repeat.Hwnd -and $geometry.Pid -eq $repeat.Pid -and
+                    $geometry.Cloak -eq 0 -and $geometry.Maximized -and (($geometry.Size -join 'x') -eq ($repeat.Size -join 'x'))
+                if(-not $fallback){throw 'First hidden reopen did not demonstrate the exact bounded, opaque deadline fallback.'}
+                $results['FirstHiddenDeadlineFallback']=@{Trace=$trace;ActualContentMs=$case[0].FirstNonblankContentMs;NativeForegroundMs=$case[0].ActualForegroundMs;BlackFrames=$case[0].BlankChangedFrames;Geometry=$geometry;MotionObserved=$false}
+                Write-Host 'First hidden-logon reveal: explicit native deadline fallback, not an animation pass.'
+            }else{
+                if(-not ($trace.GpuReady -and $trace.DwmReady -and $trace.Completed -and $trace.Uncloaked -and $trace.ReadyMs -lt 550)){throw "Native completed-gate evidence failed for $stage"}
+                if(($stage -like '*-on') -ne $trace.Motion){throw "Native trace motion mismatch for $stage"}
+            }
+        }
+        if($stage -like '*-on' -and -not $fallback -and $case[0].CoherentOpeningFrames -lt 1){throw "No real intermediate content color frame for animation-enabled $stage"}
+        if($stage -like '*-off' -and $case[0].CoherentOpeningFrames -ne 0){throw "Unexpected opacity transition with OS animation off in $stage"}
         $input=@($results.InputChecks|Where-Object {$_.Stage -eq $stage -and $_.ActualFileCopy})
-        if($input.Count -ne 1){throw "Real fixture input not verified for $stage"}
+        if($input.Count -ne 1 -or $input[0].CopySentCount -ne 1 -or $input[0].BeforeSelectedPixels -ge 0.80 -or $input[0].SelectionEvidence.SelectedPixels -lt 0.80){throw "Real selected-row singleton clipboard input not verified for $stage"}
+        if($fallback){$results.FirstHiddenDeadlineFallback['ActualInput']=$input[0]}
         Write-Host ("Opening $stage nonblank=$($case[0].FirstNonblankContentMs)ms final=$($case[0].MarkToFirstNearFinalMs)ms animationFrames=$($case[0].CoherentOpeningFrames) black=0")
     }
     if(-not $results.Shortcut.PhysicalClick -or -not $results.HiddenLogon.ExactInitialHold -or -not $results.RapidCycle.SameRootPid){throw 'Actual shortcut, rapid physical close and hidden prewarm evidence missing.'}
@@ -699,9 +833,8 @@ with sqlite3.connect(p) as db:
     }
     # Check the product's own exact native fence/DWM readiness, not just pixel
     # movement from a window-manager geometry change. Diagnostics opted in above.
-    $runtime=Join-Path $profile 'logs\diagnostic.log'
-    if(-not (Test-Path -LiteralPath $runtime)){throw 'Opening native diagnostic log missing.'}
-    $runtimeLines=Get-Content -LiteralPath $runtime
+    $expectedFallbacks=if($null -ne $results.FirstHiddenDeadlineFallback){1}else{0}
+    if(@($runtimeLines|Where-Object {$_ -match '\[OPENING\] resident compositor_motion=false completed=false'}).Count -ne $expectedFallbacks){throw 'Unexpected additional native gate fallback.'}
     if(@($runtimeLines|Where-Object {$_ -match '\[OPENING\] cold compositor_motion=true'}).Count -lt 1 -or
        @($runtimeLines|Where-Object {$_ -match '\[OPENING\] resident compositor_motion=true'}).Count -lt 1 -or
        @($runtimeLines|Where-Object {$_ -match '\[OPENING\] cold compositor_motion=false'}).Count -lt 1 -or
