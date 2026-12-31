@@ -92,6 +92,7 @@ Source: "{#BuildOutputDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignorevers
 ; The pinned upstream application is a separate executable and license aggregate.
 Source: "{#ArgusBundleDir}\Argus.exe"; DestDir: "{app}\argus"; Flags: ignoreversion
 Source: "{#ArgusBundleDir}\Argus-0.10.1-source.zip"; DestDir: "{app}\argus"; Flags: ignoreversion
+Source: "{#ArgusBundleDir}\Argus-bundle.json"; DestDir: "{app}\argus"; Flags: ignoreversion
 Source: "{#ArgusBundleDir}\LICENSE.txt"; DestDir: "{app}\argus"; Flags: ignoreversion
 Source: "{#ArgusBundleDir}\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}\argus"; Flags: ignoreversion
 Source: "{#SrcRoot}\docs\ARGUS-TAB-CANDIDATE.md"; DestDir: "{app}\argus"; Flags: ignoreversion

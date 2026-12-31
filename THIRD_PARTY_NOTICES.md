@@ -15,11 +15,15 @@ installation folder alongside this notice file.
 
 ## Argus task manager (Windows installer only)
 
-The unchanged [Argus v0.10.1 x64 portable release](https://github.com/Ray-lea/Argus/releases/tag/v0.10.1)
+A modified, unsigned build of [Argus v0.10.1](https://github.com/Ray-lea/Argus/releases/tag/v0.10.1)
 is installed as a separate process under `argus/`, not linked into MTT.
-Argus is licensed under AGPL-3.0-or-later. The installer contains the license,
-upstream third-party notices, and matching source with build scripts and
-vendored inputs. See [the Argus bundle and source documentation](docs/ARGUS-TAB-CANDIDATE.md).
+The [AGPL-3.0-or-later Argus patch](third_party_patches/argus/) only hides its own
+client-drawn brand, caption buttons, and separate About navigation item when
+launched in the explicit embedded mode. The original interactive license/no-
+warranty and third-party notices are directly accessible in embedded Settings,
+and independent launches retain the original navigation and title row. The installer contains
+the upstream license, third-party notices, full corresponding modified source,
+build scripts, vendored inputs and SHA-256 manifest. See [the Argus bundle and source documentation](docs/ARGUS-TAB-CANDIDATE.md).
 The MTT portable archive does not contain Argus.
 
 ## Practical Public Distribution Rules

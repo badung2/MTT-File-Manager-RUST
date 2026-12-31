@@ -1,0 +1,2 @@
+# Preserve the verified patch bytes on Windows as well as Linux.
+/third_party_patches/argus/*.patch text eol=lf whitespace=-blank-at-eol

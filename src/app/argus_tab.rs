@@ -39,6 +39,15 @@ use windows::{
 
 const X64_HASH: &str = "812d1f60254ccd0c14a24a18b55605aa0f109dde2b6a08b99feb15e0d8238a54";
 const ARM64_HASH: &str = "b8ade7ec7317ece340038a92fa12fac32d272f2c6bbb7e1ed6c2bc832b884712";
+// The installer variant is built from the checked-in, AGPL Argus patch.
+// CI passes its exact SHA-256 to rustc, never from a runtime manifest or
+// user-selected path. Official portable builds remain a separate allowlist.
+const X64_EMBEDDED_HASH: Option<&str> = option_env!("BD_EXPLORER_EMBEDDED_ARGUS_SHA256");
+
+fn is_embedded_bundle(hash: &str) -> bool {
+    cfg!(target_arch = "x86_64")
+        && X64_EMBEDDED_HASH.is_some_and(|expected| expected.eq_ignore_ascii_case(hash))
+}
 const ID: &str = "dev.argus.taskmanager.mtt";
 const PREF: &str = "argus_portable_executable";
 const PREWARM_DELAY: Duration = Duration::from_millis(400);
@@ -136,8 +145,10 @@ impl OwnedArgus {
         } else {
             X64_HASH
         };
-        if format!("{:x}", sha.finalize()) != expected {
-            return Err(io::Error::other("Argus v0.10.1 official portable SHA-256 mismatch"));
+        let actual = format!("{:x}", sha.finalize());
+        let embedded_bundle = is_embedded_bundle(&actual);
+        if !embedded_bundle && actual != expected {
+            return Err(io::Error::other("Argus v0.10.1 trusted executable SHA-256 mismatch"));
         }
 
         let roaming = directory.0.join("roaming");
@@ -159,8 +170,12 @@ impl OwnedArgus {
         if *permit {
             return Ok(());
         }
-        let child = Command::new(executable)
-            .args(["--identifier", &identifier, "--opaque-window", "--hidden"])
+        let mut command = Command::new(executable);
+        command.args(["--identifier", &identifier, "--opaque-window", "--hidden"]);
+        if embedded_bundle {
+            command.arg("--bd-explorer-embedded");
+        }
+        let child = command
             .current_dir(&directory.0)
             .env("PATH", system_directory()?)
             .env("TEMP", &directory.0)

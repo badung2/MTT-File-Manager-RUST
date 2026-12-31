@@ -126,6 +126,13 @@ public static class ArgusDesktopProbe {
     public static bool InitialVisibilityHold(IntPtr hwnd) {
         return GetPropW(hwnd,"MTT.FileManager.ResidentInitialVisibilityHold")!=IntPtr.Zero;
     }
+    public static R ClientScreenRect(IntPtr hwnd) {
+        R rect;
+        P origin = new P();
+        if (!GetClientRect(hwnd,out rect) || !ClientToScreen(hwnd,ref origin))
+            throw new InvalidOperationException("Cannot locate actual Argus client pixels.");
+        return new R { L=origin.X, T=origin.Y, Rt=origin.X+rect.Rt, B=origin.Y+rect.B };
+    }
     public static int NativeHitTest(IntPtr hwnd,int x,int y) {
         IntPtr result;
         int packed=(x&0xffff)|((y&0xffff)<<16);
@@ -467,7 +474,12 @@ if ($Mode -eq 'installed') {
     $argus=Join-Path $fixture 'Argus_0.10.1_x64.exe'
     Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/Ray-lea/Argus/releases/download/v0.10.1/Argus_0.10.1_x64.exe' -OutFile $argus
 }
-if ((Get-FileHash $argus -Algorithm SHA256).Hash -ne '812d1f60254ccd0c14a24a18b55605aa0f109dde2b6a08b99feb15e0d8238a54') {
+$expectedArgusDigest = if ($Mode -eq 'installed') {
+    . (Join-Path $PSScriptRoot '../../installer/verify-argus-staging.ps1')
+    $null = Get-VerifiedArgusBundle (Split-Path -Parent $argus)
+    $env:BD_EXPLORER_EMBEDDED_ARGUS_SHA256
+} else { '812d1f60254ccd0c14a24a18b55605aa0f109dde2b6a08b99feb15e0d8238a54' }
+if ((Get-FileHash $argus -Algorithm SHA256).Hash -ne $expectedArgusDigest) {
     throw 'Unexpected Argus digest'
 }
 $env:MTT_ARGUS_TEST_MODE=$Mode
@@ -505,6 +517,9 @@ $telemetry=[ordered]@{
     argus_only_proof=@()
     file_operation_close_proof=@()
     resident_proof=@()
+    embedded_chrome_proof=@()
+    embedded_search_proof=@()
+    embedded_navigation_proof=@()
 }
 function Write-Telemetry {
     $telemetry | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $telemetryPath -Encoding UTF8
@@ -673,6 +688,144 @@ function Capture([string]$Name) {
         try { $g.CopyFromScreen($left,$top,0,0,$b.Size) } finally { $g.Dispose() }
         $b.Save((Join-Path $shots "$Name.png"),[Drawing.Imaging.ImageFormat]::Png)
     } finally { $b.Dispose() }
+}
+# The original standalone build paints the brand and 4 caption buttons in
+# this same 48-DIP client row. Positive-control those actual pixels before
+# requiring the installed embedded child to have empty side regions.
+function Count-TitleInk([Drawing.Bitmap]$Bitmap,[int]$Left,[int]$Top,[int]$Right,[int]$Bottom) {
+    $hist=@{}
+    for ($y=$Top;$y -lt $Bottom;$y++) {
+        for ($x=$Left;$x -lt $Right;$x++) {
+            $key=$Bitmap.GetPixel($x,$y).ToArgb()
+            $hist[$key]=1+[int]$hist[$key]
+        }
+    }
+    $mode=$hist.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 1
+    $background=[Drawing.Color]::FromArgb([int]$mode.Key)
+    $ink=0
+    for ($y=$Top;$y -lt $Bottom;$y++) {
+        for ($x=$Left;$x -lt $Right;$x++) {
+            $p=$Bitmap.GetPixel($x,$y)
+            if (([Math]::Abs([int]$p.R-$background.R)+[Math]::Abs([int]$p.G-$background.G)+[Math]::Abs([int]$p.B-$background.B)) -gt 45) { $ink++ }
+        }
+    }
+    return $ink
+}
+function Capture-ArgusChrome([IntPtr]$Window,[string]$Stage,[bool]$Embedded) {
+    $pidValue=[ArgusDesktopProbe]::Pid($Window)
+    if (-not $pidValue -or (Get-Process -Id $pidValue).ProcessName -ne 'argus' -or -not [ArgusDesktopProbe]::IsWindowVisible($Window)) {
+        throw 'Argus chrome proof must inspect the exact visible Argus HWND.'
+    }
+    $r=[ArgusDesktopProbe]::ClientScreenRect($Window)
+    $scale=[ArgusDesktopProbe]::GetDpiForWindow($Window)/96.0
+    $width=$r.Rt-$r.L
+    $height=[int](48*$scale)
+    $screen=[Windows.Forms.Screen]::FromHandle($Window).Bounds
+    if ($width -lt 600*$scale -or $r.L -lt $screen.Left -or $r.Rt -gt $screen.Right -or $r.T -lt $screen.Top -or $r.T+$height -gt $screen.Bottom) {
+        throw "Argus client title row $Stage is not fully visible: $width x $height."
+    }
+    $centerX=$r.L+[int]($width/2)
+    $centerY=$r.T+[int](24*$scale)
+    if ([ArgusDesktopProbe]::Pid([ArgusDesktopProbe]::At($centerX,$centerY)) -ne $pidValue) {
+        throw 'Another window covers the Argus title row.'
+    }
+    $bmp=[Drawing.Bitmap]::new($width,$height)
+    try {
+        $g=[Drawing.Graphics]::FromImage($bmp)
+        try { $g.CopyFromScreen($r.L,$r.T,0,0,$bmp.Size) } finally { $g.Dispose() }
+        $bmp.Save((Join-Path $shots "$Stage-actual-title-row.png"),[Drawing.Imaging.ImageFormat]::Png)
+        $left=Count-TitleInk $bmp ([int](8*$scale)) ([int](8*$scale)) ([int](112*$scale)) ([int](39*$scale))
+        $right=Count-TitleInk $bmp ($width-[int](184*$scale)) ([int](4*$scale)) ($width-[int](8*$scale)) ([int](33*$scale))
+        $center=Count-TitleInk $bmp ([int]($width*.35)) ([int](8*$scale)) ([int]($width*.65)) ([int](40*$scale))
+    } finally { $bmp.Dispose() }
+    $hits=@()
+    foreach($offset in @(23,69,115,161)) {
+        $hx=$r.Rt-[int]($offset*$scale);$hy=$r.T+[int](16*$scale)
+        if ([ArgusDesktopProbe]::Pid([ArgusDesktopProbe]::At($hx,$hy)) -ne $pidValue) { throw 'Another window covers the Argus caption proof point.' }
+        $hit=[ArgusDesktopProbe]::NativeHitTest($Window,$hx,$hy)
+        if ($hit -eq [int]::MinValue) { throw 'Native caption probe did not respond.' }
+        $hits+=$hit
+    }
+    if ([ArgusDesktopProbe]::Pid([ArgusDesktopProbe]::At($r.L+[int](34*$scale),$r.T+[int](24*$scale))) -ne $pidValue) {
+        throw 'Another window covers the Argus brand proof point.'
+    }
+    $entry=[ordered]@{stage=$Stage;pid=$pidValue;embedded=$Embedded;client_width=$width;dpi=[ArgusDesktopProbe]::GetDpiForWindow($Window);left_ink=$left;right_ink=$right;search_ink=$center;former_caption_hit_tests=$hits}
+    $telemetry.embedded_chrome_proof+=$entry; Write-Telemetry
+    Write-Host ($entry | ConvertTo-Json -Compress)
+    if ($center -lt 50*$scale*$scale) { throw 'The actual central search box is not visible.' }
+    if ($Embedded) {
+        if ($left -gt 8*$scale*$scale -or $right -gt 8*$scale*$scale -or @($hits | Where-Object { $_ -in 2,8,9,20 }).Count) {
+            throw 'Argus brand/caption pixels or hidden caption hit targets remain in the embedded title row.'
+        }
+    } elseif ($left -lt 100*$scale*$scale -or $right -lt 50*$scale*$scale) {
+        throw 'Independent Argus positive control lost its own normal brand/caption pixels.'
+    }
+}
+# Capture the real full child surface (not a simulated nav drawing). When
+# AccessKit exposes its actual tab roles, assert About directly; screenshots
+# remain the evidence for both independent and embedded layouts.
+function Capture-ArgusNavigation([IntPtr]$Window,[string]$Stage,[bool]$Embedded) {
+    $r=[ArgusDesktopProbe]::ClientScreenRect($Window)
+    $screen=[Windows.Forms.Screen]::FromHandle($Window).Bounds
+    if ($r.L -lt $screen.Left -or $r.T -lt $screen.Top -or $r.Rt -gt $screen.Right -or $r.B -gt $screen.Bottom) {
+        throw 'Argus navigation surface not fully visible for actual screenshot.'
+    }
+    $bmp=[Drawing.Bitmap]::new(($r.Rt-$r.L),($r.B-$r.T))
+    try {
+        $g=[Drawing.Graphics]::FromImage($bmp)
+        try { $g.CopyFromScreen($r.L,$r.T,0,0,$bmp.Size) } finally { $g.Dispose() }
+        $bmp.Save((Join-Path $shots "$Stage-navigation.png"),[Drawing.Imaging.ImageFormat]::Png)
+    } finally { $bmp.Dispose() }
+    $names=@()
+    try {
+        $a=[Windows.Automation.AutomationElement]::FromHandle($Window)
+        $criterion=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::TabItem)
+        foreach ($item in $a.FindAll([Windows.Automation.TreeScope]::Descendants,$criterion)) {
+            if (-not $item.Current.IsOffscreen) { $names+=$item.Current.Name }
+        }
+    } catch { }
+    $provider=($names -contains 'Processes' -and $names -contains 'Settings')
+    $about=$names -contains 'About'
+    $entry=[ordered]@{stage=$Stage;embedded=$Embedded;actual_visible_tab_names=$names;navigation_provider_confirmed=$provider;about_tab_exposed=$about;requires_screenshot_review=(-not $provider)}
+    $telemetry.embedded_navigation_proof+=$entry;Write-Telemetry
+    Write-Host ($entry | ConvertTo-Json -Compress)
+    if ($provider -and $Embedded -eq $about) { throw 'Actual About navigation visibility violates embedded/standalone mode.' }
+}
+function Verify-EmbeddedSearch([IntPtr]$Child,[string]$Stage,[string]$Query) {
+    Ensure-Foreground
+    $r=[ArgusDesktopProbe]::ClientScreenRect($Child)
+    $scale=[ArgusDesktopProbe]::GetDpiForWindow($Child)/96.0
+    $x=[int](($r.L+$r.Rt)/2); $y=$r.T+[int](24*$scale)
+    if ([ArgusDesktopProbe]::Pid([ArgusDesktopProbe]::At($x,$y)) -ne [ArgusDesktopProbe]::Pid($Child)) { throw 'Actual search center is not the Argus child.' }
+    [ArgusDesktopProbe]::Click($x,$y)
+    [Windows.Forms.SendKeys]::SendWait('^a')
+    [Windows.Forms.SendKeys]::SendWait($Query)
+    Start-Sleep -Milliseconds 750
+    Capture "$Stage-query"
+    # The real input must accept the physical mouse/keyboard at both widths.
+    # Do not confuse a painted but nonfunctional search field with success.
+    $sentinel=[Guid]::NewGuid().ToString('N')
+    [Windows.Forms.Clipboard]::SetText($sentinel)
+    [Windows.Forms.SendKeys]::SendWait('^a')
+    [Windows.Forms.SendKeys]::SendWait('^c')
+    $copied=Wait-Until {
+        $v=Get-Clipboard -Raw -ErrorAction SilentlyContinue
+        if ($v -eq $Query) { $v }
+    } "actual embedded search input roundtrip $Stage" 5
+    [Windows.Forms.SendKeys]::SendWait('{END}')
+    # Preserve UIA filtering evidence when the GPUI accessibility provider
+    # exposes it. The actual screenshots also retain filtered rows/no-match.
+    $names=@()
+    try {
+        $a=[Windows.Automation.AutomationElement]::FromHandle($Child)
+        $all=$a.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
+        foreach($i in $all) {
+            if (-not $i.Current.IsOffscreen -and $i.Current.Name -match 'No processes match|Windows Explorer|explorer\.exe') { $names+= $i.Current.Name }
+        }
+    } catch { }
+    $telemetry.embedded_search_proof+= [ordered]@{stage=$Stage;query=$Query;actual_clipboard=$copied;visible_uia_matches=$names}
+    Write-Telemetry
+    Write-Host "PASS actual embedded search typed and clipboard-confirmed: $Stage"
 }
 function Find-Name([string]$Name) {
     try {
@@ -1515,8 +1668,20 @@ with sqlite3.connect(os.environ["MTT_ARGUS_STATE_CHECKPOINT"]) as source:
         Set-Content -LiteralPath (Join-Path $profile 'settings.json') -Encoding Ascii -Value '{"onboarding":999,"seenVersion":"0.10.1","closeToTray":false,"trayVisible":false,"hotkeyEnabled":false,"updateCheck":false,"updateNotify":false}'
         $start=[Diagnostics.Stopwatch]::StartNew()
         $standalone=Start-Process -FilePath $argus -ArgumentList @('--identifier',$identifier,'--opaque-window') -WorkingDirectory (Split-Path $argus) -PassThru
-        $null=Wait-Until { [ArgusDesktopProbe]::VisibleStandaloneArgus([uint32]$standalone.Id) } 'standalone Argus visible main window'
+        $standaloneWindow=Wait-Until { [ArgusDesktopProbe]::VisibleStandaloneArgus([uint32]$standalone.Id) } 'standalone Argus visible main window'
         $telemetry.timings_ms.argus_standalone_visible=$start.ElapsedMilliseconds
+        $work=[Windows.Forms.Screen]::FromHandle($standaloneWindow).WorkingArea
+        $w=[Math]::Min(940,$work.Width-40);$h=[Math]::Min(650,$work.Height-40)
+        if (-not [ArgusDesktopProbe]::SetWindowPos($standaloneWindow,[IntPtr]::Zero,$work.Left+20,$work.Top+20,$w,$h,0x0014)) {
+            throw 'Could not fit independent Argus positive control inside the desktop.'
+        }
+        $shell=New-Object -ComObject WScript.Shell
+        $null=$shell.AppActivate($standalone.Id)
+        $null=[ArgusDesktopProbe]::SetForegroundWindow($standaloneWindow)
+        $null=Wait-Until { [ArgusDesktopProbe]::Pid([ArgusDesktopProbe]::GetForegroundWindow()) -eq $standalone.Id } 'independent Argus foreground for title row proof' 8
+        Start-Sleep -Milliseconds 1200
+        Capture-ArgusChrome $standaloneWindow 'standalone-positive' $false
+        Capture-ArgusNavigation $standaloneWindow 'standalone-about-positive' $false
         Write-Telemetry
         Write-Host "Baseline fresh-process launch to visible standalone HWND: $($start.ElapsedMilliseconds) ms"
     } finally {
@@ -1619,11 +1784,33 @@ try {
     }
 
     $view=Rect $child
-    [ArgusDesktopProbe]::Click([int](($view.L+$view.Rt)/2),[int]($view.T+23))
-    [Windows.Forms.SendKeys]::SendWait('^f')
-    [Windows.Forms.SendKeys]::SendWait('explorer')
-    Start-Sleep -Milliseconds 600
-    Capture '03-mtt-argus-type'
+    if ($Mode -eq 'installed') {
+        Capture-ArgusChrome $child 'embedded-wide' $true
+        Capture-ArgusNavigation $child 'embedded-wide-about-hidden' $true
+        Verify-EmbeddedSearch $child 'embedded-wide-positive' 'explorer.exe'
+        Capture '03-mtt-argus-type'
+        Verify-EmbeddedSearch $child 'embedded-wide-no-match' 'bdexplorernonexistent803871'
+        # Keep explicit legal information accessible without a permanent About tab.
+        [Windows.Forms.SendKeys]::SendWait('^8')
+        Start-Sleep -Milliseconds 850
+        Capture 'embedded-settings-license-card'
+        [Windows.Forms.SendKeys]::SendWait('^9')
+        Start-Sleep -Milliseconds 850
+        Capture 'embedded-explicit-about-access'
+        [Windows.Forms.SendKeys]::SendWait('^8')
+        Start-Sleep -Milliseconds 350
+        [Windows.Forms.SendKeys]::SendWait('^{TAB}')
+        Start-Sleep -Milliseconds 550
+        # The real title search exists on Processes, not About. A hidden About
+        # page accidentally reached by normal Ctrl+Tab would fail this input proof.
+        Verify-EmbeddedSearch $child 'embedded-ctrl-tab-skips-about' 'explorer.exe'
+    } else {
+        [ArgusDesktopProbe]::Click([int](($view.L+$view.Rt)/2),[int]($view.T+23))
+        [Windows.Forms.SendKeys]::SendWait('^f')
+        [Windows.Forms.SendKeys]::SendWait('explorer')
+        Start-Sleep -Milliseconds 600
+        Capture '03-mtt-argus-type'
+    }
 
     [ArgusDesktopProbe]::ShowWindowAsync($hwnd,9) | Out-Null
     Start-Sleep -Milliseconds 400
@@ -1638,6 +1825,13 @@ try {
     } 'Argus follows MTT resize'
     Write-Host "PASS resize: $($view.Rt-$view.L)x$($view.B-$view.T) to $($resized.Rt-$resized.L)x$($resized.B-$resized.T)"
     Capture '04-mtt-argus-resized'
+    if ($Mode -eq 'installed') {
+        $resizedChild=Probe-Child
+        Capture-ArgusChrome $resizedChild 'embedded-resized' $true
+        Capture-ArgusNavigation $resizedChild 'embedded-resized-about-hidden' $true
+        Verify-EmbeddedSearch $resizedChild 'embedded-resized-positive' 'explorer.exe'
+        Verify-EmbeddedSearch $resizedChild 'embedded-resized-no-match' 'bdexplorernonexistent803871'
+    }
 
     $frame=Rect $hwnd
     Click-Client 190 18

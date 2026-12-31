@@ -29,11 +29,11 @@ pub(super) fn render(
         ui.spacing().item_spacing.y,
     );
     let drives_min_h = 24.0_f32.min(drives_avail);
-    let drives_scroll_h = app
-        .layout
-        .sidebar_drives_height
-        .unwrap_or(drives_avail)
-        .clamp(drives_min_h, drives_avail);
+    let (drives_scroll_h, fill_drives_height) = sidebar_layout::drives_scroll_sizing(
+        drives_avail,
+        tags_visible,
+        app.layout.sidebar_drives_height,
+    );
     let pointer_over_quick_access = ui.input(|i| {
         i.pointer
             .hover_pos()
@@ -52,7 +52,6 @@ pub(super) fn render(
         ui.ctx().request_repaint();
     }
     let scroll_offset = app.sidebar_tree.scroll_visual_y;
-    let manually_sized = app.layout.sidebar_drives_height.is_some();
     let automatic_height_id = ui.id().with((
         "sidebar_automatic_drives_height",
         [
@@ -79,7 +78,7 @@ pub(super) fn render(
         sidebar_layout::render_stable_drives_block(
             ui,
             drives_scroll_h,
-            manually_sized,
+            fill_drives_height,
             scroll_offset,
             automatic_height_id,
             render_drives,
@@ -88,7 +87,7 @@ pub(super) fn render(
         sidebar_layout::render_drives_block(
             ui,
             drives_scroll_h,
-            manually_sized,
+            fill_drives_height,
             scroll_offset,
             render_drives,
         )

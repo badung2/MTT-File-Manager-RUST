@@ -1,6 +1,16 @@
 fn main() {
     register_locale_rebuild_inputs();
 
+    // The elevated installer launcher must accept only the exact built Argus.
+    let embedded_digest = "BD_EXPLORER_EMBEDDED_ARGUS_SHA256";
+    println!("cargo:rerun-if-env-changed={embedded_digest}");
+    if let Ok(digest) = std::env::var(embedded_digest) {
+        assert!(
+            digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "{embedded_digest} must be an exact SHA-256 digest"
+        );
+    }
+
     // Unoptimized startup and UI frames can exceed MSVC's 1 MiB main-stack
     // default. Reserve address space, not committed RAM, for debug builds only.
     // Keep the event loop on the main thread and leave release builds unchanged.

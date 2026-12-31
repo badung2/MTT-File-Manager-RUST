@@ -10,12 +10,12 @@ pub(super) const QUICK_ACCESS_DIVIDER_HEIGHT: f32 = 9.0;
 pub(super) const TAGS_MIN_HEIGHT: f32 = 22.0 + 8.0;
 pub(super) const TAGS_DIVIDER_HEIGHT: f32 = 9.0;
 
-/// Automatic layouts follow content, but an explicitly dragged divider must be
-/// allowed to move beyond it so Tags can shrink independently of drive count.
+/// An explicit divider or the last section can fill its allocated viewport.
+/// Otherwise automatic layouts follow content so Tags can size independently.
 pub(super) fn render_drives_block<R>(
     ui: &mut egui::Ui,
     height: f32,
-    manually_sized: bool,
+    fill_height: bool,
     scroll_offset: f32,
     render: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<egui::scroll_area::ScrollAreaOutput<R>> {
@@ -23,7 +23,7 @@ pub(super) fn render_drives_block<R>(
         ui.spacing_mut().scroll.fade.strength = 0.0;
         egui::ScrollArea::both()
             .id_salt("sidebar_scroll")
-            .auto_shrink([false, !manually_sized])
+            .auto_shrink([false, !fill_height])
             .max_height(height)
             .min_scrolled_height(0.0)
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
@@ -90,6 +90,25 @@ pub(super) fn drives_available_height(available: f32, tags_visible: bool, spacin
     (available - tags_header).max(0.0)
 }
 
+/// The saved drives height belongs to the divider above Tags. If that lower
+/// section is absent, there is no divider to limit the last scroll viewport.
+/// Leave the preference intact for layouts that still have a divider.
+pub(super) fn drives_scroll_sizing(
+    available: f32,
+    tags_visible: bool,
+    saved_height: Option<f32>,
+) -> (f32, bool) {
+    let available = available.max(0.0);
+    if !tags_visible {
+        return (available, true);
+    }
+    let min = 24.0_f32.min(available);
+    (
+        saved_height.unwrap_or(available).clamp(min, available),
+        saved_height.is_some(),
+    )
+}
+
 /// Remember separate divider limits so resizing a collapsed layout does not
 /// overwrite the size used when those sections are expanded again.
 pub(crate) fn restore_drives_height(
@@ -120,7 +139,8 @@ mod stable_drives_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        drives_available_height, quick_access_content_height, restore_drives_height, section_height,
+        drives_available_height, drives_scroll_sizing, quick_access_content_height,
+        restore_drives_height, section_height,
     };
     use eframe::egui::{self, pos2, vec2, Context, Rect, Sense};
 
@@ -129,6 +149,65 @@ mod tests {
         assert_eq!(quick_access_content_height(true, 0, 0, false, 3.0), 24.0);
         assert_eq!(quick_access_content_height(true, 20, 20, true, 3.0), 24.0);
         assert!(quick_access_content_height(false, 20, 20, true, 3.0) > 24.0);
+    }
+
+    #[test]
+    fn legacy_divider_height_is_ignored_only_when_lower_section_is_absent() {
+        for available in [0.0, 20.0, 180.0, 320.0, 500.0] {
+            for saved in [None, Some(100.0), Some(180.0), Some(900.0)] {
+                assert_eq!(
+                    drives_scroll_sizing(available, false, saved),
+                    (available, true),
+                );
+            }
+        }
+        assert_eq!(drives_scroll_sizing(500.0, true, None), (500.0, false));
+        assert_eq!(drives_scroll_sizing(500.0, true, Some(180.0)), (180.0, true));
+        assert_eq!(drives_scroll_sizing(20.0, true, Some(180.0)), (20.0, true));
+    }
+
+    #[test]
+    fn last_drives_viewport_fills_available_height_during_expand_resize_and_scroll() {
+        let ctx = Context::default();
+        let render = |height: f32, content: f32, scroll_offset: f32| {
+            let mut geometry = (0.0, 0.0, 0.0, 0.0);
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_max_size(vec2(260.0, height));
+                ui.set_clip_rect(ui.max_rect());
+                let remaining = drives_available_height(
+                    ui.available_height(),
+                    false,
+                    ui.spacing().item_spacing.y,
+                );
+                // Simulate an upgraded profile whose old Tags divider was only
+                // 180px high, then exercise the same last-section sizing and
+                // actual ScrollArea used by independent::render.
+                let (limit, fill) = drives_scroll_sizing(remaining, false, Some(180.0));
+                let drives = super::render_drives_block(
+                    ui, limit, fill, scroll_offset, |ui| {
+                        ui.allocate_exact_size(vec2(220.0, content), Sense::hover());
+                    },
+                );
+                geometry = (
+                    remaining,
+                    drives.inner.inner_rect.height(),
+                    drives.inner.content_size.y,
+                    drives.inner.state.offset.y,
+                );
+            });
+            geometry
+        };
+        for height in [320.0, 500.0, 220.0, 440.0] {
+            let collapsed = render(height, 90.0, 0.0);
+            assert!((collapsed.0 - collapsed.1).abs() <= 1.0);
+            let expanded = render(height, 850.0, 60.0);
+            assert!((expanded.0 - expanded.1).abs() <= 1.0);
+            assert!(expanded.2 > expanded.1);
+            assert!(expanded.3 > 0.0);
+            let collapsed_again = render(height, 90.0, 60.0);
+            assert!((collapsed_again.0 - collapsed_again.1).abs() <= 1.0);
+            assert_eq!(collapsed_again.3, 0.0);
+        }
     }
 
     #[test]

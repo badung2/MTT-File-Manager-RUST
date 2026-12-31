@@ -19,7 +19,11 @@
 param(
     [switch]$SkipBuild,
     [ValidateSet('Standard', 'NoUpdate', 'Both')]
-    [string]$Variant = 'Standard'
+    [string]$Variant = 'Standard',
+    # Internal handoff for Both: use exactly the same verified Argus bytes
+    # for the second variant, rather than build them again.
+    [string]$PreparedArgusBundle,
+    [string]$PreparedArgusSha256
 )
 
 $ErrorActionPreference = 'Stop'
@@ -30,7 +34,13 @@ if (-not $RepoRoot) { $RepoRoot = $PSScriptRoot }
 
 if ($Variant -eq 'Both') {
     & $PSCommandPath -Variant Standard -SkipBuild:$SkipBuild
-    & $PSCommandPath -Variant NoUpdate -SkipBuild:$SkipBuild
+    if ($SkipBuild) {
+        & $PSCommandPath -Variant NoUpdate -SkipBuild
+    } else {
+        $standardStage = Join-Path $RepoRoot 'target\installer-browser-updates\argus-stage'
+        $standardManifest = Get-Content -LiteralPath (Join-Path $RepoRoot 'target\installer-browser-updates\release\installer-build.json') -Raw | ConvertFrom-Json
+        & $PSCommandPath -Variant NoUpdate -PreparedArgusBundle $standardStage -PreparedArgusSha256 $standardManifest.ArgusSha256
+    }
     return
 }
 
@@ -38,6 +48,8 @@ $variantDirectory = if ($Variant -eq 'NoUpdate') { 'installer-no-update' } else 
 $buildTargetDir = Join-Path $RepoRoot "target\$variantDirectory"
 $buildOutputDir = Join-Path $buildTargetDir 'release'
 $buildManifestPath = Join-Path $buildOutputDir 'installer-build.json'
+$argusStage = Join-Path $buildTargetDir 'argus-stage'
+. (Join-Path $PSScriptRoot 'verify-argus-staging.ps1')
 $binaries = @('mtt-file-manager.exe', 'mtt-search-service.exe')
 . (Join-Path $PSScriptRoot 'build_paths.ps1')
 $buildRoots = @(Get-InstallerBuildRoots $RepoRoot)
@@ -47,7 +59,25 @@ Write-Host "Variant: $Variant" -ForegroundColor Cyan
 
 # ── Step 1: Cargo build ────────────────────────────────────────────────
 if (-not $SkipBuild) {
-    Write-Host "`n[1/3] Building release binary..." -ForegroundColor Yellow
+    Write-Host "`n[1/3] Building and verifying embedded Argus before BD Explorer..." -ForegroundColor Yellow
+    if ($PreparedArgusBundle -or $PreparedArgusSha256) {
+        $sourceBundle = Get-VerifiedArgusBundle $PreparedArgusBundle $PreparedArgusSha256
+        $null = New-Item -ItemType Directory -Path $argusStage -Force
+        foreach ($name in @('Argus.exe','Argus-0.10.1-source.zip','Argus-bundle.json','LICENSE.txt','THIRD-PARTY-NOTICES.txt')) {
+            Copy-Item -LiteralPath (Join-Path $sourceBundle $name) -Destination $argusStage -Force
+        }
+        $argusDigest = $PreparedArgusSha256
+    } else {
+        # PowerShell 7 is required by the upstream source-build stage.
+        $pwsh = (Get-Command pwsh.exe -CommandType Application -ErrorAction Stop).Source
+        & $pwsh -NoProfile -File (Join-Path $PSScriptRoot 'stage-argus.ps1') -OutputDirectory $argusStage
+        if ($LASTEXITCODE) { throw 'Embedded Argus source build failed.' }
+        $argusDigest = (Get-Content -LiteralPath (Join-Path $argusStage 'Argus-bundle.json') -Raw | ConvertFrom-Json).binary_sha256
+    }
+    $argusBundle = Get-VerifiedArgusBundle $argusStage $argusDigest
+    Write-Host "Building BD Explorer with embedded Argus SHA-256 $argusDigest" -ForegroundColor Yellow
+    $oldDigest = $env:BD_EXPLORER_EMBEDDED_ARGUS_SHA256
+    $env:BD_EXPLORER_EMBEDDED_ARGUS_SHA256 = $argusDigest
     Push-Location -LiteralPath $RepoRoot
     try {
         $cargoArguments = @('build', '--release', '--workspace', '--locked', '--target-dir', $buildTargetDir)
@@ -59,6 +89,7 @@ if (-not $SkipBuild) {
         Invoke-InstallerCargo $buildRoots $cargoArguments
     } finally {
         Pop-Location
+        $env:BD_EXPLORER_EMBEDDED_ARGUS_SHA256 = $oldDigest
     }
 } else {
     if (-not (Test-Path -LiteralPath $buildManifestPath -PathType Leaf)) {
@@ -69,6 +100,12 @@ if (-not $SkipBuild) {
     if (-not $manifest.PSObject.Properties['ArgusBundling'] -or -not $manifest.ArgusBundling) {
         throw 'The existing build predates Argus bundling. Run without -SkipBuild first.'
     }
+    if (-not $manifest.PSObject.Properties['ArgusSha256'] -or $manifest.ArgusSha256 -notmatch '^[a-fA-F0-9]{64}$') {
+        throw 'The existing build predates verified embedded Argus. Run without -SkipBuild first.'
+    }
+    $argusDigest = $manifest.ArgusSha256
+    # Never restage a new Argus when reusing a previously compiled BD Explorer.
+    $argusBundle = Get-VerifiedArgusBundle $argusStage $argusDigest
     if (-not $manifest.PSObject.Properties['BuildPathsChecked'] -or
         $manifest.BuildPathsChecked -isnot [bool] -or -not $manifest.BuildPathsChecked) {
         throw 'The existing build predates the build path check. Run without -SkipBuild first.'
@@ -92,7 +129,7 @@ foreach ($binary in $binaries) {
     }
 }
 if (-not $SkipBuild) {
-    @{ Variant = $Variant; Binaries = $hashes; BuildPathsChecked = $true; ArgusBundling = $true } |
+    @{ Variant = $Variant; Binaries = $hashes; BuildPathsChecked = $true; ArgusBundling = $true; ArgusSha256 = $argusDigest } |
         ConvertTo-Json | Set-Content -LiteralPath $buildManifestPath -Encoding UTF8
 }
 
@@ -258,10 +295,8 @@ Or download:     https://jrsoftware.org/isdl.php
 Write-Host "  Using: $isccCandidates" -ForegroundColor DarkGray
 
 $issFile = "$RepoRoot\installer\setup.iss"
-$argusStage = Join-Path $buildTargetDir 'argus-stage'
-& (Join-Path $PSScriptRoot 'stage-argus.ps1') -OutputDirectory $argusStage
-. (Join-Path $PSScriptRoot 'verify-argus-staging.ps1')
-$argusBundle = Get-VerifiedArgusBundle $argusStage
+# Recheck the identical staged source/binary before Inno copies it.
+$argusBundle = Get-VerifiedArgusBundle $argusStage $argusDigest
 $compilerArguments = @("/DBuildOutputDir=$buildOutputDir", "/DArgusBundleDir=$argusBundle")
 if ($Variant -eq 'NoUpdate') { $compilerArguments += '/DNoOnlineUpdates=1' }
 & $isccCandidates @compilerArguments $issFile
