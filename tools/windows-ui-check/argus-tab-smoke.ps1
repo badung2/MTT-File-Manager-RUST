@@ -125,7 +125,7 @@ public static class ArgusDesktopProbe {
         return SendMessageTimeout(hwnd,0,IntPtr.Zero,IntPtr.Zero,2,120,out result)!=IntPtr.Zero;
     }
     public static void ClickMainClose(IntPtr hwnd) { ClickMainClose(hwnd,false); }
-    public static void ClickMainClose(IntPtr hwnd,bool fast) {
+    public static long ClickMainClose(IntPtr hwnd,bool fast) {
         R client; P origin=new P();
         if(!GetClientRect(hwnd,out client) || !ClientToScreen(hwnd,ref origin))
             throw new InvalidOperationException("No MTT client rectangle.");
@@ -134,8 +134,16 @@ public static class ArgusDesktopProbe {
         IntPtr target=At(x,y);
         if(GetAncestor(target,2)!=hwnd || Pid(target)!=Pid(hwnd))
             throw new InvalidOperationException("Refusing to click a close button outside the verified MTT root.");
-        if(fast) Click(x,y,0,30,0);
-        else Click(x,y);
+        if(!fast) { Click(x,y); return 0; }
+        // A real early click still settles the cursor and holds the mouse
+        // long enough for the UI frame to observe it. Report the real release.
+        SetCursorPos(x,y);
+        System.Threading.Thread.Sleep(100);
+        mouse_event(2,0,0,0,UIntPtr.Zero);
+        System.Threading.Thread.Sleep(100);
+        long release=Stopwatch.GetTimestamp();
+        mouse_event(4,0,0,0,UIntPtr.Zero);
+        return release;
     }
     // The exact Argus v0.10.1 tray identity format is pinned by its upstream
     // tray_identity.rs golden test. GUID lookup is independent of tooltip and
@@ -182,6 +190,18 @@ public static class ArgusDesktopProbe {
         SetCursorPos(x,y); System.Threading.Thread.Sleep(before);
         mouse_event(2,0,0,0,UIntPtr.Zero); System.Threading.Thread.Sleep(down);
         mouse_event(4,0,0,0,UIntPtr.Zero); System.Threading.Thread.Sleep(after);
+    }
+    // Match the previously proven desktop input cadence. Egui needs time
+    // to observe the moved pointer and hit target before the button down.
+    // Measure from real mouse release, not the hover/hold setup time.
+    public static long ClickWithReleaseTimestamp(int x,int y) {
+        SetCursorPos(x,y);
+        System.Threading.Thread.Sleep(150);
+        mouse_event(2,0,0,0,UIntPtr.Zero);
+        System.Threading.Thread.Sleep(110);
+        long released=Stopwatch.GetTimestamp();
+        mouse_event(4,0,0,0,UIntPtr.Zero);
+        return released;
     }
     public static void Drag(int x,int y,int end) {
         SetCursorPos(x,y);
@@ -461,14 +481,15 @@ function Find-Name([string]$Name) {
         if ($element -and -not $element.Current.IsOffscreen) { $element }
     } catch { }
 }
-function Click-Client([int]$X,[int]$Y,[switch]$Fast) {
+function Click-Client([int]$X,[int]$Y,[switch]$Fast,[switch]$MeasureRelease) {
     $r=Rect $hwnd
     $sx=$r.L+$X; $sy=$r.T+$Y
     $at=[ArgusDesktopProbe]::At($sx,$sy)
     if ([ArgusDesktopProbe]::GetAncestor($at,2) -ne $hwnd) {
         throw "Refuse to click outside visible MTT at relative $X,$Y"
     }
-    if ($Fast) { [ArgusDesktopProbe]::Click($sx,$sy,0,30,0) }
+    if ($MeasureRelease) { $script:argusClickReleaseTicks=[ArgusDesktopProbe]::ClickWithReleaseTimestamp($sx,$sy) }
+    elseif ($Fast) { [ArgusDesktopProbe]::Click($sx,$sy,0,30,0) }
     else { [ArgusDesktopProbe]::Click($sx,$sy) }
 }
 function Ensure-Foreground {
@@ -485,13 +506,13 @@ function Ensure-Foreground {
         throw 'Verified MTT window did not gain foreground focus'
     }
 }
-function Click-Name([string]$Name,[int]$X=-1,[int]$Y=-1,[switch]$Fast) {
+function Click-Name([string]$Name,[int]$X=-1,[int]$Y=-1,[switch]$Fast,[switch]$MeasureRelease) {
     try {
         $control=Wait-Until { Find-Name $Name } "UI element $Name" 3
     } catch {
         if ($X -ge 0 -and $Y -ge 0) {
             Write-Host "UIA did not expose $Name; using calibrated relative click $X,$Y"
-            Click-Client $X $Y -Fast:$Fast
+            Click-Client $X $Y -Fast:$Fast -MeasureRelease:$MeasureRelease
             return
         }
         throw
@@ -499,7 +520,7 @@ function Click-Name([string]$Name,[int]$X=-1,[int]$Y=-1,[switch]$Fast) {
     $r=$control.Current.BoundingRectangle
     if ($r.Width -lt 2 -or $r.Height -lt 2) { throw "No click bounds for $Name" }
     $frame=Rect $hwnd
-    Click-Client ([int]($r.Left+$r.Width/2-$frame.L)) ([int]($r.Top+$r.Height/2-$frame.T)) -Fast:$Fast
+    Click-Client ([int]($r.Left+$r.Width/2-$frame.L)) ([int]($r.Top+$r.Height/2-$frame.T)) -Fast:$Fast -MeasureRelease:$MeasureRelease
 }
 function Probe-Child {
     $r=Rect $hwnd
@@ -513,8 +534,10 @@ function Open-Argus {
     Click-Name 'New tab' 418 18
     Start-Sleep -Milliseconds 700
     Capture '01-plus-menu'
-    $script:argusClickWatch=[Diagnostics.Stopwatch]::StartNew()
-    Click-Name 'Task Manager' 460 70 -Fast
+    # Require the actual menu element, not a fixed coordinate that may
+    # change with the number of Explorer tabs. A single human-like click
+    # must consume the popup and open the tab.
+    Click-Name 'Task Manager' -MeasureRelease
 }
 if ($Mode -eq 'installed') {
     if (-not $BaselineCandidate) { throw 'Installed resource comparison requires the exact unbundled release executable.' }
@@ -638,9 +661,24 @@ try {
         [Windows.Forms.SendKeys]::SendWait('{ENTER}')
         Write-Host 'PASS actual native picker accepted the explicitly supplied Argus path'
     }
-    $child=Wait-Until { Probe-Child } 'Argus is visible and parented under MTT' 25
+    try {
+        $child=Wait-Until { Probe-Child } 'Argus is visible and parented under MTT' 25
+        $clickMs=[Math]::Round(([Diagnostics.Stopwatch]::GetTimestamp()-$argusClickReleaseTicks)*1000.0/[Diagnostics.Stopwatch]::Frequency,1)
+    } catch {
+        if ($Mode -eq 'installed') {
+            if (Find-Name 'Close Task Manager') {
+                Write-Host 'Task manager tab was created; embedded visibility or pointer hit test failed.'
+            } else {
+                Write-Host 'Single physical menu click did not create a task manager tab.'
+            }
+        }
+        throw
+    }
+    if ($Mode -eq 'installed') {
+        $null=Wait-Until { Find-Name 'Close Task Manager' } 'single click opened actual task manager tab' 5
+        Write-Host 'PASS single physical menu click opened task manager tab.'
+    }
     Write-Host "PASS real Argus HWND ancestry and owner; child DPI $([ArgusDesktopProbe]::GetDpiForWindow($child))"
-    $clickMs=$argusClickWatch.ElapsedMilliseconds
     Capture '02-mtt-first-argus'
     $argusId=[ArgusDesktopProbe]::Pid($child)
     if ($Mode -eq 'installed') {
@@ -649,7 +687,7 @@ try {
         if ([ArgusDesktopProbe]::FindPicker([uint32]$app.Id) -ne [IntPtr]::Zero) { throw 'Installed MTT opened a file picker.' }
         $telemetry.timings_ms.argus_tab_selected_visible=$clickMs
         Write-Telemetry
-        Write-Host "Menu select to embedded child visible: $clickMs ms"
+        Write-Host "Mouse release on Task Manager menu to observed embedded child visible: $clickMs ms (includes UIA/poll granularity)"
         $bounds=(Find-Name 'Close Task Manager').Current.BoundingRectangle
         $position=Rect $hwnd
         if (-not $bounds -or $bounds.Right -gt ($position.L+126*[ArgusDesktopProbe]::GetDpiForWindow($hwnd)/96+3) -or
@@ -771,13 +809,12 @@ try {
         # A second near-deadline close exercises the pending-spawn boundary.
         # Neither assumes the worker was actually in CreateProcess when clicked.
         foreach ($extraDelay in @(0,400)) {
-            $earlyLaunch=[Diagnostics.Stopwatch]::StartNew()
             $app=Start-Process -FilePath $Candidate -ArgumentList @('--open-folder',('"' + $fixture.FullName + '"')) -WorkingDirectory (Split-Path $Candidate) -PassThru
             $hwnd=Wait-Until {
                 $h=[ArgusDesktopProbe]::FindMtt([uint32]$app.Id)
                 if ($h -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::Responds($h)) { $h }
             } 'early-close MTT visible and responsive' 55
-            $earlyVisibleMs=$earlyLaunch.ElapsedMilliseconds
+            $earlyVisibleTicks=[Diagnostics.Stopwatch]::GetTimestamp()
             if ([ArgusDesktopProbe]::GetForegroundWindow() -ne $hwnd) {
                 [ArgusDesktopProbe]::SetForegroundWindow($hwnd) | Out-Null
             }
@@ -788,8 +825,8 @@ try {
             $rootPid=$app.Id
             $beforeX=@([MttOwnedMetrics]::Capture([uint32]$rootPid) | Where-Object { $_.Name -eq 'argus.exe' })
             $earlyTrayGuids=@($beforeX | ForEach-Object { Get-OwnedArgusGuid $_.Pid })
-            $earlyClickMs=$earlyLaunch.ElapsedMilliseconds
-            [ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
+            $earlyReleaseTicks=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
+            $earlyClickMs=[Math]::Round(($earlyReleaseTicks-$earlyVisibleTicks)*1000.0/[Diagnostics.Stopwatch]::Frequency,1)
             if (-not $app.WaitForExit(12000)) { throw 'Early actual main-window X did not exit MTT.' }
             Start-Sleep -Milliseconds 1000
             $remaining=@(Get-CimInstance Win32_Process -Filter "Name='argus.exe' AND ParentProcessId=$rootPid")
@@ -800,7 +837,7 @@ try {
             }
             $telemetry.close_proof+= [ordered]@{
                 path=if($extraDelay -eq 0){'actual-main-X-immediate'}else{'actual-main-X-near-prewarm-deadline'}
-                visibleToClick_ms=($earlyClickMs-$earlyVisibleMs)
+                visibleToMouseRelease_ms=$earlyClickMs
                 requestedExtraDelay_ms=$extraDelay
                 observedArgusChildrenBeforeX=$beforeX.Count
                 remainingOwnedArgusProcesses=$remaining.Count

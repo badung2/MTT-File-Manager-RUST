@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory=$true)][string]$Installer,
     [Parameter(Mandatory=$true)][string]$ReleaseDirectory,
-    [Parameter(Mandatory=$true)][switch]$DisposableCi
+    [Parameter(Mandatory=$true)][switch]$DisposableCi,
+    [switch]$LifecycleOnly
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -61,6 +62,7 @@ function Assert-Installed {
         $s[0].StartName -ne 'LocalSystem' -or $s[0].PathName -ne ('"' + (Join-Path $install 'mtt-search-service.exe') + '"')) {
         throw 'Expected protected LocalSystem automatic search service is not running.'
     }
+    if ($s[0].DisplayName -ne 'BD Explorer Search Indexer') { throw 'Installed search service display label does not show BD Explorer.' }
     foreach ($name in @('mtt-file-manager.exe','mtt-search-service.exe','pdfium.dll')) {
         if ((Get-FileHash (Join-Path $install $name)).Hash -ne (Get-FileHash (Join-Path $release $name)).Hash) {
             throw "Installed binary does not match verified build: $name"
@@ -180,8 +182,12 @@ public static class MttElevationProbe {
     & (Join-Path $PSScriptRoot 'search-installed-ui.ps1') -AppId $app.Id -SearchName $testName -ExpectedFolder $target -ExpectElevated
     $null = $app.CloseMainWindow()
     if (-not $app.WaitForExit(12000)) { $app.Kill(); $app.WaitForExit() }
-    $argusProof = Join-Path $PSScriptRoot '../../tools/windows-ui-check/argus-tab-smoke.ps1'
-    & $argusProof -Candidate $appArgs.FilePath -Mode installed -BaselineCandidate (Join-Path $release 'mtt-file-manager.exe')
+    if (-not $LifecycleOnly) {
+        $argusProof = Join-Path $PSScriptRoot '../../tools/windows-ui-check/argus-tab-smoke.ps1'
+        & $argusProof -Candidate $appArgs.FilePath -Mode installed -BaselineCandidate (Join-Path $release 'mtt-file-manager.exe')
+    } else {
+        Write-Host 'Installer lifecycle only; run argus-installed-only.ps1 separately on a fresh disposable runner for installed Argus desktop proof.'
+    }
     $userState = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MTT-File-Manager/state/app_state.db'
     # Verify a standard-user token cannot modify the elevated application's
     # installation directory, without changing process or filesystem policy.
