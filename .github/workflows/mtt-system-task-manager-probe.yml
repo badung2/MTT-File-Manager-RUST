@@ -1,0 +1,21 @@
+name: MTT system Task Manager failure probe
+on:
+  push:
+    branches: ['magi/20261231-taskmgr-toggle']
+    paths:
+      - '.github/workflows/mtt-system-task-manager-probe.yml'
+      - '.github/probes/mtt-system-task-manager-probe.ps1'
+permissions:
+  contents: read
+jobs:
+  missing-launcher:
+    if: github.repository == 'badung2/MTT-File-Manager-RUST'
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Probe native recovery with an unavailable launcher
+        shell: powershell
+        run: ./.github/probes/mtt-system-task-manager-probe.ps1
