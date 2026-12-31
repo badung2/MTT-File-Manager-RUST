@@ -1,0 +1,47 @@
+name: Complete remaining Windows workspace test targets
+on:
+  push:
+    branches: [magi/20261231-targeted-workspace-rest]
+permissions:
+  contents: read
+jobs:
+  remaining:
+    name: Search service, protocol, and thumbnail crate tests
+    runs-on: windows-2025
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 7414995ffdebdfe05a1c4a69bec0ed5eaacb3473
+          persist-credentials: false
+      - name: Verify the same candidate and Windows Rust toolchain
+        run: |
+          if ((git rev-parse HEAD) -ne '7414995ffdebdfe05a1c4a69bec0ed5eaacb3473') { throw 'Candidate SHA mismatch' }
+          rustup toolchain install 1.99.0-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          rustup run 1.99.0-x86_64-pc-windows-msvc rustc -Vv
+          "CARGO_ENCODED_RUSTFLAGS=-Lnative=$env:GITHUB_WORKSPACE" >> $env:GITHUB_ENV
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC toolchain was not found' }
+          $devcmd = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          $command = 'call "{0}" -no_logo -arch=x64 -host_arch=x64 && set' -f $devcmd
+          $vars = & cmd.exe /c $command
+          if ($LASTEXITCODE) { throw 'VsDevCmd failed' }
+          $vars | Where-Object { $_ -match '^(LIB|INCLUDE)=' } | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          if (-not ($vars -match '^LIB=') -or -not ($vars -match '^INCLUDE=')) { throw 'MSVC environment is incomplete' }
+      - name: Run remaining crate tests, preserving all failure outcomes
+        run: |
+          $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+          $testTemp = (New-Item -ItemType Directory -Path (Join-Path $localAppData 'MTT-CI-Test-Temp') -Force).FullName
+          $env:TEMP = $testTemp
+          $env:TMP = $testTemp
+          cargo +1.99.0-x86_64-pc-windows-msvc test --locked --no-fail-fast -p mtt-search-service -p mtt-search-protocol -p mtt-mpv-thumbnail
+          if ($LASTEXITCODE) { throw 'One or more remaining test targets failed' }
