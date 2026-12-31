@@ -352,7 +352,7 @@ begin
     RegWriteStringValue(HKLM, 'SOFTWARE\MTT-File-Manager', 'InstallGeneration',
       GetDateTimeString('yyyy-mm-dd hh:nn:ss.zzz', '-', ':'));
     // The same installed, elevated application reads this user's saved choice.
-    // A missing choice defaults ON; an explicit OFF is never overwritten.
+    // Missing defaults ON; a stored OFF (including legacy defaults) is never overwritten.
     if not ResidentStartupMaintenance('--sync-resident-startup') then
       SuppressibleMsgBox(CustomMessage('ResidentStartupRegistrationError'), mbInformation, MB_OK, IDOK);
   end;

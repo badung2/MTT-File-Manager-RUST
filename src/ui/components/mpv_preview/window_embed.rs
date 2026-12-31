@@ -279,6 +279,13 @@ impl VideoSurface {
                 {
                     return;
                 }
+                if visible {
+                    if let Some(owner) = self.main_hwnd {
+                        // A new native video child bypasses the root visual.
+                        // Never expose it during a partially opaque opening.
+                        crate::infrastructure::windows::opening_motion::finish(owner);
+                    }
+                }
                 unsafe {
                     let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
                     if visible {

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-const CONTEXT: usize = 5;
+const MAX_PREVIEW_LINES: usize = 30;
 const LINE_CHARS: usize = 200;
 const STALL: Duration = Duration::from_secs(30);
 
@@ -36,22 +36,39 @@ impl SourcePreview {
         let lower = text.to_lowercase();
         let first = lower.find(query)?;
         let match_line = lower[..first].bytes().filter(|&byte| byte == b'\n').count() + 1;
-        let matching_lines = lower.lines().filter(|line| line.contains(query)).count().max(1);
-        let lines = text
-            .lines()
-            .enumerate()
-            .skip(match_line.saturating_sub(CONTEXT + 1))
-            .take(match_line.min(CONTEXT + 1) + CONTEXT)
-            .map(|(index, line)| preview_line(index + 1, line, query))
+        let (line_count, matching_lines) = lower.lines().fold((0, 0), |(total, matches), line| {
+            (total + 1, matches + usize::from(line.contains(query)))
+        });
+        let count = line_count.min(MAX_PREVIEW_LINES);
+        let start = context_start(line_count, match_line.saturating_sub(1), count);
+        let lines = text.lines().zip(lower.lines()).enumerate()
+            .skip(start)
+            .take(count)
+            .map(|(index, (line, lower_line))| preview_line(index + 1, line, lower_line, query))
             .collect();
-        Some(Self { match_line, matching_lines, lines })
+        Some(Self { match_line, matching_lines: matching_lines.max(1), lines })
     }
+
+    /// Smaller windows keep the first match visible, with context filled
+    /// around it from the same already-decoded, versioned snapshot.
+    pub(crate) fn lines_for_display(&self, limit: usize) -> &[PreviewLine] {
+        let count = self.lines.len().min(limit);
+        let matched = self.lines.first().map_or(0, |line| {
+            self.match_line.saturating_sub(line.number)
+        });
+        let start = context_start(self.lines.len(), matched, count);
+        &self.lines[start..start + count]
+    }
+}
+
+fn context_start(total: usize, matched: usize, count: usize) -> usize {
+    matched.saturating_sub(count.saturating_sub(1) / 2)
+        .min(total.saturating_sub(count))
 }
 
 /// Convert lowercase matches back to original UTF-8 offsets. Clip long lines
 /// around the first hit rather than hiding it beyond the edge of the preview.
-fn preview_line(number: usize, line: &str, query: &str) -> PreviewLine {
-    let lower = line.to_lowercase();
+fn preview_line(number: usize, line: &str, lower: &str, query: &str) -> PreviewLine {
     let mut matches = lower.match_indices(query).peekable();
     let mut ranges = Vec::new();
     if matches.peek().is_some() {
@@ -226,11 +243,32 @@ mod tests {
         let preview = SourcePreview::from_text(&text, "select").unwrap();
         assert_eq!(preview.match_line, 7);
         assert_eq!(preview.matching_lines, 2);
-        assert_eq!(preview.lines.first().unwrap().number, 2);
-        assert_eq!(preview.lines.last().unwrap().number, 12);
-        let line = &preview.lines[5];
+        assert_eq!(preview.lines.first().unwrap().number, 1);
+        assert_eq!(preview.lines.last().unwrap().number, 20);
+        let line = &preview.lines[6];
         assert_eq!(line.highlights.iter().map(|range| &line.text[range.clone()]).collect::<Vec<_>>(), ["Select", "SELECT"]);
         assert!(SourcePreview::from_text(&text, "not here").is_none());
+    }
+
+    #[test]
+    fn thirty_lines_refill_at_both_file_boundaries_and_clamp_around_match() {
+        for (hit, first, last) in [(1, 1, 30), (25, 11, 40), (60, 31, 60)] {
+            let text = (1..=60).map(|i| {
+                if i == hit { "needle".to_owned() } else { format!("line {i}") }
+            }).collect::<Vec<_>>().join("\r\n");
+            let preview = SourcePreview::from_text(&text, "needle").unwrap();
+            assert_eq!(preview.match_line, hit);
+            assert_eq!(preview.lines.len(), 30);
+            assert_eq!(preview.lines.first().unwrap().number, first);
+            assert_eq!(preview.lines.last().unwrap().number, last);
+            for limit in [1, 2, 7, 16, 30, 40] {
+                let visible = preview.lines_for_display(limit);
+                assert_eq!(visible.len(), limit.min(30));
+                assert!(visible.iter().any(|line| line.number == hit && !line.highlights.is_empty()));
+                assert!(visible.windows(2).all(|rows| rows[0].number + 1 == rows[1].number));
+            }
+            assert!(preview.lines_for_display(0).is_empty());
+        }
     }
 
     #[test]
@@ -243,6 +281,23 @@ mod tests {
         let repeated = "a".repeat(100_000);
         let repeated = SourcePreview::from_text(&repeated, "a").unwrap();
         assert!(repeated.lines[0].highlights.len() <= LINE_CHARS);
+    }
+
+    #[test]
+    fn preview_is_scoped_to_exact_path_version_and_search_generation() {
+        let path = PathBuf::from("synthetic-search-source.txt");
+        let mut entry = FileEntry::from_path(path.clone(), false);
+        entry.size = 5;
+        entry.modified = 7;
+        entry.created = Some(1);
+        let run = ContentSearchRun::new(11);
+        run.store_preview(&entry, SourcePreview::from_text("needle", "needle").unwrap());
+        let version = FileVersion::from(&entry);
+        assert!(run.preview(&path, version).unwrap().is_some());
+        assert!(run.preview(Path::new("name-only.txt"), version).unwrap().is_none());
+        assert!(ContentSearchRun::new(12).preview(&path, version).unwrap().is_none());
+        entry.size += 1;
+        assert!(run.preview(&path, FileVersion::from(&entry)).unwrap().is_none());
     }
 
     #[test]

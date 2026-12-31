@@ -79,6 +79,17 @@ impl Cell {
         );
     }
 
+    /// Identify icon-only navigation to assistive technology, without a visual popup.
+    pub(super) fn label(&self, text: &str) {
+        self.response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                self.gestures_allowed && self.response.enabled(),
+                text,
+            )
+        });
+    }
+
     pub(super) fn tooltip(&self, text: &str) {
         if self.gestures_allowed {
             crate::ui::video_overlay::hover_text(&self.response, text);

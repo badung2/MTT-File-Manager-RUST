@@ -101,6 +101,18 @@ $nested = $deep.Parent.FullName
 [IO.File]::WriteAllBytes((Join-Path $nested 'binary.bin'), [Text.Encoding]::UTF8.GetBytes('mttproof'))
 [IO.File]::WriteAllBytes((Join-Path $nested 'fake.txt'), [byte[]](0, 1, 2, 3, 109, 116, 116, 112, 114, 111, 111, 102))
 [IO.File]::WriteAllText((Join-Path $fixture.FullName 'other.txt'), 'unrelated')
+# Separate search query: the first and last rows have real 60-line sources,
+# while the intervening filename-only rows have no source preview.
+foreach($i in 0..17){
+    $name=('{0:D2}-BDLONGPREVIEW-source.txt' -f $i)
+    $body=if($i -eq 0 -or $i -eq 17){
+        (@(1..60 | ForEach-Object {
+            if($_ -eq 30){'BDCTX-LINE-30 BDLONGPREVIEW'}
+            else{'BDCTX-LINE-{0:D2}' -f $_}
+        }) -join "`r`n")
+    }else{'unrelated text'}
+    [IO.File]::WriteAllText((Join-Path $deep.FullName $name),$body)
+}
 $rootApp = @(Get-ChildItem -LiteralPath $Candidate -Recurse -Filter 'mtt-file-manager.exe' -File)
 if ($rootApp.Count -ne 1) { throw 'Expected exactly one built MTT app.' }
 $exe = $rootApp[0].FullName
@@ -226,19 +238,22 @@ function Wait-Visible {
     } while ([DateTime]::UtcNow -lt $until)
     throw "Expected visible UI element '$Label'."
 }
-function Move-ToRow([IntPtr]$Handle,[string]$Name) {
+function Move-ToRow([IntPtr]$Handle,[string]$Name,[switch]$Metadata,[switch]$ReturnBounds) {
     if ([LocalSearchCapture]::GetForegroundWindow() -ne $Handle) { throw 'MTT lost focus; refusing pointer move.' }
     $row = Wait-Visible $Handle $Name
     $b = $row.Current.BoundingRectangle
     if ($b.IsEmpty -or $row.Current.IsOffscreen) { throw "Row '$Name' is not visible." }
-    $x = [int]($b.Left + [Math]::Min(70,$b.Width/2))
+    $window=New-Object LocalSearchCapture+Rect
+    if(-not [LocalSearchCapture]::GetWindowRect($Handle,[ref]$window)){throw 'No real app bounds'}
+    $x = if($Metadata){[int]([Math]::Min(($b.Left+$b.Width*0.75),$window.Right-35))}else{[int]($b.Left + [Math]::Min(70,$b.Width/2))}
     $y = [int]($b.Top + $b.Height/2)
     $null = [LocalSearchCapture]::SetCursorPos($x,$y)
     Start-Sleep -Milliseconds 1000
+    if($ReturnBounds){return $b}
 }
 function Assert-NoFilePopup([IntPtr]$Handle) {
     $root = [Windows.Automation.AutomationElement]::FromHandle($Handle)
-    foreach ($label in @('수정한 날짜:','만든 날짜:','2행 · 일치하는 행 1개','3행 · 일치하는 행 1개')) {
+    foreach ($label in @('수정한 날짜:','만든 날짜:','2행 · 일치하는 행 1개','3행 · 일치하는 행 1개','30행 · 일치하는 행 1개')) {
         $element = Find-Element $root $label
         if ($element -and -not $element.Current.IsOffscreen) {
             throw "Unexpected file hover popup: '$label'"
@@ -256,6 +271,28 @@ function Assert-SourceContext([IntPtr]$Handle,[string]$Heading,[string]$Before,[
         }
     }
     Write-Host "Verified actual row hover: $Heading / $Before / $Match / $After"
+}
+function Assert-LongSourcePlacement([IntPtr]$Handle,[string]$RowName,[bool]$Above,$RowBounds) {
+    $heading=Wait-Visible $Handle '30행 · 일치하는 행 1개' 4
+    $root=[Windows.Automation.AutomationElement]::FromHandle($Handle)
+    $lines=@($root.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) |
+        Where-Object { -not $_.Current.IsOffscreen -and -not $_.Current.BoundingRectangle.IsEmpty -and $_.Current.Name -match 'BDCTX-LINE-[0-9]{2}' })
+    $numbers=@($lines | ForEach-Object { [int]([regex]::Match($_.Current.Name,'BDCTX-LINE-([0-9]{2})').Groups[1].Value) } | Sort-Object -Unique)
+    if($numbers.Count -le 11 -or $numbers.Count -gt 30 -or $numbers -notcontains 30){throw "Expected more than the old 11 lines (at most 30) and the real match, got $($numbers -join ',')"}
+    for($i=1;$i -lt $numbers.Count;$i++){if($numbers[$i] -ne $numbers[$i-1]+1){throw 'Actual context lines not consecutive'}}
+    # The popup repeats the filename as its heading, so use the verified row
+    # bounds sampled before hover rather than looking up that ambiguous name.
+    $b=$RowBounds
+    $boxes=@($heading.Current.BoundingRectangle)+@($lines | ForEach-Object {$_.Current.BoundingRectangle})
+    $top=($boxes | Measure-Object Top -Minimum).Minimum
+    $bottom=($boxes | Measure-Object Bottom -Maximum).Maximum
+    $window=New-Object LocalSearchCapture+Rect
+    if(-not [LocalSearchCapture]::GetWindowRect($Handle,[ref]$window)){throw 'No real app bounds'}
+    if($top -lt $window.Top-1 -or $bottom -gt $window.Bottom+1){throw 'Source preview exceeds actual window'}
+    if(($Above -and $bottom -gt $b.Top+1) -or (-not $Above -and $top -lt $b.Bottom-1)){throw 'Source preview covers its hovered row or uses the wrong vertical side'}
+    $proof=[ordered]@{Row=$RowName;Above=$Above;Top=$top;Bottom=$bottom;RowTop=$b.Top;RowBottom=$b.Bottom;LineCount=$numbers.Count;First=$numbers[0];Last=$numbers[-1];Match=30}
+    Write-Host ($proof | ConvertTo-Json -Compress)
+    $proof | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out.FullName "$RowName-preview-geometry.json") -Encoding UTF8
 }
 function Ensure-Foreground([IntPtr]$Handle,[int]$ProcessId) {
     for ($i=0;$i -lt 5;$i++) {
@@ -399,6 +436,27 @@ try {
     Assert-NoFilePopup $hwnd
     Capture-Window $hwnd 'document-name-only-hover-no-popup' -KeepPointer
     Write-Host 'Korean-only CP949 and UTF16 queries returned exactly one unique content match each.'
+
+    Input-Search $hwnd $document 'BDLONGPREVIEW'
+    $null=Wait-Visible $hwnd '18개 항목'
+    Start-Sleep -Milliseconds 750
+    $positions=@(foreach($name in @('00-BDLONGPREVIEW-source.txt','17-BDLONGPREVIEW-source.txt')){
+        $row=Wait-Visible $hwnd $name
+        [pscustomobject]@{Name=$name;Y=$row.Current.BoundingRectangle.Top}
+    }) | Sort-Object Y
+    if($positions[1].Y-$positions[0].Y -lt 250){throw 'Expected long source results on opposite ends of the visible list'}
+    $topName=$positions[0].Name;$bottomName=$positions[1].Name
+    $topBounds=Move-ToRow $hwnd $topName -Metadata -ReturnBounds
+    Assert-LongSourcePlacement $hwnd $topName $false $topBounds
+    Capture-Window $hwnd '30-context-preview-below-metadata-column' -KeepPointer
+    $bottomBounds=Move-ToRow $hwnd $bottomName -Metadata -ReturnBounds
+    Assert-LongSourcePlacement $hwnd $bottomName $true $bottomBounds
+    Capture-Window $hwnd '30-context-preview-above-metadata-column' -KeepPointer
+    Move-ToRow $hwnd '01-BDLONGPREVIEW-source.txt' -Metadata
+    Assert-NoFilePopup $hwnd
+    Capture-Window $hwnd 'mixed-name-only-row-no-preview' -KeepPointer
+    Input-Search $hwnd $document 'mttproof'
+    $null=Wait-Visible $hwnd '4개 항목'
 
     Click-Element $document $hwnd
     $folder = Wait-Visible $hwnd $folderLabel

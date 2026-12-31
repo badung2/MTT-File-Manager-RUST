@@ -140,9 +140,6 @@ pub(super) fn render(
                         font_id,
                         text_color,
                     );
-                    if visible_name != display_name {
-                        response.clone().on_hover_text(display_name);
-                    }
 
                     ui.interact(
                         pin_rect,

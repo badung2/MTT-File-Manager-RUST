@@ -18,6 +18,19 @@ pub(super) const GENERAL: &[Group] = &[
         ],
     ),
     (
+        "settings.group_context_menu",
+        &[
+            (
+                "settings.context_menu_style",
+                &[
+                    "settings.context_menu_style_description",
+                    "settings.context_menu_styled",
+                    "settings.context_menu_windows",
+                ],
+            ),
+        ],
+    ),
+    (
         "settings.group_startup_tabs",
         &[
             (

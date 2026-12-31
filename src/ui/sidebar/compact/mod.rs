@@ -1,6 +1,6 @@
-//! Compact sidebar: a narrow strip with one icon per place, drive and tag,
-//! and the name in a tooltip. Section titles, collapse arrows and folder
-//! trees belong to the full sidebar only.
+//! Compact sidebar: a narrow strip with one icon and an accessible name per
+//! place and drive. Section titles, collapse arrows and folder trees belong
+//! to the full sidebar only.
 
 mod cell;
 mod drives;

@@ -1,0 +1,55 @@
+use crate::app::ImageViewerApp;
+use crate::infrastructure::windows::opening_motion;
+use windows::Win32::Foundation::HWND;
+
+/// A full-window transition must not split the root and its independently
+/// rendered task-manager/preview/properties surface. Existing child paths win.
+pub(crate) fn root_eligible(app: &ImageViewerApp) -> bool {
+    #[cfg(all(windows, feature = "argus-experiment"))]
+    if app.argus_tab.selected || crate::infrastructure::windows::app_instances::has_pending_task_manager() {
+        return false;
+    }
+    app.active_gpu_backend.eq_ignore_ascii_case("dx12")
+        && !app.navigation_state.show_settings_window
+        && app.properties_windows.is_empty()
+        && !app.layout.saved_is_fullscreen
+        && !app.window_effects.effect.active()
+}
+
+pub(crate) fn start_if_allowed(app: &ImageViewerApp, hwnd: HWND) -> bool {
+    root_eligible(app) && opening_motion::start(hwnd)
+}
+
+/// Rapid entry into a separate native surface during the 120 ms effect should
+/// restore full opacity before that surface becomes visible. No normal-frame
+/// enumeration or compositor calls once the short opening effect has ended.
+pub(crate) fn finish_before_independent_surface(app: &ImageViewerApp) {
+    if let Some(hwnd) = app.native_hwnd.filter(|hwnd| opening_motion::active(*hwnd)) {
+        if !root_eligible(app) || opening_motion::independent_surface_visible(hwnd) {
+            opening_motion::finish(hwnd);
+        }
+    }
+}
+
+/// Persist no new settings: just remember the exact eligible native root while
+/// this live session is hidden. The next launch checks current OS preference.
+pub(crate) fn remember_hidden(app: &ImageViewerApp, hwnd: HWND) {
+    opening_motion::remember_hidden(hwnd,
+        root_eligible(app) && !opening_motion::independent_surface_visible(hwnd),
+        app.layout.saved_is_maximized);
+}
+
+/// Arm after ordinary tray-open logic, including its existing maximize request.
+/// Other UI paths skip the effect if a native surface can become visible.
+pub(crate) fn arm_after_open(app: &ImageViewerApp, hwnd: HWND, ctx: &eframe::egui::Context) {
+    if !opening_motion::active(hwnd) { return; }
+    if !root_eligible(app) || opening_motion::independent_surface_visible(hwnd) {
+        opening_motion::finish(hwnd);
+        return;
+    }
+    if opening_motion::arm_resident(hwnd) {
+        // One existing egui repaint deadline is only a fail-open, not a fade
+        // loop. Native DirectComposition animates independently after Present.
+        ctx.request_repaint_after(opening_motion::MAX_PREARM);
+    }
+}

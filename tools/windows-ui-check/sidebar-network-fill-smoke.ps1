@@ -80,14 +80,17 @@ public static class SidebarFillProbe {
         if(!SetWindowPos(hwnd,IntPtr.Zero,30,20,960,height,0x0014))throw new InvalidOperationException("Native window resize failed");
         Thread.Sleep(900);Focus(hwnd);
     }
-    // Drive hover tooltips occlude the actual selected row and child icons.
-    // After physical input, move the pointer into the main pane instead of
-    // leaving it on the drive row. This dismisses the real tooltip.
+    // Keep geometry screenshots neutral after physical pointer input.
     public static void Park(IntPtr hwnd) {
         Rect r=Client(hwnd);int x=r.Right-35,y=r.Bottom-48;
         if(GetForegroundWindow()!=hwnd || !OwnPoint(hwnd,x,y))
             throw new InvalidOperationException("Unsafe/obscured pointer parking point");
         SetCursorPos(x,y);Thread.Sleep(350);
+    }
+    public static void Hover(IntPtr hwnd,int x,int y) {
+        Rect r=Client(hwnd);x+=r.Left;y+=r.Top;
+        if(GetForegroundWindow()!=hwnd || !OwnPoint(hwnd,x,y))throw new InvalidOperationException("Unsafe/obscured hover point");
+        SetCursorPos(x,y);
     }
     public static void Click(IntPtr hwnd,int x,int y) {
         Rect r=Client(hwnd);x+=r.Left;y+=r.Top;
@@ -114,6 +117,43 @@ public static class SidebarFillProbe {
     // remain between and around the letters (observed minimum 43 on CI).
     static bool Blue(Color c) {return Math.Abs(c.R-40)<=3 && Math.Abs(c.G-60)<=3 && Math.Abs(c.B-90)<=3;}
     static bool Yellow(Color c) {return c.R>=175 && c.G>=105 && c.B<=145 && c.R-c.B>=45 && c.G-c.B>=25;}
+    public static int[] DetailsInsets(Bitmap bmp,int sidebarWidth,int rowTop,int rowBottom){
+        int line=-1,best=0,icon=-1,header=-1;
+        int bottom=Math.Min(bmp.Height,rowTop+100);
+        for(int x=sidebarWidth-8;x<=sidebarWidth+8;x++){
+            int hits=0;
+            for(int y=rowTop;y<bottom;y++){
+                Color c=bmp.GetPixel(x,y);
+                if(c.R==c.G && c.G==c.B && c.R>=bmp.GetPixel(x-1,y).R+8 &&
+                    c.R>=bmp.GetPixel(x+1,y).R+8)hits++;
+            }
+            if(hits>best){best=hits;line=x;}
+        }
+        if(line<0 || best<(bottom-rowTop)*0.75) return new int[]{-1,-1,-1};
+        for(int x=line+1;x<=line+46;x++){
+            int ih=0,hh=0;
+            for(int y=rowTop;y<rowBottom;y++)if(Yellow(bmp.GetPixel(x,y)))ih++;
+            for(int y=rowTop-27;y<rowTop-4;y++){
+                Color c=bmp.GetPixel(x,y);
+                if(Math.Max(c.R,Math.Max(c.G,c.B))>=110)hh++;
+            }
+            if(icon<0 && ih>=4)icon=x-line;
+            if(header<0 && hh>=2)header=x-line;
+        }
+        return new int[]{line,icon,header};
+    }
+    public static int HoverDifferences(Bitmap before,Bitmap hover,int rowCenter){
+        if(before.Size!=hover.Size)throw new ArgumentException("Hover frames have different client sizes");
+        int changed=0;
+        for(int y=Math.Max(125,rowCenter-190);y<Math.Min(before.Height-22,rowCenter+210);y++){
+            if(Math.Abs(y-rowCenter)<=18)continue; // Allow the row's own highlight.
+            for(int x=40;x<Math.Min(before.Width,600);x++){
+                Color a=before.GetPixel(x,y),b=hover.GetPixel(x,y);
+                if(Math.Abs(a.R-b.R)>12 || Math.Abs(a.G-b.G)>12 || Math.Abs(a.B-b.B)>12)changed++;
+            }
+        }
+        return changed;
+    }
     public static Band[] Bands(Bitmap bmp,bool selected,int y0,int y1) {
         int minX=selected?180:32, maxX=selected?288:77;
         int needed=selected?32:5;
@@ -155,7 +195,8 @@ $proof=[ordered]@{
     LegacyDrivesHeight=240; SidebarWidth=300; Mode='independent/no visible Tags'
     DriveTypes=[ordered]@{}; Observations=[Collections.Generic.List[object]]::new()
     Collapsed=$false; Expanded=$false; LastChildNavigation=$false; SecondDriveNavigation=$false
-    BaselineClipping=$false; Error=$null; Cleanup=[ordered]@{}
+    BaselineClipping=$false; DetailsInsets=$null; SidebarHoverChangedPixels=$null
+    Error=$null; Cleanup=[ordered]@{}
 }
 $fixture=New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('BDLayout-'+[guid]::NewGuid().ToString('N')))
 $fixtureY=New-Item -ItemType Directory -Path (Join-Path $fixture.FullName 'SFTP')
@@ -204,6 +245,36 @@ function Save-Shot([string]$name) {
     $bmp=[SidebarFillProbe]::Capture($hwnd)
     try{$bmp.Save((Join-Path $out.FullName "$name.png"),[Drawing.Imaging.ImageFormat]::Png)}
     finally{$bmp.Dispose()}
+}
+function Assert-ListAndHover([int]$rowCenter) {
+    $row=Wait-File 'BDLayout-00'
+    $r=[SidebarFillProbe]::Client($hwnd)
+    $bounds=$row.Current.BoundingRectangle
+    $before=[SidebarFillProbe]::Capture($hwnd);$hover=$null
+    try {
+        $inset=[SidebarFillProbe]::DetailsInsets($before,300,[int]($bounds.Top-$r.Top),[int]($bounds.Bottom-$r.Top))
+        $proof.DetailsInsets=[ordered]@{Dpi=96;DividerX=$inset[0];FolderIcon=$inset[1];NameHeader=$inset[2];ReferenceFolderIcon=20;ReferenceNameHeader=32}
+        Write-Host ($proof.DetailsInsets | ConvertTo-Json -Compress)
+        # Measured native Explorer reference image: x596/x608 vs divider x576.
+        # Raster edge tolerance covers English Name versus the Korean reference.
+        if($inset[0] -lt 0 -or [Math]::Abs($inset[1]-20) -gt 1 -or [Math]::Abs($inset[2]-32) -gt 2){
+            throw 'Actual Details folder icon or Name header does not match the Explorer gutter.'
+        }
+
+        # Wait well beyond the former 0.3s drive-card delay, on the same real selected row.
+        [SidebarFillProbe]::Hover($hwnd,100,$rowCenter)
+        Start-Sleep -Milliseconds 1350
+        $hover=[SidebarFillProbe]::Capture($hwnd)
+        $hover.Save((Join-Path $out.FullName '01-parked-pointer-vs-drive-hover.png'),[Drawing.Imaging.ImageFormat]::Png)
+        $changed=[SidebarFillProbe]::HoverDifferences($before,$hover,$rowCenter)
+        $proof.SidebarHoverChangedPixels=$changed
+        Write-Host "Actual held drive hover outside-row changed pixels: $changed"
+        if($changed -gt 500){throw 'A visible overlay appeared outside the hovered sidebar drive row.'}
+    } finally {
+        $before.Dispose()
+        if($hover){$hover.Dispose()}
+        [SidebarFillProbe]::Park($hwnd)
+    }
 }
 function Drive-Band {
     $bmp=[SidebarFillProbe]::Capture($hwnd)
@@ -308,6 +379,7 @@ with sqlite3.connect(p) as db:
     $null=Wait-Expansion '01-collapsed-two-remote-roots' $false
     $proof.Collapsed=$true
     $drive=Wait-DriveBand
+    if(-not $ExpectClippedBaseline){Assert-ListAndHover ([int]$drive.Center)}
     [SidebarFillProbe]::Click($hwnd,8,[int]$drive.Center)
     $first=Wait-Expansion '02-expanded-tall' $true
     if($ExpectClippedBaseline){

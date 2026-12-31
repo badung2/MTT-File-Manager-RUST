@@ -14,7 +14,8 @@ mod instance_number;
 pub(crate) use instance_number::get as instance_number;
 
 pub const ALLOW_MULTIPLE_INSTANCES_KEY: &str = "allow_multiple_instances";
-/// Retain the existing key so an explicit stored OFF survives an upgrade.
+/// Retain a stored OFF on upgrade. Older MTT profiles also saved OFF as the
+/// default without a user action, so its original intent cannot be inferred.
 pub const ALWAYS_RESIDENT_KEY: &str = "minimize_to_tray";
 
 pub fn always_resident(value: Option<&str>) -> bool {
@@ -35,6 +36,11 @@ pub fn queue_task_manager() {
 #[cfg(all(windows, feature = "argus-experiment"))]
 pub(crate) fn take_pending_task_manager() -> bool {
     TASK_MANAGER_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+#[cfg(all(windows, feature = "argus-experiment"))]
+pub(crate) fn has_pending_task_manager() -> bool {
+    TASK_MANAGER_PENDING.load(std::sync::atomic::Ordering::Acquire)
 }
 
 #[cfg(all(windows, feature = "argus-experiment"))]

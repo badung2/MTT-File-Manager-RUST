@@ -55,9 +55,10 @@ fn draw_header(
             crate::ui::theme::secondary_text_color(ui.ctx())
         };
         let font = FontId::proportional(12.0);
-        let text = truncate_text_for_column(text, *width - 30.0, &font, ui);
+        let name_inset = if mode == Some(SortMode::Name) { 8.0 } else { 0.0 };
+        let text = truncate_text_for_column(text, *width - 30.0 - name_inset, &font, ui);
         ui.painter().text(
-            rect.min + egui::vec2(8.0, 4.0),
+            rect.min + egui::vec2(8.0 + name_inset, 4.0),
             egui::Align2::LEFT_TOP,
             text,
             font,

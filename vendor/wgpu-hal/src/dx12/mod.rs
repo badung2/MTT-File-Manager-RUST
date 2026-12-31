@@ -76,6 +76,8 @@ mod adapter;
 mod command;
 mod conv;
 mod dcomp;
+// Optional host opening transition on its already-existing DirectComposition visual.
+pub use dcomp::{OPENING_PREARM_DURATION, animate_opening_for_window, finish_opening_for_window, opening_animation_active, opening_visual_available, opening_visual_prepared, prepare_opening_for_window};
 mod descriptor;
 mod device;
 mod device_creation;

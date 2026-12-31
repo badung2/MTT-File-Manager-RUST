@@ -150,6 +150,12 @@ pub fn untrack(hwnd: HWND) {
     followers().retain(|f| f.hwnd != key);
 }
 
+/// An independent popup may reappear with its owner even when currently hidden.
+pub(crate) fn has_wanted_surface(owner: HWND) -> bool {
+    let key = owner.0 as isize;
+    followers().iter().any(|f| f.owner == key && f.wants_visible)
+}
+
 fn owned_by(owner: HWND, child: bool) -> Vec<HWND> {
     let key = owner.0 as isize;
     followers()

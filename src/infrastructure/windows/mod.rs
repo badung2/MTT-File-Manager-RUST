@@ -44,6 +44,7 @@ pub mod open_with_default;
 pub mod open_with_icons;
 pub mod outbound_file_drag;
 pub mod owned_handle;
+pub(crate) mod opening_motion;
 pub mod owned_surface;
 pub mod path_availability;
 mod physical_drive_identifier;

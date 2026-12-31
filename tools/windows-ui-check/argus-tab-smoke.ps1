@@ -520,6 +520,7 @@ $telemetry=[ordered]@{
     embedded_chrome_proof=@()
     embedded_search_proof=@()
     embedded_navigation_proof=@()
+    portable_notice_proof=@()
 }
 function Write-Telemetry {
     $telemetry | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $telemetryPath -Encoding UTF8
@@ -790,6 +791,97 @@ function Capture-ArgusNavigation([IntPtr]$Window,[string]$Stage,[bool]$Embedded)
     $telemetry.embedded_navigation_proof+=$entry;Write-Telemetry
     Write-Host ($entry | ConvertTo-Json -Compress)
     if ($provider -and $Embedded -eq $about) { throw 'Actual About navigation visibility violates embedded/standalone mode.' }
+}
+# Positive-control the actual first-run portable notice on the exact same
+# unflagged executable. Use only the fixture's fresh preference file, never a
+# user's profile or a written "seen" preference to suppress the notification.
+function Read-PortableNoticePreference([string]$Path) {
+    $doc=Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    if (-not $doc.values -or -not $doc.values.PSObject.Properties['migrations']) {
+        throw 'Portable notice proof requires a real initialized Argus preference store.'
+    }
+    $entry=$doc.values.PSObject.Properties['portable.noticed']
+    return [pscustomobject]@{present=($null -ne $entry);value=if($null -ne $entry){$entry.Value}else{$null}}
+}
+function Get-ArgusVisibleNames([IntPtr]$Window,[string[]]$Names) {
+    if (-not [ArgusDesktopProbe]::IsWindowVisible($Window)) { throw 'Argus notice observation lost the real visible target.' }
+    $element=[Windows.Automation.AutomationElement]::FromHandle($Window)
+    foreach($name in $Names) {
+        $criterion=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$name)
+        foreach($item in $element.FindAll([Windows.Automation.TreeScope]::Descendants,$criterion)) {
+            if (-not $item.Current.IsOffscreen -and -not $item.Current.BoundingRectangle.IsEmpty) {
+                $name
+                break
+            }
+        }
+    }
+}
+$portableNoticeNames=@('This is the portable version','Download from the website','Download from GitHub')
+function Get-OwnedArgusNoticePreferencePath([uint32]$PidToInspect) {
+    $process=Get-CimInstance Win32_Process -Filter "ProcessId=$PidToInspect"
+    $id=[regex]::Match($process.CommandLine,'--identifier\s+"?(dev\.argus\.taskmanager\.mtt\.([0-9a-fA-F]{32}))')
+    if (-not $id.Success -or -not $process.ExecutablePath -or
+        $process.CommandLine -notmatch '(?:^|\s)--bd-explorer-embedded(?:\s|$)') {
+        throw 'The actual owned Argus did not launch in the explicit embedded mode.'
+    }
+    $directory=Split-Path -Parent $process.ExecutablePath
+    if ((Split-Path -Leaf $directory) -cne ('mtt-argus-'+$id.Groups[2].Value) -or
+        (Get-FileHash -LiteralPath $process.ExecutablePath -Algorithm SHA256).Hash -ne $expectedArgusDigest) {
+        throw 'Owned Argus profile does not match the exact trusted binary and isolated launch directory.'
+    }
+    return Join-Path (Join-Path (Join-Path $directory 'roaming') $id.Groups[1].Value) 'preferences.json'
+}
+function Verify-StandalonePortableNotice([IntPtr]$Window,[string]$PreferencePath) {
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    $null=Wait-Until {
+        if ([ArgusDesktopProbe]::Pid([ArgusDesktopProbe]::GetForegroundWindow()) -ne [ArgusDesktopProbe]::Pid($Window)) {
+            throw 'Standalone Argus lost foreground during its positive notice control.'
+        }
+        $names=@(Get-ArgusVisibleNames $Window $portableNoticeNames)
+        if ($names -contains 'Download from the website' -and $names -contains 'Download from GitHub') { $true }
+    } 'unflagged standalone actual portable notice and both download buttons' 15
+    $null=Wait-Until {
+        if(Test-Path -LiteralPath $PreferencePath) {
+            $state=Read-PortableNoticePreference $PreferencePath
+            if($state.present -and $state.value -eq $true){ $true }
+        }
+    } 'standalone actual portable notice marked by its own profile' 8
+    Capture-ArgusNavigation $Window 'standalone-portable-notice-present' $false
+    $entry=[ordered]@{stage='standalone-portable-notice-present';embedded=$false;names=@(Get-ArgusVisibleNames $Window $portableNoticeNames);notice_preference_present=$true;notice_preference_value=$true;wait_ms=$watch.ElapsedMilliseconds}
+    if ($entry.names -notcontains 'Download from the website' -or $entry.names -notcontains 'Download from GitHub') {
+        throw 'Standalone positive control disappeared before the actual screenshot.'
+    }
+    $telemetry.portable_notice_proof+=$entry;Write-Telemetry
+    Write-Host ($entry | ConvertTo-Json -Compress)
+}
+function Verify-EmbeddedPortableNotice([IntPtr]$Window,[string]$PreferencePath) {
+    Ensure-Foreground
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    $samples=0
+    do {
+        if ([ArgusDesktopProbe]::GetAncestor([ArgusDesktopProbe]::GetForegroundWindow(),2) -ne $hwnd -or
+            [ArgusDesktopProbe]::Pid($Window) -ne $argusId -or
+            -not [ArgusDesktopProbe]::IsWindowVisible($Window)) {
+            throw 'Actual embedded Argus lost visibility, ownership or foreground during the notice observation.'
+        }
+        # Healthy real navigation provider prevents empty UIA from proving an absence.
+        $names=@(Get-ArgusVisibleNames $Window (@('Processes','Settings')+$portableNoticeNames))
+        if ($names -notcontains 'Processes' -or $names -notcontains 'Settings') {
+            throw 'No healthy actual embedded Argus UIA navigation during the portable notice check.'
+        }
+        if (@($names | Where-Object { $_ -in $portableNoticeNames }).Count) {
+            Capture 'embedded-portable-notice-unexpected'
+            throw 'The embedded portable download notice is still visible.'
+        }
+        $state=Read-PortableNoticePreference $PreferencePath
+        if ($state.present) { throw 'Embedded Argus recorded a portable notice preference instead of suppressing the notice.' }
+        $samples++
+        Start-Sleep -Milliseconds 250
+    } while ($watch.ElapsedMilliseconds -lt 6500 -or $samples -lt 6)
+    Capture-ArgusNavigation $Window 'embedded-portable-notice-absent' $true
+    $entry=[ordered]@{stage='embedded-portable-notice-absent';embedded=$true;observed_ms=$watch.ElapsedMilliseconds;samples=$samples;portable_notice_matches=@();notice_preference_present=$false;notice_preference_value=$null}
+    $telemetry.portable_notice_proof+=$entry;Write-Telemetry
+    Write-Host ($entry | ConvertTo-Json -Compress)
 }
 function Verify-EmbeddedSearch([IntPtr]$Child,[string]$Stage,[string]$Query) {
     Ensure-Foreground
@@ -1666,6 +1758,8 @@ with sqlite3.connect(os.environ["MTT_ARGUS_STATE_CHECKPOINT"]) as source:
         $profile=(New-Item -ItemType Directory -Path (Join-Path $env:APPDATA $identifier) -Force).FullName
         $null=New-Item -ItemType Directory -Path $env:LOCALAPPDATA -Force
         Set-Content -LiteralPath (Join-Path $profile 'settings.json') -Encoding Ascii -Value '{"onboarding":999,"seenVersion":"0.10.1","closeToTray":false,"trayVisible":false,"hotkeyEnabled":false,"updateCheck":false,"updateNotify":false}'
+        $standaloneNoticePreference=Join-Path $profile 'preferences.json'
+        if(Test-Path -LiteralPath $standaloneNoticePreference){ throw 'Standalone portable notice control was not freshly initialized.' }
         $start=[Diagnostics.Stopwatch]::StartNew()
         $standalone=Start-Process -FilePath $argus -ArgumentList @('--identifier',$identifier,'--opaque-window') -WorkingDirectory (Split-Path $argus) -PassThru
         $standaloneWindow=Wait-Until { [ArgusDesktopProbe]::VisibleStandaloneArgus([uint32]$standalone.Id) } 'standalone Argus visible main window'
@@ -1682,8 +1776,9 @@ with sqlite3.connect(os.environ["MTT_ARGUS_STATE_CHECKPOINT"]) as source:
         Start-Sleep -Milliseconds 1200
         Capture-ArgusChrome $standaloneWindow 'standalone-positive' $false
         Capture-ArgusNavigation $standaloneWindow 'standalone-about-positive' $false
+        Verify-StandalonePortableNotice $standaloneWindow $standaloneNoticePreference
         Write-Telemetry
-        Write-Host "Baseline fresh-process launch to visible standalone HWND: $($start.ElapsedMilliseconds) ms"
+        Write-Host "Baseline fresh-process launch to visible standalone HWND: $($telemetry.timings_ms.argus_standalone_visible) ms"
     } finally {
         $env:APPDATA=$oldRoaming; $env:LOCALAPPDATA=$oldLocal
         if ($standalone -and -not $standalone.HasExited) {
@@ -1713,6 +1808,17 @@ try {
         if ($spawnAfterVisible -lt 0) { throw 'Argus spawned before the first observed responsive visible MTT window.' }
         $ownedGuid=Get-OwnedArgusGuid $preparedId
         Assert-NoOwnedTray 'initial-hidden' $ownedGuid
+        $embeddedNoticePreference=Get-OwnedArgusNoticePreferencePath $preparedId
+        $initialNoticeState=Wait-Until {
+            # Native placement can create the JSON before the frontend's
+            # asynchronous preference migration is complete.
+            if(Test-Path -LiteralPath $embeddedNoticePreference) {
+                try { Read-PortableNoticePreference $embeddedNoticePreference } catch { }
+            }
+        } 'fresh initialized embedded Argus preference store' 10
+        if ($initialNoticeState.present) {
+            throw 'The actual newly prewarmed Argus already recorded a portable notice.'
+        }
         if ([ArgusDesktopProbe]::IsWindowVisible($prepared)) { throw 'Prewarm unexpectedly showed its UI.' }
         if ([ArgusDesktopProbe]::VisibleStandaloneArgus($preparedId) -ne [IntPtr]::Zero) { throw 'An external Argus desktop window appeared.' }
         if ([ArgusDesktopProbe]::FindPicker([uint32]$app.Id) -ne [IntPtr]::Zero) { throw 'Installed MTT opened a file picker during startup.' }
@@ -1779,6 +1885,7 @@ try {
             throw 'Dragging changed the pinned Argus tab or its embedded child.'
         }
         Write-Host 'Pinned Argus tab stays first and does not reorder.'
+        Verify-EmbeddedPortableNotice $child $embeddedNoticePreference
         Start-Sleep -Seconds 2
         Measure-OwnedIdle 'mtt_argus_tab_open_idle' $app.Id $argusId
     }

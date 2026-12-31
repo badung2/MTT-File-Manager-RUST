@@ -94,6 +94,7 @@ pub fn open_with_dialog(path: &Path, hwnd: HWND) -> Result<()> {
 
 const FIRST_COMMAND: u32 = 1;
 const LAST_COMMAND: u32 = 0x7FFF;
+const APP_COMMAND: u32 = LAST_COMMAND + 1;
 const MENU_SUBCLASS_ID: usize = 2;
 
 /// Commands that require MTT's own selection, clipboard, or folder view.
@@ -133,6 +134,7 @@ pub(crate) enum PopupOutcome {
     /// Command selected but execution failed. Never retry through the fallback menu.
     CommandFailed(Error),
     AppCommand(AppMenuVerb),
+    SupplementalCommand(i32),
 }
 
 struct PopupMenu(HMENU);
@@ -243,6 +245,7 @@ pub(crate) fn show_shell_context_menu(
     target: PopupTarget<'_>,
     screen: POINT,
     allow_rename: bool,
+    supplemental: Option<(i32, &str)>,
     handle_app_verb: impl Fn(AppMenuVerb) -> bool,
 ) -> Result<PopupOutcome> {
     use super::super::{native_menu, shell_transfer::OleScope};
@@ -276,6 +279,20 @@ pub(crate) fn show_shell_context_menu(
             return Err(Error::new(E_FAIL, "Shell produced no context menu items"));
         }
 
+        // Never forward an app-owned command as an offset into the Shell menu.
+        // If appending fails, the original native menu remains usable.
+        let supplemental_id = supplemental.and_then(|(id, label)| {
+            let wide: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
+            AppendMenuW(
+                popup.0,
+                MF_STRING,
+                APP_COMMAND as usize,
+                PCWSTR(wide.as_ptr()),
+            )
+            .ok()
+            .map(|()| id)
+        });
+
         let receiver = menu
             .cast::<IContextMenu3>()
             .map(MenuMessages::V3)
@@ -297,7 +314,16 @@ pub(crate) fn show_shell_context_menu(
         drop(subclass);
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
 
-        if !(FIRST_COMMAND..=LAST_COMMAND).contains(&chosen) || !IsWindow(Some(hwnd)).as_bool() {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return Ok(PopupOutcome::Dismissed);
+        }
+        if chosen == APP_COMMAND {
+            return Ok(supplemental_id.map_or(
+                PopupOutcome::Dismissed,
+                PopupOutcome::SupplementalCommand,
+            ));
+        }
+        if !(FIRST_COMMAND..=LAST_COMMAND).contains(&chosen) {
             return Ok(PopupOutcome::Dismissed);
         }
 

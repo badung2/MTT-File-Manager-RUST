@@ -98,6 +98,7 @@ pub fn handle_startup_sequence(
             if keep_hidden {
                 if let Some(hwnd) = app.native_hwnd {
                     crate::infrastructure::windows::system_tray::hide_window(hwnd);
+                    super::opening_motion::remember_hidden(app, hwnd);
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else {
@@ -490,6 +491,7 @@ pub(crate) fn hide_closing_windows(app: &mut ImageViewerApp) {
         use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
         if let Some(hwnd) = app.native_hwnd {
             unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+            crate::infrastructure::windows::opening_motion::finish(hwnd);
         }
         hide_process_windows(std::process::id());
         #[cfg(feature = "argus-experiment")]

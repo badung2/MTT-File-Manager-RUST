@@ -122,9 +122,16 @@ pub(crate) fn hide_window(hwnd: HWND) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
+    // Keep immediate native close first, then clear any unfinished opening
+    // opacity while hidden. Ordinary native X never waits on a new commit.
+    super::opening_motion::finish(hwnd);
 }
 
 pub(crate) fn show_window(hwnd: HWND) {
+    show_window_inner(hwnd, false);
+}
+
+fn show_window_inner(hwnd: HWND, prepare_opening: bool) {
     // Native user-initiated restore can arrive before the UI's second
     // startup tick. Drop the exact HWND's first-paint show hold before
     // making that requested window visible.
@@ -132,6 +139,9 @@ pub(crate) fn show_window(hwnd: HWND) {
     coordinator::mark_visible();
     // Stop an in-flight background trim before the window pages back in.
     crate::app::state::cancel_pending_working_set_trim_for_native_restore();
+    // Keep native visibility and focus order; do not pre-arm a paged-out
+    // compositor before cancelling the already-existing background trim.
+    if prepare_opening { super::opening_motion::prepare_resident(hwnd); }
     unsafe {
         if windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -143,6 +153,13 @@ pub(crate) fn show_window(hwnd: HWND) {
 }
 
 pub(crate) fn request_open(hwnd: HWND) {
+    show_window_inner(hwnd, true);
+    if !queue_action(TrayAction::Open) { super::opening_motion::finish(hwnd); }
+}
+
+/// A dedicated child/folder request must use its existing immediate path.
+pub(crate) fn request_open_immediate(hwnd: HWND) {
+    super::opening_motion::finish(hwnd);
     show_window(hwnd);
     queue_action(TrayAction::Open);
 }

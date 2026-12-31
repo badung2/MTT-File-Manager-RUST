@@ -26,6 +26,9 @@ pub fn render(app: &mut ImageViewerApp, ctx: &egui::Context, supports_alpha: boo
     if app.properties_windows.is_empty() {
         return;
     }
+    if let Some(hwnd) = app.native_hwnd.filter(|hwnd| crate::infrastructure::windows::opening_motion::active(*hwnd)) {
+        crate::infrastructure::windows::opening_motion::finish(hwnd);
+    }
     let size = clamp_size(app.layout.properties_window_size.unwrap_or(DEFAULT_SIZE));
     let parent = ctx.input(|input| input.viewport().outer_rect);
     for (index, window) in app.properties_windows.windows_mut().enumerate() {

@@ -11,6 +11,13 @@ mod folder_targets;
 pub const EXTRACT_ALL_PENDING_ID: i32 = -203;
 pub const EXTRACT_ALL_PENDING_COMMAND: &str = "extract_all_pending";
 pub const OPEN_IN_MTT_ID: i32 = -87;
+pub(crate) const ORIGINAL_SHELL_MENU_ID: i32 = -98;
+pub(crate) const MENU_STYLE_PREFERENCE: &str = "context_menu_style";
+
+/// New profiles and older profiles without the setting use the styled menu.
+pub(crate) fn prefers_original_windows_menu(value: Option<&str>) -> bool {
+    value == Some("windows")
+}
 
 /// Identifies Windows' generic application-association command, rather than a
 /// third-party command whose label starts with "Open with".
@@ -19,14 +26,14 @@ pub fn is_generic_open_with_command(command: Option<&str>, text: &str) -> bool {
         return command.eq_ignore_ascii_case("openas") || command == "open_with_shell_fallback";
     }
 
-    let text = text
+    let text = text.split('\t').next().unwrap_or_default()
         .trim()
         .trim_end_matches(['.', '\u{2026}'])
         .trim()
         .to_lowercase();
     matches!(
         text.as_str(),
-        "open with" | "abrir com" | "打开方式" | "открыть с помощью"
+        "open with" | "abrir com" | "打开方式" | "открыть с помощью" | "연결 프로그램" | "άνοιγμα με"
     )
 }
 
@@ -371,7 +378,7 @@ impl ContextMenuState {
     }
 
     /// Once per opening: the view now has the complete request, including the pane
-    /// and every path, so it can try the native menu before building the fallback.
+    /// and every path, so it can display the selected menu style.
     pub(crate) fn take_open_request(&mut self) -> bool {
         self.is_open && std::mem::take(&mut self.needs_population)
     }
@@ -513,6 +520,20 @@ mod tests {
     }
 
     #[test]
+    fn menu_style_defaults_to_styled_and_persists_explicit_choices() {
+        use super::{prefers_original_windows_menu, MENU_STYLE_PREFERENCE};
+        let db = crate::infrastructure::app_state_db::AppStateDb::new_in_memory().unwrap();
+        let selected = || prefers_original_windows_menu(db.get_preference(MENU_STYLE_PREFERENCE).as_deref());
+        assert!(!selected());
+        db.set_preference(MENU_STYLE_PREFERENCE, "windows").unwrap();
+        assert!(selected());
+        db.set_preference(MENU_STYLE_PREFERENCE, "styled").unwrap();
+        assert!(!selected());
+        db.set_preference(MENU_STYLE_PREFERENCE, "unexpected").unwrap();
+        assert!(!selected());
+    }
+
+    #[test]
     fn distinguishes_generic_open_with_from_application_commands() {
         assert!(is_generic_open_with_command(
             Some("openas"),
@@ -532,6 +553,8 @@ mod tests {
         assert!(is_generic_open_with_command(None, "打开方式\u{2026}"));
         assert!(is_generic_open_with_command(None, "Открыть с помощью..."));
         assert!(is_generic_open_with_command(None, "открыть с помощью..."));
+        assert!(is_generic_open_with_command(None, "연결 프로그램…"));
+        assert!(is_generic_open_with_command(None, "Άνοιγμα με…"));
         assert!(!is_generic_open_with_command(
             Some("third_party"),
             "Open with..."

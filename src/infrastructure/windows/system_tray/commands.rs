@@ -20,6 +20,7 @@ pub(super) fn activate(from: HWND, to: WindowRef, target: Target) -> bool {
         if !super::queue_action(TrayAction::Activate(target)) {
             return false;
         }
+        super::super::opening_motion::finish(to.hwnd);
         super::show_window(to.hwnd);
         true
     } else {

@@ -68,17 +68,25 @@ pub fn release_startup_cloak_when_painted(app: &mut ImageViewerApp, ctx: &egui::
         return;
     }
 
-    if !set_window_cloaked(cloak.hwnd, false) {
+    // The existing final-size/ready-frame gate remains authoritative. Start a
+    // native DComp visual fade only at this already-due reveal, never while
+    // hidden or by inserting another wait. A deadline fallback stays instant.
+    let hwnd = cloak.hwnd;
+    let ready_frames = cloak.ready_frames;
+    let motion_started = ready_frames >= READY_FRAMES_TO_REVEAL
+        && super::opening_motion::start_if_allowed(app, hwnd);
+    if !set_window_cloaked(hwnd, false) {
         log::warn!("[STARTUP] Failed to uncloak main window");
     }
     log::info!(
         "[STARTUP-TIMELINE] main window uncloaked ready_frames={} cloak_ms={} client={:?} presented={:?} t_ms={}",
-        cloak.ready_frames,
+        ready_frames,
         elapsed.as_millis(),
-        client_size(cloak.hwnd),
+        client_size(hwnd),
         eframe::egui_wgpu::winit::last_root_present_size(),
         crate::app::startup_timeline::elapsed_ms()
     );
+    log::info!("[OPENING] cold compositor_motion={motion_started}");
     app.startup_cloak = None;
 }
 

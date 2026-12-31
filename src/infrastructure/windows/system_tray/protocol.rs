@@ -101,6 +101,7 @@ pub(super) unsafe fn receive(sender: HWND, data: LPARAM) -> Option<bool> {
             }
             // Restore now so hidden eframe windows resume logic immediately.
             if let Some(hwnd) = super::coordinator::local_window() {
+                super::super::opening_motion::finish(hwnd);
                 super::show_window(hwnd);
             }
         }

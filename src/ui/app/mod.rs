@@ -10,6 +10,7 @@ pub mod notifications;
 pub mod panels;
 mod quick_search;
 pub(crate) mod startup_cloak;
+pub(crate) mod opening_motion;
 mod startup_fonts;
 mod view_mode_input;
 

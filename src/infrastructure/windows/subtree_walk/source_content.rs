@@ -311,7 +311,7 @@ mod tests {
         {
             assert!(supported_text_name(Path::new(name)), "{name}");
         }
-        for name in ["a.exe", "a.dll", "a.zip", "a.png", "a.mdf", "a.docx", "a.frx"] {
+        for name in ["a.exe", "a.dll", "a.zip", "a.png", "a.mdf", "a.docx", "a.frx", "hash.body", "a4b0f123456789"] {
             assert!(!supported_text_name(Path::new(name)), "{name}");
         }
     }

@@ -33,6 +33,10 @@ pub fn render_general_settings_section(
             )
         });
 
+    Group::new(&t!("settings.group_context_menu")).show(ui, |card| {
+        card.row(|ui| render_context_menu_style(ui, app));
+    });
+
     let startup_tabs_changed = Group::new(&t!("settings.group_startup_tabs")).show(ui, |card| {
         let startup = card.row(|ui| super::startup_date_settings::render_startup_row(ui, app));
         let prefs = &mut app.tab_preferences;
@@ -122,6 +126,47 @@ pub fn render_general_settings_section(
         minimize_to_tray_changed,
         default_file_manager_action: default_file_manager.folder_action,
         win_e_action: default_file_manager.win_e_action,
+    }
+}
+
+fn render_context_menu_style(ui: &mut egui::Ui, app: &mut ImageViewerApp) {
+    use crate::application::context_menu::{prefers_original_windows_menu, MENU_STYLE_PREFERENCE};
+    // Save independently of session snapshots. Existing windows see the same
+    // selection on their next right-click, without overwriting other preferences.
+    let cache_id = egui::Id::new("context_menu_style_preference");
+    let now = std::time::Instant::now();
+    let cached = ui.ctx().data(|data| data.get_temp::<(std::time::Instant, usize)>(cache_id));
+    let selected = match cached {
+        Some((checked_at, selected)) if now.duration_since(checked_at) < std::time::Duration::from_secs(1) => selected,
+        _ => {
+            let value = app.app_state_db.get_preference(MENU_STYLE_PREFERENCE);
+            let selected = usize::from(prefers_original_windows_menu(value.as_deref()));
+            ui.ctx().data_mut(|data| data.insert_temp(cache_id, (now, selected)));
+            selected
+        }
+    };
+    let styled = t!("settings.context_menu_styled");
+    let windows = t!("settings.context_menu_windows");
+    let choice = SettingRow::new(&t!("settings.context_menu_style"))
+        .icon(SettingsIcon::Mouse)
+        .description(&t!("settings.context_menu_style_description"))
+        .stacked(ui, |ui| settings_ui::choice_list(ui, &[styled.as_ref(), windows.as_ref()], selected));
+    if let Some(index) = choice.filter(|&index| index != selected) {
+        use crate::infrastructure::app_state_db::PreferenceWriteOutcome;
+        let persisted = app.app_state_db.is_on_primary_path()
+            && matches!(
+                app.app_state_db.try_set_preference(
+                    MENU_STYLE_PREFERENCE,
+                    if index == 1 { "windows" } else { "styled" },
+                ),
+                PreferenceWriteOutcome::Persisted
+            );
+        if persisted {
+            ui.ctx().data_mut(|data| data.insert_temp(cache_id, (now, index)));
+            ui.ctx().request_repaint();
+        } else {
+            app.notifications.error(t!("settings.context_menu_style_save_failed").to_string());
+        }
     }
 }
 

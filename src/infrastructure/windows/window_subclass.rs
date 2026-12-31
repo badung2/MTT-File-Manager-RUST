@@ -315,6 +315,7 @@ extern "system" fn borderless_subclass_proc(
     _dw_ref_data: usize,
 ) -> LRESULT {
     if msg == WM_NCDESTROY {
+        super::opening_motion::forget(hwnd);
         live_resize::reset();
         track_resize_edges(false);
         crate::infrastructure::windows::recycle_bin::unregister_change_notifications();
@@ -365,8 +366,16 @@ extern "system" fn borderless_subclass_proc(
     }
 
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_TIMER
+        && wparam.0 == super::opening_motion::TIMEOUT_TIMER_ID
+    {
+        super::opening_motion::handle_timeout(hwnd);
+        return LRESULT(0);
+    }
+
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_TIMER
         && wparam.0 == super::system_tray::coordinator::TIMER_ID
     {
+        super::opening_motion::expire(hwnd);
         super::system_tray::coordinator::tick(hwnd);
         return LRESULT(0);
     }
@@ -409,8 +418,13 @@ extern "system" fn borderless_subclass_proc(
     #[cfg(all(windows, feature = "argus-experiment"))]
     if msg == super::app_instances::TASK_MANAGER_MESSAGE {
         super::app_instances::queue_task_manager();
-        super::system_tray::request_open(hwnd);
+        super::system_tray::request_open_immediate(hwnd);
         return LRESULT(1);
+    }
+
+    if msg == super::opening_motion::READY_MESSAGE {
+        super::opening_motion::handle_ready(hwnd, wparam.0);
+        return LRESULT(0);
     }
 
     if msg == super::app_instances::RESTORE_MESSAGE {
@@ -467,7 +481,7 @@ extern "system" fn borderless_subclass_proc(
                             // synchronous SendMessage is still in flight:
                             // the input queues are attached at this moment,
                             // so this thread may legally take the foreground.
-                            super::system_tray::request_open(hwnd);
+                            super::system_tray::request_open_immediate(hwnd);
                             return LRESULT(1);
                         }
                     }

@@ -143,3 +143,14 @@ Renderer::supports_rgb_font_atlas() for its actual device before generating
 RGB atlas texels; other backends such as Glow must keep the old grayscale
 rasterizer output. This avoids stale RGB masks on a renderer that cannot
 blend them.
+
+
+# Fresh root presentation notification
+
+The root present-size record also increments a serial at an actual root
+`present` and optionally invokes a host callback on the UI/present thread.
+The callback receives only the serial and pixel size and is used to post a
+native opening-ready notification; it must not render or reconfigure within
+that call. Existing identical-frame skipping, child viewports and default
+presentation remain unchanged. The native compositor animates independently
+of the application's render loop.

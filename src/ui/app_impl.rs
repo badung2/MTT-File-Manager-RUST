@@ -268,6 +268,7 @@ impl eframe::App for ImageViewerApp {
         // The startup sequence needs the HWND to cloak the window before
         // its first geometry change.
         self.ensure_window_handle(frame);
+        if let Some(hwnd) = self.native_hwnd { crate::infrastructure::windows::opening_motion::expire(hwnd); }
         // Startup must advance while the root viewport is still hidden.
         let startup_fonts_ready = app::apply_ready_startup_fonts(self, ctx);
         app::lifecycle::handle_startup_sequence(self, ctx, startup_fonts_ready);
@@ -318,6 +319,7 @@ impl eframe::App for ImageViewerApp {
         if self.window_exit_committed || self.resident_hidden {
             return;
         }
+        app::opening_motion::finish_before_independent_surface(self);
         // Vulkan and Glow explicitly opt out of DWM blending at startup.
         let alpha = frame
             .wgpu_render_state()
@@ -775,6 +777,11 @@ impl eframe::App for ImageViewerApp {
                 let _ = crate::ui::components::copy_progress_panel::render(self, ctx);
                 app::notifications::render_notifications(self, ctx);
             } else {
+                // A native child can become selected after this frame began.
+                // Finish only a still-active opening before exposing it.
+                if let Some(hwnd) = self.native_hwnd.filter(|hwnd| crate::infrastructure::windows::opening_motion::active(*hwnd)) {
+                    crate::infrastructure::windows::opening_motion::finish(hwnd);
+                }
                 self.argus_tab.show(ui, egui::Popup::is_any_open(ctx));
             }
             crate::ui::tab_drag_preview::finish_frame(ctx);
@@ -831,6 +838,7 @@ impl eframe::App for ImageViewerApp {
         self.sync_indexing_settings_status_tracking();
         self.sync_folder_size_availability();
         let settings_overlay = if let Some(input) = settings_input {
+            app::opening_motion::finish_before_independent_surface(self);
             input.restore(ctx);
             let output =
                 settings_window::render_settings_window(ctx, self, settings_close_from_backdrop);

@@ -280,6 +280,12 @@ try {
     Run-Process $exe @('--sync-resident-startup') 25 $true
     $null=Assert-Task $true '04-reenabled'
 
+    # Reinstall with the same persisted ON profile, not a fresh no-key profile.
+    $onHash=(Get-FileHash -LiteralPath $state).Hash
+    Run-Setup $installer '04-upgrade-explicit-on'
+    $null=Assert-Task $true '04-preserved-on-after-upgrade'
+    if ((Get-FileHash -LiteralPath $state).Hash -cne $onHash) { throw 'Installer changed the explicit ON preference database.' }
+
     # Explicitly prove that the same task name alone is not ownership.
     $owned=Assert-Task $true '04-owned-before-collision'
     $folder.DeleteTask($owned.Name,0)
@@ -321,7 +327,7 @@ try {
     if (Test-Path -LiteralPath $exe) { throw 'Uninstaller did not remove executable.' }
     $foreignAfter=Find-Task $foreignName
     if ($null -eq $foreignAfter -or $foreignAfter.Xml -cne $foreignXml) { throw 'Uninstall modified an unrelated same-prefix task.' }
-    Write-Host 'PASS real protected current-user registration, default ON, explicit OFF across upgrade, re-enable, collision safety, portable exclusion, owned uninstall, unrelated task preserved.'
+    Write-Host 'PASS real protected current-user registration, default ON, stored OFF and ON across same-profile upgrade, re-enable, collision safety, portable exclusion, owned uninstall, unrelated task preserved.'
 } finally {
     Remove-ForeignFixture $name
     Remove-ForeignFixture $foreignName

@@ -1,6 +1,9 @@
 //! Host the real Windows Shell popup for physical files and folders.
 
 use crate::app::ImageViewerApp;
+use crate::application::context_menu::{
+    prefers_original_windows_menu, ContextMenuItem, MENU_STYLE_PREFERENCE, ORIGINAL_SHELL_MENU_ID,
+};
 use crate::infrastructure::windows::{
     is_drive_root_path, native_menu::selection_has_single_parent,
     shell_operations::{show_shell_context_menu, AppMenuVerb, PopupOutcome, PopupTarget},
@@ -20,10 +23,19 @@ pub(super) fn prepare(
     app: &mut ImageViewerApp,
     ctx: &egui::Context,
     protects_open_panel: bool,
+    open_original: bool,
 ) -> Disposition {
-    // Cancel stale extractions from the previous menu before starting a native one.
     app.invalidate_context_menu_workers();
-    let outcome = if protects_open_panel { None } else { try_popup(app, ctx) };
+    let target = (!protects_open_panel).then(|| popup_target(app)).flatten();
+    let can_show_original = app.native_hwnd.is_some() && target.is_some();
+    let prefers_original = prefers_original_windows_menu(
+        app.app_state_db.get_preference(MENU_STYLE_PREFERENCE).as_deref(),
+    );
+    let outcome = if open_original || prefers_original {
+        target.and_then(|target| try_popup(app, ctx, target))
+    } else {
+        None
+    };
     let host_command = match outcome {
         Some(PopupOutcome::Dismissed | PopupOutcome::Invoked) => return Disposition::Complete,
         Some(PopupOutcome::CommandFailed(error)) => {
@@ -33,27 +45,61 @@ pub(super) fn prepare(
             return Disposition::Complete;
         }
         Some(PopupOutcome::AppCommand(verb)) => Some(app_command(verb)),
+        Some(PopupOutcome::SupplementalCommand(command)) => Some(command),
+        None if open_original => {
+            app.notifications
+                .warning(t!("context_menu.shell_menu_error").to_string());
+            return Disposition::Complete;
+        }
         None => None,
     };
 
-    // Build the app's menu only for unsupported selections or to dispatch an
-    // app-owned command. In the latter case don't also load native extensions.
+    // The styled menu is responsive while the Shell worker loads extensions.
+    // A command returned from the original menu only needs local dispatch.
     let paths = app.context_menu.target_paths.clone();
     let is_empty_area = app.context_menu.is_empty_area;
     let item_index = app.context_menu.item_index;
     app.populate_fallback_context_menu(ctx, &paths, is_empty_area, item_index, host_command.is_none());
+    if host_command.is_none() && can_show_original {
+        let loading = app.shell_menu_loading;
+        let items = &mut app.context_menu.items;
+        // The full original menu replaces the redundant local-only More submenu.
+        items.retain(|item| !matches!(item.id, -99 | -200));
+        // Keep favorites and the original fallback immediately reachable,
+        // even when there are enough installed extensions to require scrolling.
+        let favorite = items.iter().position(|item| matches!(item.id, -60 | -61))
+            .map(|index| items.remove(index));
+        let mut insert_at = items
+            .iter()
+            .rposition(|item| matches!(item.id, -20 | -21))
+            .map_or(0, |index| index + 1);
+        if let Some(favorite) = favorite {
+            items.insert(insert_at, favorite);
+            insert_at += 1;
+        }
+        items.insert(
+            insert_at,
+            ContextMenuItem::new(ORIGINAL_SHELL_MENU_ID, t!("context_menu.original_windows_menu")),
+        );
+        if loading {
+            let mut placeholder = ContextMenuItem::new(-200, t!("context_menu.loading"))
+                .enabled(false);
+            placeholder.is_loading_placeholder = true;
+            items.insert(insert_at + 1, placeholder);
+        }
+        app.context_menu.partition_items();
+    }
     host_command.map_or(Disposition::UseFallback, Disposition::DispatchAppCommand)
 }
 
-fn try_popup(app: &ImageViewerApp, ctx: &egui::Context) -> Option<PopupOutcome> {
-    let hwnd = app.native_hwnd?;
+fn popup_target(app: &ImageViewerApp) -> Option<PopupTarget<'_>> {
     let state = &app.context_menu;
     let paths = &state.target_paths;
     if state.origin.uses_file_view_location() && app.navigation_state.is_recycle_bin_view {
         return None;
     }
 
-    let target = if state.is_empty_area {
+    if state.is_empty_area {
         let directory = state.operation_directory.as_ref()?;
         if !directory.is_absolute()
             || crate::domain::network_path::unc_server_name(&directory.to_string_lossy()).is_some()
@@ -61,7 +107,7 @@ fn try_popup(app: &ImageViewerApp, ctx: &egui::Context) -> Option<PopupOutcome> 
         {
             return None;
         }
-        PopupTarget::Background(directory)
+        Some(PopupTarget::Background(directory))
     } else {
         if paths.is_empty()
             || !selection_has_single_parent(paths)
@@ -79,19 +125,49 @@ fn try_popup(app: &ImageViewerApp, ctx: &egui::Context) -> Option<PopupOutcome> 
         {
             return None;
         }
-        PopupTarget::Items(paths)
-    };
+        Some(PopupTarget::Items(paths))
+    }
+}
 
+fn try_popup(
+    app: &ImageViewerApp,
+    ctx: &egui::Context,
+    target: PopupTarget<'_>,
+) -> Option<PopupOutcome> {
+    let hwnd = app.native_hwnd?;
+    let state = &app.context_menu;
+    let paths = &state.target_paths;
     let screen = screen_point(hwnd, state.position, ctx.pixels_per_point())?;
     let allow_rename = !state.is_empty_area && paths.len() == 1;
-    match show_shell_context_menu(hwnd, target, screen, allow_rename, |verb| {
-        // Native file Open honors Windows associations, including on multiple
-        // selected files. A single folder should open in this MTT pane.
-        verb != AppMenuVerb::Open || (paths.len() == 1 && state.primary_is_directory == Some(true))
-    }) {
+    // Archive containers may have directory-like metadata in the file list.
+    let favorite = match target {
+        PopupTarget::Items([path])
+            if !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(crate::domain::file_entry::is_archive_extension) =>
+        {
+            app.quick_access_context_item(paths, state.item_index)
+                .map(|item| (item.id, format!("{} (BD Explorer)", item.text)))
+        }
+        _ => None,
+    };
+    match show_shell_context_menu(
+        hwnd,
+        target,
+        screen,
+        allow_rename,
+        favorite.as_ref().map(|(id, label)| (*id, label.as_str())),
+        |verb| {
+            // Native file Open honors Windows associations, including on multiple
+            // selected files. A single folder should open in this MTT pane.
+            verb != AppMenuVerb::Open
+                || (paths.len() == 1 && state.primary_is_directory == Some(true))
+        },
+    ) {
         Ok(outcome) => Some(outcome),
         Err(error) => {
-            log::debug!("[ShellMenu] Native popup unavailable; using BD Explorer menu: {error}");
+            log::debug!("[ShellMenu] Original Windows popup unavailable: {error}");
             None
         }
     }

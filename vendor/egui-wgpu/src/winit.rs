@@ -849,7 +849,7 @@ impl Painter {
 }
 
 pub use crate::frame_skip::{invalidate_presented_frames, set_identical_frame_skip};
-pub use crate::present_record::last_root_present_size;
+pub use crate::present_record::{last_root_present_size, last_root_present_serial, set_root_present_hook};
 
 /// MTT patch: `MTT_WGPU_ROOT_ALPHA=1` restores upstream behavior (an
 /// alpha-composited root swapchain) for A/B measurements.

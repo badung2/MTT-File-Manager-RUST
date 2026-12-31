@@ -2,6 +2,7 @@
 //! Follows .cursorrules: single responsibility, < 300 lines
 
 use crate::infrastructure::windows::bitmap_conversion::hbitmap_to_rgba;
+use std::cell::Cell;
 use std::ffi::CStr;
 use std::os::windows::ffi::OsStrExt;
 
@@ -23,9 +24,18 @@ mod drive_selection;
 mod seven_zip;
 pub(crate) use cold_start::extract as extract_background_context_menu;
 
+const FIRST_SHELL_COMMAND: u32 = 1;
+const LAST_SHELL_COMMAND: u32 = 0x7FFF;
+const FIRST_SNAPSHOT_SUBMENU: u32 = 0x1_0000;
+
+pub(crate) fn is_snapshot_submenu_id(id: i32) -> bool {
+    id >= FIRST_SNAPSHOT_SUBMENU as i32
+}
+
 /// Represents a single item in the shell context menu
 pub struct ShellMenuItem {
-    pub id: u32, // Command ID from QueryContextMenu
+    // Real leaf command ID, or a snapshot-only ID for a submenu parent.
+    pub id: u32,
     pub text: String,
     pub icon_rgba: Option<(Vec<u8>, u32, u32)>,
     pub sub_items: Vec<ShellMenuItem>,
@@ -46,6 +56,7 @@ pub struct ShellMenuContext {
     pub context_menu: IContextMenu,
     /// Keep the root menu handle alive for on-demand submenu loading
     hmenu: HMENU,
+    next_submenu_id: Cell<u32>,
 }
 
 struct PidlCleanupGuard {
@@ -274,7 +285,10 @@ pub(crate) fn extract_context_menu(context_menu: IContextMenu) -> Result<ShellMe
         let hmenu = CreatePopupMenu()?;
         let query_started = std::time::Instant::now();
         if let Err(e) = context_menu
-            .QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_SYNCCASCADEMENU)
+            .QueryContextMenu(
+                hmenu, 0, FIRST_SHELL_COMMAND, LAST_SHELL_COMMAND,
+                CMF_NORMAL | CMF_SYNCCASCADEMENU,
+            )
             .ok()
         {
             let _ = DestroyMenu(hmenu);
@@ -285,9 +299,7 @@ pub(crate) fn extract_context_menu(context_menu: IContextMenu) -> Result<ShellMe
         // We render a snapshot rather than calling TrackPopupMenu. Deliver the
         // root popup initialization before reading it so handlers can materialize
         // commands on the first opening, just as they do for a native popup.
-        if let Ok(ctx2) = context_menu.cast::<IContextMenu2>() {
-            let _ = ctx2.HandleMenuMsg(WM_INITMENUPOPUP, WPARAM(hmenu.0 as usize), LPARAM(0));
-        }
+        initialize_snapshot_popup(&context_menu, hmenu, 0);
 
         let count = GetMenuItemCount(Some(hmenu));
         log::debug!("[ShellMenu] Total menu items: {}", count);
@@ -295,8 +307,11 @@ pub(crate) fn extract_context_menu(context_menu: IContextMenu) -> Result<ShellMe
         let materialize_started = std::time::Instant::now();
         let mut items = Vec::new();
         let mut pending_count = 0;
+        let next_submenu_id = Cell::new(FIRST_SNAPSHOT_SUBMENU);
         for i in 0..count {
-            if let Some(item) = extract_item_info(&context_menu, hmenu, i as u32, false) {
+            if let Some(item) =
+                extract_item_info(&context_menu, hmenu, i as u32, false, &next_submenu_id)
+            {
                 if item.pending_submenu_handle.is_some() {
                     pending_count += 1;
                     log::trace!("[ShellMenu] Item '{}' has PENDING submenu", item.text);
@@ -327,6 +342,7 @@ pub(crate) fn extract_context_menu(context_menu: IContextMenu) -> Result<ShellMe
             items: std::cell::RefCell::new(items),
             context_menu,
             hmenu,
+            next_submenu_id,
         })
     }
 }
@@ -359,11 +375,41 @@ pub(super) unsafe fn get_command_string(context_menu: &IContextMenu, cmd_id: u32
     None
 }
 
+unsafe fn initialize_snapshot_popup(context_menu: &IContextMenu, submenu: HMENU, index: u32) {
+    let wp = WPARAM(submenu.0 as usize);
+    let lp = LPARAM(index as isize);
+    if let Ok(ctx3) = context_menu.cast::<IContextMenu3>() {
+        let mut result = LRESULT(0);
+        if ctx3.HandleMenuMsg2(WM_INITMENUPOPUP, wp, lp, Some(&mut result)).is_ok() {
+            return;
+        }
+    }
+    if let Ok(ctx2) = context_menu.cast::<IContextMenu2>() {
+        let _ = ctx2.HandleMenuMsg(WM_INITMENUPOPUP, wp, lp);
+    }
+}
+
+/// Remove Win32 accelerators, including the explicit CJK suffix "(&N)".
+fn menu_display_text(text: &str) -> String {
+    let (label, shortcut) = text.split_once('\t').map_or((text, None), |(label, key)| (label, Some(key)));
+    let label = match label.rsplit_once("(&") {
+        Some((label, suffix)) if suffix.len() == 2
+            && suffix.as_bytes()[0].is_ascii_alphanumeric() && suffix.ends_with(')') => label.trim_end(),
+        _ => label,
+    };
+    let label = label.replace('&', "");
+    match shortcut {
+        Some(key) => format!("{label}\t{key}"),
+        None => label,
+    }
+}
+
 unsafe fn extract_item_info(
     context_menu: &IContextMenu,
     hmenu: HMENU,
     index: u32,
     recursive: bool,
+    next_submenu_id: &Cell<u32>,
 ) -> Option<ShellMenuItem> {
     let mut info = MENUITEMINFOW {
         cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
@@ -387,6 +433,17 @@ unsafe fn extract_item_info(
 
     let is_separator = (info.fType & MFT_SEPARATOR) != MENU_ITEM_TYPE(0);
     let is_enabled = (info.fState & MFS_DISABLED) == MENU_ITEM_STATE(0);
+    let has_submenu = !info.hSubMenu.0.is_null();
+    let valid_command = (FIRST_SHELL_COMMAND..=LAST_SHELL_COMMAND).contains(&info.wID);
+    // This path draws a snapshot, not the live handler's owner-drawn menu.
+    // The original Win32 popup still exposes such items unchanged.
+    if !is_separator
+        && ((info.fType & MFT_OWNERDRAW) != MENU_ITEM_TYPE(0)
+            || (!valid_command && !has_submenu)
+            || info.cch == 0)
+    {
+        return None;
+    }
 
     let mut text = String::new();
     if !is_separator && info.cch > 0 {
@@ -394,13 +451,17 @@ unsafe fn extract_item_info(
         info.dwTypeData = PWSTR(buffer.as_mut_ptr());
         info.cch += 1;
         let _ = GetMenuItemInfoW(hmenu, index, true, &mut info);
-        text = String::from_utf16_lossy(&buffer)
-            .trim_matches('\0')
-            .replace('&', ""); // Remove keyboard mnemonics for egui
+        text = menu_display_text(String::from_utf16_lossy(&buffer).trim_matches('\0'));
     }
 
     // Get command string (verb) for filtering
-    let command_string = if !is_separator && info.wID >= 1 {
+    if !is_separator && text.trim().is_empty() {
+        return None;
+    }
+
+    // A submenu's raw ID can alias a leaf. Its heading is not an invokable
+    // verb, so recognize known headings by label, never an aliased verb.
+    let command_string = if !is_separator && valid_command && !has_submenu {
         get_command_string(context_menu, info.wID)
     } else {
         None
@@ -466,22 +527,14 @@ unsafe fn extract_item_info(
     if !info.hSubMenu.0.is_null() {
         if recursive {
             // Send WM_INITMENUPOPUP BEFORE checking item count to trigger lazy loading
-            if let Ok(ctx2) = context_menu.cast::<IContextMenu2>() {
-                let _ = ctx2
-                    .HandleMenuMsg(
-                        WM_INITMENUPOPUP,
-                        WPARAM(info.hSubMenu.0 as usize),
-                        LPARAM(index as isize),
-                    )
-                    .ok();
-            }
+            initialize_snapshot_popup(context_menu, info.hSubMenu, index);
 
             let sub_count = GetMenuItemCount(Some(info.hSubMenu));
             if sub_count > 0 {
                 // Submenu has items - extract them recursively (only if permitted)
                 for i in 0..sub_count {
                     if let Some(sub_item) =
-                        extract_item_info(context_menu, info.hSubMenu, i as u32, true)
+                        extract_item_info(context_menu, info.hSubMenu, i as u32, true, next_submenu_id)
                     {
                         sub_items.push(sub_item);
                     }
@@ -495,8 +548,17 @@ unsafe fn extract_item_info(
         }
     }
 
+    // Native submenu headers can share wID (often no command at all).
+    // Give lazy load requests distinct UI-only IDs without remapping real verbs.
+    let id = if has_submenu {
+        let id = next_submenu_id.get();
+        next_submenu_id.set(id.checked_add(1)?);
+        id
+    } else {
+        info.wID
+    };
     Some(ShellMenuItem {
-        id: info.wID,
+        id,
         text,
         icon_rgba,
         sub_items,
@@ -517,21 +579,15 @@ impl ShellMenuContext {
                 let hsubmenu = HMENU(hmenu_ptr as *mut _);
 
                 // Send WM_INITMENUPOPUP to trigger lazy loading
-                if let Ok(ctx2) = self.context_menu.cast::<IContextMenu2>() {
-                    let _ = ctx2
-                        .HandleMenuMsg(
-                            WM_INITMENUPOPUP,
-                            WPARAM(hmenu_ptr as usize),
-                            LPARAM(item.parent_index as isize),
-                        )
-                        .ok();
-                }
+                initialize_snapshot_popup(&self.context_menu, hsubmenu, item.parent_index);
 
                 // Now extract the items
                 let sub_count = GetMenuItemCount(Some(hsubmenu));
                 for i in 0..sub_count {
                     if let Some(sub_item) =
-                        extract_item_info(&self.context_menu, hsubmenu, i as u32, false)
+                        extract_item_info(
+                            &self.context_menu, hsubmenu, i as u32, false, &self.next_submenu_id,
+                        )
                     {
                         item.sub_items.push(sub_item);
                     }
@@ -570,10 +626,12 @@ pub(super) fn invoke_menu_command_with_modifiers(
     working_directory: Option<&std::path::Path>,
     modifiers: u32,
 ) -> Result<()> {
+    if !(FIRST_SHELL_COMMAND..=LAST_SHELL_COMMAND).contains(&command_id) {
+        return Err(Error::new(E_INVALIDARG, "Not a Shell menu command ID"));
+    }
     unsafe {
-        // QueryContextMenu() was called with idCmdFirst = 1.
         // InvokeCommand expects a zero-based offset encoded as MAKEINTRESOURCE.
-        let command_offset = command_id.saturating_sub(1) as usize;
+        let command_offset = (command_id - FIRST_SHELL_COMMAND) as usize;
 
         // Use the real cursor position when available (screen coordinates),
         // because egui menu coordinates are not guaranteed to be absolute screen coords.
@@ -694,6 +752,15 @@ mod tests {
         selection_has_single_parent, ShellMenuItem,
     };
     use std::path::PathBuf;
+
+    #[test]
+    fn cjk_accelerator_suffix_does_not_obscure_real_menu_headings() {
+        assert_eq!(super::menu_display_text("새로 만들기(&W)"), "새로 만들기");
+        assert_eq!(super::menu_display_text("연결 프로그램(&H)"), "연결 프로그램");
+        assert_eq!(super::menu_display_text("Open with Zed"), "Open with Zed");
+        assert_eq!(super::menu_display_text("Print (HWP)"), "Print (HWP)");
+        assert_eq!(super::menu_display_text("Open &with"), "Open with");
+    }
 
     #[test]
     fn folder_with_selection_replaces_only_the_equivalent_shell_action() {

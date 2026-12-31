@@ -12,7 +12,6 @@ use std::collections::HashMap;
 
 pub(crate) mod compact;
 mod drive_rename;
-mod drive_tooltip;
 mod folder_groups;
 pub(crate) mod item_drop;
 #[cfg(test)]
@@ -835,8 +834,6 @@ pub fn render_sidebar_drives(
                     action = Some(SidebarAction::DropItemsTo(disk_path.to_string()));
                 }
             }
-
-            drive_tooltip::show(ui, &response, ctx, disk_path, disk_label);
 
             ui.add_space(1.0);
 

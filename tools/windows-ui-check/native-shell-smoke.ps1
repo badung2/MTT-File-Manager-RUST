@@ -474,6 +474,39 @@ function Record-Menu([IntPtr]$Menu,[string]$Phase) {
     if ($names.Count -eq 0) { throw 'Actual native popup has no readable menu items through Win32 or UIA; see its screenshot.' }
     Write-Host "$Phase real #32768 menu: $($names -join ' | ')"
 }
+function Assert-FavoriteMenu([IntPtr]$Menu,[string]$Expected='') {
+    $names=@(Menu-Items $Menu | ForEach-Object { $_.Current.Name -replace '&','' })
+    $actual=@($names | Where-Object { $_ -match '^(즐겨찾기 추가|즐겨찾기에서 제거) \(BD Explorer\)$' })
+    if ($Expected) {
+        if ($actual.Count -ne 1 -or $actual[0] -cne $Expected) {
+            throw "Expected one exact BD Explorer favorite command '$Expected', got '$($actual -join ' | ')'."
+        }
+    } elseif ($actual.Count -ne 0) {
+        throw "Ineligible target exposed BD Explorer favorite command: $($actual -join ' | ')."
+    }
+}
+function Assert-FavoriteStored([int]$ExpectedCount) {
+    $env:MTT_FAVORITE_PATH=$child.FullName
+    $env:MTT_FAVORITE_COUNT=[string]$ExpectedCount
+    @'
+from pathlib import Path
+import os, sqlite3, time
+target = os.environ["MTT_FAVORITE_PATH"]
+uri = Path(os.environ["MTT_FIXTURE_STATE"]).resolve().as_uri() + "?mode=ro"
+count = int(os.environ["MTT_FAVORITE_COUNT"])
+expected = [(target, "Folder")] * count
+deadline = time.monotonic() + 5
+with sqlite3.connect(uri, uri=True) as db:
+    while True:
+        rows = db.execute("SELECT path, display_name FROM pinned_folders").fetchall()
+        if rows == expected:
+            break
+        assert time.monotonic() < deadline, (rows, target, count)
+        time.sleep(0.1)
+print(f"Persisted exact BD Explorer favorite count: {count}")
+'@ | python '-'
+    if ($LASTEXITCODE) { throw 'Persisted folder favorite did not match the action.' }
+}
 function Menu-Action([IntPtr]$Menu,[string]$Pattern) {
     $item=Menu-Items $Menu | Where-Object { ($_.Current.Name -replace '&','') -match $Pattern -and $_.Current.IsEnabled } | Select-Object -First 1
     if (-not $item) { throw "Native menu lacks enabled command matching '$Pattern'." }
@@ -500,10 +533,24 @@ function Right-Real([IntPtr]$Handle,[int]$x,[int]$y) {
     Start-Sleep -Milliseconds 100
     [LocalSearchCapture]::mouse_event(16,0,0,0,[UIntPtr]::Zero)
 }
+function Click-StyledMenuAction([IntPtr]$Handle,[string]$Name) {
+    if ([LocalSearchCapture]::FindPopup([uint32]$app.Id) -ne [IntPtr]::Zero) {
+        throw "Expected '$Name' in the styled menu before opening the original."
+    }
+    $element=Wait-Visible $Handle $Name
+    $rootBounds=Get-WindowBounds $Handle
+    $bounds=$element.Current.BoundingRectangle
+    Click-Real $Handle ([int]($bounds.Left+$bounds.Width/2-$rootBounds.Left)) `
+        ([int]($bounds.Top+$bounds.Height/2-$rootBounds.Top))
+}
+function Open-OriginalMenu([IntPtr]$Handle) {
+    Click-StyledMenuAction $Handle '윈도우 원본 메뉴 전체'
+    Wait-Menu $app.Id
+}
 function Right-Item([IntPtr]$Handle,[string]$Name) {
     $p=Item-Point $Handle $Name
     Right-Real $Handle $p[0] $p[1]
-    Wait-Menu $app.Id
+    Open-OriginalMenu $Handle
 }
 function Escape-Menu([IntPtr]$Handle) {
     if ([LocalSearchCapture]::FindPopup([uint32]$app.Id) -eq [IntPtr]::Zero) { throw 'Expected native popup before Esc.' }
@@ -512,7 +559,7 @@ function Escape-Menu([IntPtr]$Handle) {
     Wait-MenuClosed $app.Id
     if ([LocalSearchCapture]::GetForegroundWindow() -ne $Handle) { throw 'Menu dismissal lost owner focus.' }
     $root=[Windows.Automation.AutomationElement]::FromHandle($Handle)
-    foreach ($name in @('Show more options','더 많은 옵션','추가 옵션 표시','Open in MTT','MTT에서 열기')) {
+    foreach ($name in @('Show more options','더 많은 옵션','추가 옵션 표시','Open in MTT','MTT에서 열기','윈도우 원본 메뉴 전체')) {
         $el=Find-Element $root $name
         if ($el -and -not $el.Current.IsOffscreen -and -not $el.Current.BoundingRectangle.IsEmpty) {
             throw "Unexpected fallback UI visible after native Escape: '$name'"
@@ -606,6 +653,64 @@ function Assert-ExplorerPaste([IntPtr]$MttHandle,[string[]]$Sources) {
         Ensure-Foreground $MttHandle $app.Id
     }
 }
+function Assert-ContextMenuPreference([string]$Expected) {
+    $env:BD_EXPECTED_MENU_STYLE=$Expected
+    @'
+from pathlib import Path
+import os, sqlite3, time
+uri = Path(os.environ["MTT_FIXTURE_STATE"]).resolve().as_uri() + "?mode=ro"
+expected = os.environ["BD_EXPECTED_MENU_STYLE"]
+deadline = time.monotonic() + 5
+with sqlite3.connect(uri, uri=True) as db:
+    while True:
+        actual = db.execute("SELECT value FROM user_preferences WHERE key='context_menu_style'").fetchone()
+        if actual == (expected,):
+            break
+        assert time.monotonic() < deadline, (actual, expected)
+        time.sleep(0.1)
+print("Persisted context menu style:", expected)
+'@ | python '-'
+    if ($LASTEXITCODE) { throw 'Context menu style was not persisted by the setting.' }
+}
+function Set-ContextMenuStyle([IntPtr]$Handle,[string]$Label,[string]$Expected) {
+    Ensure-Foreground $Handle $app.Id
+    [Windows.Forms.SendKeys]::SendWait('^,')
+    try { $choice=Wait-Visible $Handle $Label 3 }
+    catch {
+        [Windows.Forms.SendKeys]::SendWait('^f')
+        Start-Sleep -Milliseconds 300
+        [Windows.Forms.Clipboard]::SetText('메뉴 스타일')
+        [Windows.Forms.SendKeys]::SendWait('^v')
+        Start-Sleep -Milliseconds 500
+        [Windows.Forms.SendKeys]::SendWait('{ENTER}')
+        $choice=Wait-Visible $Handle $Label
+    }
+    $rect=$choice.Current.BoundingRectangle
+    $bounds=Get-WindowBounds $Handle
+    Click-Real $Handle ([int]($rect.Left+$rect.Width/2-$bounds.Left)) ([int]($rect.Top+$rect.Height/2-$bounds.Top))
+    Assert-ContextMenuPreference $Expected
+    Capture-Rect $Handle ("07-style-"+$Expected)
+    [Windows.Forms.SendKeys]::SendWait('{ESC}')
+    $deadline=[DateTime]::UtcNow.AddSeconds(5)
+    do {
+        $root=[Windows.Automation.AutomationElement]::FromHandle($Handle)
+        $el=Find-Element $root $Label
+        if (-not $el -or $el.Current.IsOffscreen) { return }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'Settings dialog did not close.'
+}
+
+function Assert-RegisteredVerb([string]$Phase) {
+    $deadline=[DateTime]::UtcNow.AddSeconds(12)
+    do {
+        if (Test-Path -LiteralPath $marker) { break }
+        Start-Sleep -Milliseconds 250
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if (-not (Test-Path -LiteralPath $marker)) { throw "$Phase registered Shell verb did not execute." }
+    if ([IO.File]::ReadAllText($marker) -ine $probe) { throw "$Phase Shell verb used the wrong fixture path." }
+    Write-Host "$Phase real registered Shell verb invoked for exact fixture path."
+}
 $app=$null
 $registeredExt=$false
 $registeredProg=$false
@@ -652,6 +757,7 @@ try {
     [Windows.Forms.Clipboard]::Clear()
     $menu=Right-Item $hwnd 'Alpha.txt'
     Record-Menu $menu '01-single-file'
+    Assert-FavoriteMenu $menu
     Menu-Action $menu '^(Copy|복사)(?:\t.*)?$'
     Wait-MenuClosed $app.Id
     Assert-Clipboard @($alpha)
@@ -663,34 +769,97 @@ try {
     [Windows.Forms.Clipboard]::Clear()
     $menu=Right-Item $hwnd 'Alpha.txt'
     Record-Menu $menu '02-multi-file'
+    Assert-FavoriteMenu $menu
     Menu-Action $menu '^(Copy|복사)(?:\t.*)?$'
     Wait-MenuClosed $app.Id
     Assert-Clipboard @($alpha,$bravo)
     if ($ExplorerTransfer) { Assert-ExplorerPaste $hwnd @($alpha,$bravo) }
 
-    $menu=Right-Item $hwnd 'Folder'
+    $folderPoint=Item-Point $hwnd 'Folder'
+    Right-Real $hwnd $folderPoint[0] $folderPoint[1]
+    $null=Wait-Visible $hwnd '즐겨찾기 추가'
+    $null=Wait-Visible $hwnd '윈도우 원본 메뉴 전체'
+    Capture-Rect $hwnd '03a-styled-folder-root'
+    Click-StyledMenuAction $hwnd '즐겨찾기 추가'
+    Assert-FavoriteStored 1
+    Capture-Rect $hwnd '03b-favorite-pinned'
+
+    # Use the same file-view row, not the newly created sidebar favorite.
+    Right-Real $hwnd $folderPoint[0] $folderPoint[1]
+    $null=Wait-Visible $hwnd '즐겨찾기에서 제거'
+    Click-StyledMenuAction $hwnd '즐겨찾기에서 제거'
+    Assert-FavoriteStored 0
+
+    Right-Real $hwnd $folderPoint[0] $folderPoint[1]
+    $menu=Open-OriginalMenu $hwnd
     Record-Menu $menu '03-folder'
-    Escape-Menu $hwnd
+    Assert-FavoriteMenu $menu '즐겨찾기 추가 (BD Explorer)'
+    Menu-Action $menu '^즐겨찾기 추가 \(BD Explorer\)$'
+    Wait-MenuClosed $app.Id
+    Assert-FavoriteStored 1
+    Right-Real $hwnd $folderPoint[0] $folderPoint[1]
+    $menu=Open-OriginalMenu $hwnd
+    Record-Menu $menu '03c-already-favorited-folder'
+    Assert-FavoriteMenu $menu '즐겨찾기에서 제거 (BD Explorer)'
+    Menu-Action $menu '^즐겨찾기에서 제거 \(BD Explorer\)$'
+    Wait-MenuClosed $app.Id
+    Assert-FavoriteStored 0
     # The previous grid row was visible in the upper half; the lower half is
     # blank content for this small fixture on the verified 96-DPI maximized UI.
     Right-Real $hwnd 330 530
-    $menu=Wait-Menu $app.Id
+    $menu=Open-OriginalMenu $hwnd
     Record-Menu $menu '04-folder-background'
+    Assert-FavoriteMenu $menu
     $newItem=Menu-Items $menu | Where-Object { ($_.Current.Name -replace '&','') -match '^(New|새로 만들기)$' } | Select-Object -First 1
     if (-not $newItem) { throw 'Folder background native menu lacks New submenu.' }
     Escape-Menu $hwnd
+    Right-Real $hwnd 330 530
+    $null=Wait-Visible $hwnd '윈도우 원본 메뉴 전체'
+    # Wait for the real Shell snapshot, then hover the styled New heading.
+    # A shortcut or text document is supplied by the Shell, not the local
+    # folder-only fallback. This exercises the lazy submenu's synthetic ID.
+    Start-Sleep -Milliseconds 1500
+    $lazyChild=$null
+    $deadline=[DateTime]::UtcNow.AddSeconds(8)
+    do {
+        $newHeading=Wait-Visible $hwnd '새로 만들기' 3
+        $rect=$newHeading.Current.BoundingRectangle
+        $x=[int]($rect.Left+$rect.Width/2); $y=[int]($rect.Top+$rect.Height/2)
+        if (-not [LocalSearchCapture]::OwnPoint($hwnd,$x,$y)) { throw 'Refuse hover outside the verified application.' }
+        $null=[LocalSearchCapture]::SetCursorPos($x,$y)
+        Start-Sleep -Milliseconds 400
+        $root=[Windows.Automation.AutomationElement]::FromHandle($hwnd)
+        foreach ($name in @('Shortcut','Text Document','Text document','바로 가기','텍스트 문서')) {
+            $candidate=Find-Element $root $name
+            if ($candidate -and -not $candidate.Current.IsOffscreen -and -not $candidate.Current.BoundingRectangle.IsEmpty) {
+                $lazyChild=$name
+                break
+            }
+        }
+    } while (-not $lazyChild -and [DateTime]::UtcNow -lt $deadline)
+    if ([LocalSearchCapture]::FindPopup([uint32]$app.Id) -ne [IntPtr]::Zero) { throw 'Styled lazy submenu opened a native popup unexpectedly.' }
+    Capture-Rect $hwnd '04a-styled-new-lazy-submenu'
+    if ($lazyChild) { Write-Host "Actual styled Shell lazy child: $lazyChild" }
+    else { Write-Warning 'Stock New submenu had no recognized non-folder child exposed on this runner; original remains available. Lazy child presence not proven.' }
+    [Windows.Forms.SendKeys]::SendWait('{ESC}')
+    Start-Sleep -Milliseconds 300
+    # No hover into a submenu. The registered Shell verb must appear in
+    # the root styled menu while the real original remains a separate action.
+    $probePoint=Item-Point $hwnd $probeName
+    Right-Real $hwnd $probePoint[0] $probePoint[1]
+    $null=Wait-Visible $hwnd $verbLabel
+    $null=Wait-Visible $hwnd '윈도우 원본 메뉴 전체'
+    Capture-Rect $hwnd '05a-styled-shell-verb-root'
+    Click-StyledMenuAction $hwnd $verbLabel
+    Assert-RegisteredVerb 'Styled first-level'
+    Remove-Item -LiteralPath $marker
+    Ensure-Foreground $hwnd $app.Id
+
     $menu=Right-Item $hwnd $probeName
     Record-Menu $menu '05-registered-native-verb'
     Menu-Action $menu ('^'+[regex]::Escape($verbLabel)+'$')
     Wait-MenuClosed $app.Id
-    $deadline=[DateTime]::UtcNow.AddSeconds(12)
-    do {
-        if (Test-Path -LiteralPath $marker) { break }
-        Start-Sleep -Milliseconds 250
-    } while ([DateTime]::UtcNow -lt $deadline)
-    if (-not (Test-Path -LiteralPath $marker)) { throw 'The registered actual native Shell verb did not execute.' }
-    if ([IO.File]::ReadAllText($marker) -ine $probe) { throw 'Shell verb executed for the wrong target path.' }
-    Write-Host 'Real registered Shell verb invoked for exact fixture path.'
+    Assert-RegisteredVerb 'Original Windows'
     # The real verb launches a separate process that can legitimately steal
     # foreground activation. Reacquire only the verified app before sending
     # subsequent physical keyboard input, preserving all Shell assertions.
@@ -706,7 +875,57 @@ try {
     Menu-Action $menu '^(Copy|복사)(?:\t.*)?$'
     Wait-MenuClosed $app.Id
     Assert-Clipboard @($inner)
-    Write-Host 'PASS: elevated status, native popup class, single/multi selection, folder/background, actual Shell verb and recursive search file.'
+    # The style setting is applied through the actual UI, not a fixture DB edit.
+    Set-ContextMenuStyle $hwnd '윈도우 원본 메뉴' 'windows'
+    $null=$app.CloseMainWindow()
+    if (-not $app.WaitForExit(20000)) { throw 'Fixture application did not exit cleanly before preference restart.' }
+    $app=Start-Process -FilePath $exe -ArgumentList @('--open-folder',('"{0}"' -f $fixture.FullName)) -WorkingDirectory (Split-Path $exe) -PassThru
+    $hwnd=[IntPtr]::Zero
+    for ($attempt=0;$attempt -lt 45;$attempt++) {
+        $app.Refresh()
+        if ($app.HasExited) { throw "Restarted application exited: $($app.ExitCode)" }
+        $hwnd=[LocalSearchCapture]::FindVisibleMainWindow([uint32]$app.Id)
+        if ($hwnd -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Seconds 1
+    }
+    if ($hwnd -eq [IntPtr]::Zero) { throw 'No visible window after preference restart.' }
+    $null=[LocalSearchCapture]::ShowWindowAsync($hwnd,3)
+    Ensure-Foreground $hwnd $app.Id
+    Assert-ContextMenuPreference 'windows'
+    $folderPoint=Item-Point $hwnd 'Folder'
+    Right-Real $hwnd $folderPoint[0] $folderPoint[1]
+    $menu=Wait-Menu $app.Id
+    Record-Menu $menu '08-direct-windows-folder-after-restart'
+    Assert-FavoriteMenu $menu '즐겨찾기 추가 (BD Explorer)'
+    Menu-Action $menu '^즐겨찾기 추가 \(BD Explorer\)$'
+    Wait-MenuClosed $app.Id
+    Assert-FavoriteStored 1
+    Right-Real $hwnd $folderPoint[0] $folderPoint[1]
+    $menu=Wait-Menu $app.Id
+    Assert-FavoriteMenu $menu '즐겨찾기에서 제거 (BD Explorer)'
+    Menu-Action $menu '^즐겨찾기에서 제거 \(BD Explorer\)$'
+    Wait-MenuClosed $app.Id
+    Assert-FavoriteStored 0
+
+    Remove-Item -LiteralPath $marker
+    $probePoint=Item-Point $hwnd $probeName
+    Right-Real $hwnd $probePoint[0] $probePoint[1]
+    $menu=Wait-Menu $app.Id
+    Record-Menu $menu '09-direct-windows-registered-verb'
+    Menu-Action $menu ('^'+[regex]::Escape($verbLabel)+'$')
+    Wait-MenuClosed $app.Id
+    Assert-RegisteredVerb 'Direct Windows after restart'
+    Ensure-Foreground $hwnd $app.Id
+
+    Set-ContextMenuStyle $hwnd 'BD Explorer 메뉴' 'styled'
+    $probePoint=Item-Point $hwnd $probeName
+    Right-Real $hwnd $probePoint[0] $probePoint[1]
+    $null=Wait-Visible $hwnd $verbLabel
+    $null=Wait-Visible $hwnd '윈도우 원본 메뉴 전체'
+    $menu=Open-OriginalMenu $hwnd
+    Escape-Menu $hwnd
+    Write-Host 'PASS: styled root Shell verb, original fallback, direct native style after restart, exact persisted favorites in both, single/multi clipboard, background and recursive search.'
+
 } finally {
     if ($app) {
         $app.Refresh()

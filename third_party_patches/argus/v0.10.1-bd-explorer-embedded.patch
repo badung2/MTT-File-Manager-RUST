@@ -1,9 +1,9 @@
 diff --git a/BD-EXPLORER-MODIFICATIONS.md b/BD-EXPLORER-MODIFICATIONS.md
 new file mode 100644
-index 0000000..047f33c
+index 0000000..9ebb3e9
 --- /dev/null
 +++ b/BD-EXPLORER-MODIFICATIONS.md
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,35 @@
 +# BD Explorer embedded-window variant of Argus
 +
 +Modified 2026-12-31, by BD Explorer contributors. Based on Argus v0.10.1,
@@ -17,16 +17,19 @@ index 0000000..047f33c
 +in that mode. The embedded top/side About navigation item is omitted and
 +normal next/previous-page cycling skips it; explicit Ctrl+9 still reaches the
 +About page, and Settings directly exposes the original license/no-warranty
-+notice and legal notice dialogs. The existing real search field, remaining
-+pages, dialogs, helper processes and data handling are unchanged. Running
-+without that flag retains normal Argus navigation and window controls.
++notice and legal notice dialogs. The automatic portable-copy download notice
++and its onboarding card are omitted only in embedded mode; no portable
++notice preference is written by that mode. The actual portable runtime,
++security warnings, tray notices, search field, remaining pages, helper
++processes and data handling are unchanged. Running without that flag retains
++the normal Argus navigation, window controls and portable-copy notice.
 +
 +Build on Windows x64 with the upstream locked Cargo dependencies, MSVC/Windows
 +SDK, Rust 1.101.0, and Node specified by .node-version. The package is an
 +unsigned build of that exact modified source, using the original build script
 +(which first builds the required helpers):
 +
-+  $env:ARGUS_BUILD_METADATA = 'bd-explorer.embedded.1'
++  $env:ARGUS_BUILD_METADATA = 'bd-explorer.embedded.2'
 +  $env:CARGO_PROFILE_RELEASE_LTO = 'thin'
 +  $env:CARGO_BUILD_JOBS = '4'
 +  rustup run 1.101.0-x86_64-pc-windows-msvc node scripts/build.mjs --arch x64
@@ -278,6 +281,41 @@ index bf2c634..5fd06d5 100644
                  let lang_title = label("settings.language.title");
                  cards.push(SectionCard::new(
                      self.setting(
+diff --git a/src-gpui/src/frontend/portable.rs b/src-gpui/src/frontend/portable.rs
+index 9ffa39e..2b4a36f 100644
+--- a/src-gpui/src/frontend/portable.rs
++++ b/src-gpui/src/frontend/portable.rs
+@@ -35,6 +35,7 @@ impl Desktop {
+     /// (`holds_back`): it comes at a later start.
+     pub(in crate::frontend) fn announce_portable(&mut self) -> bool {
+         if self.options.test
++            || self.options.bd_explorer_embedded
+             || !self.portable()
+             || self.holds_back()
+             || self.prefs.get(SHOWN, false)
+diff --git a/src-gpui/src/frontend/welcome/onboarding.rs b/src-gpui/src/frontend/welcome/onboarding.rs
+index d3efa51..58c87d2 100644
+--- a/src-gpui/src/frontend/welcome/onboarding.rs
++++ b/src-gpui/src/frontend/welcome/onboarding.rs
+@@ -55,7 +55,7 @@ impl Desktop {
+             self.act(FrontendAction::CloseOverlay, window, cx);
+             return;
+         }
+-        if self.portable() {
++        if self.portable() && !self.options.bd_explorer_embedded {
+             self.mark_portable_noticed();
+         }
+         self.overlay.busy.insert("onboarding".into());
+@@ -432,7 +432,8 @@ impl Desktop {
+         let mut body = div().flex().flex_col().gap(px(12.));
+         match section {
+             "welcome" => {
+-                let portable = self.portable().then(|| self.onboarding_portable());
++                let portable = (self.portable() && !self.options.bd_explorer_embedded)
++                    .then(|| self.onboarding_portable());
+                 // The hundred dots form the A, then chart the recent CPU loads.
+                 // A portable copy's note takes its room from the mark, which
+                 // moves beside the title, so that the step still shows whole
 diff --git a/src-gpui/src/lib.rs b/src-gpui/src/lib.rs
 index 4953041..e4173ff 100644
 --- a/src-gpui/src/lib.rs

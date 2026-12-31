@@ -196,7 +196,8 @@ fn installed_preference_at(path: &Path) -> Result<bool, String> {
     Ok(value.as_deref().is_none_or(|value| value == "true"))
 }
 
-/// Strict startup preference check: a missing choice is ON; unreadable data is an error.
+/// Strict startup preference check: missing is ON, any stored OFF is retained,
+/// and unreadable data is an error. Older MTT also persisted its default OFF.
 pub fn installed_preference_enabled() -> Result<bool, String> {
     let path = dirs::data_local_dir()
         .ok_or_else(|| "Local app data directory is unavailable.".to_string())?
@@ -212,7 +213,7 @@ pub fn with_preference_lock<T>(operation: impl FnOnce() -> Result<T, String>) ->
     operation()
 }
 
-/// Installer-only headless operation; honor a previous explicit OFF preference.
+/// Installer-only headless operation; honor the previously stored preference.
 pub fn sync_installed_preference() -> Result<(), String> {
     with_preference_lock(|| set_enabled(installed_preference_enabled()?))
 }

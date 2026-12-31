@@ -18,8 +18,8 @@ installation folder alongside this notice file.
 A modified, unsigned build of [Argus v0.10.1](https://github.com/Ray-lea/Argus/releases/tag/v0.10.1)
 is installed as a separate process under `argus/`, not linked into MTT.
 The [AGPL-3.0-or-later Argus patch](third_party_patches/argus/) only hides its own
-client-drawn brand, caption buttons, and separate About navigation item when
-launched in the explicit embedded mode. The original interactive license/no-
+client-drawn brand, caption buttons, separate About navigation item, and
+automatic portable download notice when launched in the explicit embedded mode. The original interactive license/no-
 warranty and third-party notices are directly accessible in embedded Settings,
 and independent launches retain the original navigation and title row. The installer contains
 the upstream license, third-party notices, full corresponding modified source,

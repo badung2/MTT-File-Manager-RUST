@@ -172,6 +172,7 @@ impl ImageViewerApp {
                     use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
                     let hidden = unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() };
                     if hidden {
+                        crate::infrastructure::windows::opening_motion::finish(hwnd);
                         self.reveal_resident_window_geometry(ctx);
                         crate::infrastructure::windows::system_tray::show_window(hwnd);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -265,6 +266,9 @@ impl ImageViewerApp {
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                if let Some(hwnd) = self.native_hwnd {
+                    crate::ui::app::opening_motion::arm_after_open(self, hwnd, ctx);
+                }
                 ctx.request_repaint();
             }
             Some(crate::infrastructure::windows::system_tray::TrayAction::Exit) => {
@@ -275,6 +279,7 @@ impl ImageViewerApp {
                 self.activate_tray_target(&target);
                 self.reveal_resident_window_geometry(ctx);
                 if let Some(hwnd) = self.native_hwnd {
+                    crate::infrastructure::windows::opening_motion::finish(hwnd);
                     crate::infrastructure::windows::system_tray::show_window(hwnd);
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -302,6 +307,7 @@ impl ImageViewerApp {
         crate::infrastructure::windows::system_tray::hide_window(hwnd);
         #[cfg(all(windows, feature = "argus-experiment"))]
         self.argus_tab.hide();
+        crate::ui::app::opening_motion::remember_hidden(self, hwnd);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         self.sync_to_tab();
         self.save_preferences();

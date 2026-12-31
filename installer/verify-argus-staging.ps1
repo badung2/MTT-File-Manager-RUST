@@ -12,11 +12,11 @@ function Get-VerifiedArgusBundle([string]$Directory, [string]$ExpectedSha256 = $
         }
     }
     $m = Get-Content -LiteralPath (Join-Path $bundle 'Argus-bundle.json') -Raw | ConvertFrom-Json
-    if ($m.version -cne '0.10.1' -or $m.build_metadata -cne 'bd-explorer.embedded.1' -or
+    if ($m.version -cne '0.10.1' -or $m.build_metadata -cne 'bd-explorer.embedded.2' -or
         $m.upstream_commit -cne 'f5dcdf717a2207e322218ed03a403c9b4dbb54e8' -or
         $m.upstream_tree -cne '5c9404cf9dc8997be341924fd0af9093b64fb7a3' -or
-        $m.modified_tree -cne '443d88017a1d201b9fc9c49805fb979f308782c3' -or
-        $m.patch_sha256 -cne '18261130f03b865922fca5d1dc99915e88ba61de42a4506a68bc8c64585f676d' -or
+        $m.modified_tree -cne '77e61b2318299a102eeade58c595d0e0195c38ae' -or
+        $m.patch_sha256 -cne '7b25a8fefedfd3f61ed3d098579daa045ee175c65de63645cafc7d5d05308860' -or
         $m.binary_sha256 -ne $ExpectedSha256) { throw 'Argus source or trusted binary manifest mismatch.' }
     foreach ($item in @(
         @{name='Argus.exe';sha=$ExpectedSha256},

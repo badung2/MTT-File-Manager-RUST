@@ -23,7 +23,7 @@ pub(super) fn this_pc(
     if let Some(icon) = &icon {
         cell.paint_texture(ui, icon, cell.icon_rect(0.0));
     }
-    cell.tooltip(&t!("nav.computer"));
+    cell.label(&t!("nav.computer"));
     if cell.clicked() {
         *action = Some(SidebarAction::NavigateToComputer);
     } else if cell.middle_clicked() {
@@ -50,7 +50,7 @@ pub(super) fn recycle_bin(
     {
         cell.paint_texture(ui, &icon, cell.icon_rect(0.0));
     }
-    cell.tooltip(&t!("nav.recycle_bin"));
+    cell.label(&t!("nav.recycle_bin"));
     if ctx.can_drop_items_to_recycle_bin && cell.dropped(ui, ctx) {
         *action = Some(SidebarAction::DropItemsToRecycleBin);
     } else if cell.clicked() {
@@ -97,8 +97,7 @@ fn pinned_folder(
         &pinned.path,
     ))
     .unwrap_or_else(|| pinned.display_name.clone());
-    cell.tooltip(&name);
-
+    cell.label(&name);
     let pointer = ui.input(|input| input.pointer.hover_pos());
     let drops_into = pointer.is_some_and(|pointer| {
         crate::ui::sidebar::item_drop::drops_into(cell.rect, pointer, ctx.is_folder_dragging)
@@ -153,11 +152,9 @@ fn folder_group(
             Color32::from_gray(130),
         );
     }
-    let response = cell.response.clone().on_hover_ui(|ui| {
-        crate::ui::folder_group_tooltip::render(ui, group, ctx.tag_definitions);
-    });
+    cell.label(&group.name);
     if cell.clicked() {
         *action = Some(SidebarAction::OpenFolderGroup(group.id));
     }
-    crate::ui::sidebar::folder_groups::context_menu(&response, ctx, action, group);
+    crate::ui::sidebar::folder_groups::context_menu(&cell.response, ctx, action, group);
 }

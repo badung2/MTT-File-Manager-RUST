@@ -122,7 +122,13 @@ impl<'a> ListViewOperations for ListOps<'a> {
 impl ImageViewerApp {
     /// Render list view with extracted navigation logic
     pub fn render_list_view(&mut self, ui: &mut egui::Ui) {
-        self.render_list_like_view(ui, false, false);
+        // Match Explorer's leading gutter, with header, rows and hit areas sharing one origin.
+        let mut rect = ui.available_rect_before_wrap();
+        rect.min.x = (rect.min.x + 14.0).min(rect.max.x);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(rect));
+            self.render_list_like_view(ui, false, false);
+        });
     }
 
     pub(crate) fn render_column_list_bridge(&mut self, ui: &mut egui::Ui) {

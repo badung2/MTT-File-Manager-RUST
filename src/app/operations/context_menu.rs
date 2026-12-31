@@ -42,7 +42,7 @@ fn is_open_with_menu_item(item: &crate::application::context_menu::ContextMenuIt
 }
 
 fn normalized_shell_text(text: &str) -> String {
-    text.trim()
+    text.split('\t').next().unwrap_or_default().trim()
         .trim_end_matches(['.', '\u{2026}'])
         .trim()
         .to_lowercase()
@@ -69,7 +69,7 @@ fn is_new_shell_item(item: &crate::application::context_menu::ContextMenuItem) -
         .is_some_and(|verb| verb.eq_ignore_ascii_case("new"))
         || matches!(
             normalized_shell_text(&item.text).as_str(),
-            "new" | "novo" | "создать"
+            "new" | "novo" | "создать" | "새로 만들기" | "新建" | "νέο"
         )
 }
 
@@ -348,6 +348,32 @@ impl ImageViewerApp {
 
         self.context_menu.close();
         self.invalidate_context_menu_workers();
+    }
+
+    /// Quick Access stores one real folder per entry; use cached metadata for network paths.
+    pub(crate) fn quick_access_context_item(
+        &self,
+        paths: &[PathBuf],
+        item_index: Option<usize>,
+    ) -> Option<crate::application::context_menu::ContextMenuItem> {
+        use crate::application::context_menu::ContextMenuItem;
+        let [target_path] = paths else {
+            return None;
+        };
+        target_path.to_str()?;
+        if !self.context_target_is_directory(item_index, target_path) {
+            return None;
+        }
+        let resolved_target = self.resolve_network_location_path(target_path);
+        let target_path = resolved_target.to_str()?;
+        let item = if crate::tabs::quick_access::pinned_folder_for_path(target_path, &self.pinned_folders)
+            .is_some()
+        {
+            ContextMenuItem::new(-61, t!("context_menu.unpin_quick_access"))
+        } else {
+            ContextMenuItem::new(-60, t!("context_menu.pin_quick_access"))
+        };
+        Some(item.with_svg_icon("pin"))
     }
 
     pub(crate) fn populate_fallback_context_menu(
@@ -902,27 +928,10 @@ impl ImageViewerApp {
             if should_offer_convert(paths, is_empty_area, is_global_search, target_is_file) {
                 items.push(convert_menu_item(paths.first().map(PathBuf::as_path)));
             }
-            // Quick Access stores one real folder per entry. Reuse cached item
-            // metadata so cloud and network paths never require blocking I/O here.
-            if paths.len() == 1 && !is_drive && !target_is_file {
-                let target_path = &paths[0];
-                if self.context_target_is_directory(_item_index, target_path) {
-                    let resolved_target = self.resolve_network_location_path(target_path);
-                    if let Some(target_path) = resolved_target.to_str() {
-                        let is_pinned = self.pinned_folders.iter().any(|pf| pf.path == target_path);
-                        items.push(ContextMenuItem::separator());
-                        if is_pinned {
-                            items.push(
-                                ContextMenuItem::new(-61, t!("context_menu.unpin_quick_access"))
-                                    .with_svg_icon("pin"),
-                            );
-                        } else {
-                            items.push(
-                                ContextMenuItem::new(-60, t!("context_menu.pin_quick_access"))
-                                    .with_svg_icon("pin"),
-                            );
-                        }
-                    }
+            if !is_drive && !target_is_file {
+                if let Some(item) = self.quick_access_context_item(paths, _item_index) {
+                    items.push(ContextMenuItem::separator());
+                    items.push(item);
                 }
             }
 
@@ -1292,19 +1301,31 @@ impl ImageViewerApp {
             new_submenu::merge_shell(items, new_submenu);
         }
 
+        let original_index = items.iter().position(|item| {
+            item.id == crate::application::context_menu::ORIGINAL_SHELL_MENU_ID
+        });
         if !all_shell_items.is_empty() {
-            items.push(ContextMenuItem::separator());
-            items.push(
-                ContextMenuItem::new(-99, t!("context_menu.show_more"))
-                    .with_subitems(all_shell_items),
-            );
+            if let Some(index) = original_index {
+                let group = std::iter::once(ContextMenuItem::separator())
+                    .chain(all_shell_items)
+                    .chain(std::iter::once(ContextMenuItem::separator()));
+                items.splice(index + 1..index + 1, group);
+            } else {
+                items.push(ContextMenuItem::separator());
+                items.push(
+                    ContextMenuItem::new(-99, t!("context_menu.show_more"))
+                        .with_subitems(all_shell_items),
+                );
+            }
         }
 
         if let Some(id) = pending_open_with_submenu_load {
             self.context_menu.pending_load_item = Some(id);
         }
 
-        local_open::ensure_more_options_item(&mut self.context_menu, ctx);
+        if original_index.is_none() {
+            local_open::ensure_more_options_item(&mut self.context_menu, ctx);
+        }
         self.context_menu.partition_items(); // M-5: re-partition after shell items are merged
         self.shell_menu_loading = false;
     }
@@ -1516,6 +1537,12 @@ impl ImageViewerApp {
         ) -> bool {
             for item in items {
                 if item.id == id {
+                    // A Shell submenu without renderable children is not a command.
+                    if new_subitems.is_empty()
+                        && crate::infrastructure::windows::native_menu::is_snapshot_submenu_id(id)
+                    {
+                        item.is_enabled = false;
+                    }
                     item.sub_items = new_subitems;
                     item.has_pending_submenu = false;
                     return true;
@@ -1712,6 +1739,9 @@ mod tests {
         assert!(is_new_shell_item(&ContextMenuItem::new(10, "New")));
         assert!(is_new_shell_item(&ContextMenuItem::new(11, "Novo")));
         assert!(is_new_shell_item(&ContextMenuItem::new(12, "Создать")));
+        assert!(is_new_shell_item(&ContextMenuItem::new(13, "새로 만들기")));
+        assert!(is_new_shell_item(&ContextMenuItem::new(14, "新建")));
+        assert!(is_new_shell_item(&ContextMenuItem::new(15, "Νέο")));
         assert!(is_new_shell_item(
             &ContextMenuItem::new(13, "Localized text").with_command("NEW")
         ));

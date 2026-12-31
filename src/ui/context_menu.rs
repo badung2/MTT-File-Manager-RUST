@@ -494,11 +494,20 @@ fn render_single_item(
     let has_submenu =
         !item.sub_items.is_empty() || (item.has_pending_submenu && !is_blocked_waiting_for_submenu);
 
-    // Build the label with icon + text + shortcut/arrow
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), ITEM_HEIGHT),
-        Sense::click(),
-    );
+    // An async row insertion must not reuse the ID of the row being pressed.
+    let id = ui.make_persistent_id(("context_menu_command", item.id, item.text.as_str()));
+    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), ITEM_HEIGHT));
+    let response = ui.interact(rect, id, Sense::click());
+
+    if item.elevation_label.is_none() {
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                item.is_enabled && !item.is_loading_placeholder && !is_blocked_waiting_for_submenu,
+                &item.text,
+            )
+        });
+    }
 
     // Text color — loading placeholder uses a dimmed style
     let text_color = if item.is_loading_placeholder || is_blocked_waiting_for_submenu {

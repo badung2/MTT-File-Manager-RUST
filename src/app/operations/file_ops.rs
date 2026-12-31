@@ -255,6 +255,11 @@ impl ImageViewerApp {
             return;
         };
 
+        // A native properties sheet can appear during the brief root fade.
+        // Finish only that pending/active transition before dispatching it.
+        if crate::infrastructure::windows::opening_motion::active(hwnd) {
+            crate::infrastructure::windows::opening_motion::finish(hwnd);
+        }
         // Dispatch to the file operation worker (STA COM thread) — avoids blocking the UI thread.
         // SHObjectProperties opens a modeless dialog that manages its own lifetime.
         let _ = self.file_operation_state.file_op_sender.send(

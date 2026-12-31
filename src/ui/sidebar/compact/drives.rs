@@ -51,7 +51,7 @@ pub(super) fn cloud_roots(
         ) {
             cell.paint_texture(ui, &icon, cell.icon_rect(0.0));
         }
-        cell.tooltip(&root.label);
+        cell.label(&root.label);
         folder_gestures(ui, ctx, action, &cell, &root.path, target);
     }
 }
@@ -90,6 +90,7 @@ fn drive(
         navigation_selected,
     );
     let cell = Cell::new(ui, ctx, selected, true);
+    cell.label(disk_label);
 
     if ui.is_rect_visible(cell.rect) {
         let icon_rect = cell.icon_rect(ICON_LIFT);
@@ -107,12 +108,6 @@ fn drive(
                 paint_usage_bar(ui, icon_rect, ratio);
             }
         }
-    }
-
-    if ctx.drive_info_cache.contains_key(disk_path) {
-        crate::ui::sidebar::drive_tooltip::show(ui, &cell.response, ctx, disk_path, disk_label);
-    } else {
-        cell.tooltip(disk_label);
     }
 
     if ctx
@@ -195,7 +190,7 @@ pub(super) fn network_locations(
         if let Some(icon) = icon {
             cell.paint_texture(ui, &icon, cell.icon_rect(0.0));
         }
-        cell.tooltip(&location.label);
+        cell.label(&location.label);
         folder_gestures(ui, ctx, action, &cell, &location.path, target);
     }
 }

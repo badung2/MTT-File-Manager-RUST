@@ -153,14 +153,20 @@ fn apply_cloud_files_pin(
 }
 
 pub fn handle_context_menu(app: &mut ImageViewerApp, ctx: &egui::Context) {
-    let native_app_command = if app.context_menu.take_open_request() {
+    use crate::application::context_menu::ORIGINAL_SHELL_MENU_ID;
+
+    let open_original = app.context_menu.selected_command_id == Some(ORIGINAL_SHELL_MENU_ID);
+    if open_original {
+        app.context_menu.selected_command_id = None;
+    }
+    let native_app_command = if app.context_menu.take_open_request() || open_original {
         let origin_panel = app.context_menu.origin_panel_is_left;
         // Check both still-open panes before swapping an inactive pane into the app.
         let protects_open_panel = !app.context_menu.is_empty_area
             && app.context_menu.target_paths.iter()
                 .any(|path| app.path_is_same_or_ancestor_of_open_panel(path));
         let Some(disposition) = run_in_context_panel(app, origin_panel, |app| {
-            native_popup::prepare(app, ctx, protects_open_panel)
+            native_popup::prepare(app, ctx, protects_open_panel, open_original)
         }) else {
             // The pane that opened the menu has disappeared; never retarget it.
             app.dismiss_context_menu();
@@ -202,6 +208,13 @@ pub fn handle_context_menu(app: &mut ImageViewerApp, ctx: &egui::Context) {
             &mut context_menu,
             &mut app.svg_icon_manager,
         );
+    }
+
+    if context_menu.selected_command_id == Some(ORIGINAL_SHELL_MENU_ID) {
+        // Keep the entire captured target/pane for the following native popup.
+        app.context_menu = context_menu;
+        ctx.request_repaint();
+        return;
     }
 
     // 2. Handle lazy load request
@@ -690,25 +703,22 @@ pub fn handle_context_menu(app: &mut ImageViewerApp, ctx: &egui::Context) {
                 }
                 -54 => app.empty_recycle_bin(),
                 -55 => app.start_recycle_bin_repair(),
-                -60 => {
-                    // L-12: .to_string() breaks the Cow borrow before the mutable call
-                    let path = context_menu
-                        .target_paths
-                        .first()
-                        .and_then(|p| p.to_str())
-                        .map(|s| s.to_string());
-                    if let Some(path) = path {
-                        app.pin_folder(&path);
-                    }
-                }
-                -61 => {
-                    let path = context_menu
-                        .target_paths
-                        .first()
-                        .and_then(|p| p.to_str())
-                        .map(|s| s.to_string());
-                    if let Some(path) = path {
-                        app.unpin_folder(&path);
+                -60 | -61 => {
+                    if let Some(target) = context_menu.target_paths.first() {
+                        let resolved = app.resolve_network_location_path(target);
+                        if let Some(path) = resolved.to_str() {
+                            let pinned = crate::tabs::quick_access::pinned_folder_for_path(
+                                path, &app.pinned_folders,
+                            );
+                            match (id, pinned) {
+                                (-60, None) => app.pin_folder(path),
+                                (-61, Some(folder)) => {
+                                    let saved_path = folder.path.clone();
+                                    app.unpin_folder(&saved_path);
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
                 // Cloud Files: "Always keep on this device"
