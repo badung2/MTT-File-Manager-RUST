@@ -98,6 +98,64 @@ function Run-Setup([string]$Path,[string]$Phase,[bool]$ExpectSuccess=$true) {
         throw
     }
 }
+# Keep the original candidate assertion fail-closed. A diagnostic retry cannot
+# promote a failed installer registration to PASS, even if this retry succeeds.
+function Invoke-ResidentDiagnosis {
+    Write-Host 'Collecting exact candidate maintenance error and disposable runner identity.'
+    $diag=[ordered]@{ identity_sid=$sid; session=(Get-Process -Id $PID).SessionId;
+        installer_generation=(Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\MTT-File-Manager' -Name InstallGeneration -ErrorAction SilentlyContinue);
+        profile_present=(Test-Path -LiteralPath $state); executable=$exe; shell_owners=@(); tasks=@() }
+    foreach ($shell in Get-CimInstance Win32_Process -Filter "Name='explorer.exe'") {
+        $owner=Invoke-CimMethod -InputObject $shell -MethodName GetOwnerSid
+        $diag.shell_owners+=@([ordered]@{session=$shell.SessionId; sid=$owner.Sid; owner_result=$owner.ReturnValue})
+    }
+    foreach ($task in $folder.GetTasks(1)) {
+        if ($task.Name.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) {
+            $diag.tasks+=@([ordered]@{ name=$task.Name; enabled=$task.Enabled; xml=$task.Xml; dacl=$task.GetSecurityDescriptor(5) })
+        }
+    }
+    $diag | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $out.FullName '01-registration-state.json') -Encoding UTF8
+    $diag | ConvertTo-Json -Depth 6 | Write-Host
+    $stdout=Join-Path $out.FullName '01-app-sync-stdout.txt'
+    $stderr=Join-Path $out.FullName '01-app-sync-stderr.txt'
+    $p=Start-Process -FilePath $exe -ArgumentList @('--sync-resident-startup') -WorkingDirectory $install `
+        -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+    if (-not $p.WaitForExit(45000)) { $p.Kill(); $p.WaitForExit(); throw 'Candidate diagnostic timed out.' }
+    Write-Host "Exact installed candidate sync diagnostic exit=$($p.ExitCode)"
+    foreach ($stream in @($stdout,$stderr)) { if (Test-Path -LiteralPath $stream) { Get-Content -LiteralPath $stream | Write-Host } }
+    if ($p.ExitCode -ne 0 -and $null -eq (Find-Task $name)) {
+        # Same release-embedded script, same exact fixed path, same account and
+        # module path. Run only on this disposable VM to obtain a specific error
+        # when the original GUI-subsystem EXE cannot expose its stderr.
+        $scriptPath=Join-Path (Split-Path -Parent $PSScriptRoot) 'resident_startup.ps1'
+        $script=[IO.File]::ReadAllText($scriptPath).Replace("`r`n","`n")
+        $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+        if ($encoded.Length -gt 30000) { throw 'Exact helper exceeds the production argv bound.' }
+        $system=[Environment]::SystemDirectory
+        $psDir=Join-Path $system 'WindowsPowerShell\v1.0'
+        $psi=[Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName=Join-Path $psDir 'powershell.exe'
+        $psi.Arguments='-NoLogo -NoProfile -NonInteractive -EncodedCommand '+$encoded
+        $psi.WorkingDirectory=$system
+        $psi.UseShellExecute=$false
+        $psi.CreateNoWindow=$true
+        $psi.RedirectStandardOutput=$true
+        $psi.RedirectStandardError=$true
+        $psi.EnvironmentVariables['BD_EXPLORER_RESIDENT_MODE']='Enable'
+        $psi.EnvironmentVariables['BD_EXPLORER_RESIDENT_EXE']=$exe
+        $psi.EnvironmentVariables['PSModulePath']=Join-Path $psDir 'Modules'
+        $psi.EnvironmentVariables['PATH']=$system
+        $child=[Diagnostics.Process]::Start($psi)
+        $childOut=$child.StandardOutput.ReadToEndAsync()
+        $childErr=$child.StandardError.ReadToEndAsync()
+        if (-not $child.WaitForExit(18000)) { $child.Kill(); $child.WaitForExit(); Write-Warning 'Exact embedded helper timed out at 18 seconds.' }
+        $childOut.GetAwaiter().GetResult() | Set-Content -LiteralPath (Join-Path $out.FullName '01-embedded-helper-stdout.txt') -Encoding UTF8
+        $childErr.GetAwaiter().GetResult() | Set-Content -LiteralPath (Join-Path $out.FullName '01-embedded-helper-stderr.txt') -Encoding UTF8
+        Write-Host "Exact source helper diagnostic exit=$($child.ExitCode)"
+        Get-Content -LiteralPath (Join-Path $out.FullName '01-embedded-helper-stdout.txt') | Write-Host
+        Get-Content -LiteralPath (Join-Path $out.FullName '01-embedded-helper-stderr.txt') | Write-Host
+    }
+}
 function Set-FixturePreference([ValidateSet('true','false')][string]$Value) {
     $env:BD_RESIDENT_TEST_VALUE=$Value
     @'
@@ -174,7 +232,11 @@ try {
     if ((Get-FileHash -LiteralPath $exe).Hash -cne (Get-FileHash -LiteralPath $releaseExe).Hash) {
         throw 'Installed task does not point to the verified candidate binary.'
     }
-    $null=Assert-Task $true '01-default-on'
+    try { $null=Assert-Task $true '01-default-on' } catch {
+        $original=$_
+        try { Invoke-ResidentDiagnosis } catch { Write-Warning "Resident diagnostics failed: $_" }
+        throw $original
+    }
 
     Set-FixturePreference 'false'
     $hash=(Get-FileHash -LiteralPath $state).Hash

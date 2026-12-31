@@ -1,4 +1,4 @@
-# Artifact-only, real-input/desktop-pixel latency smoke test. Run in a fresh
+﻿# Artifact-only, real-input/desktop-pixel latency smoke test. Run in a fresh
 # disposable Windows desktop job; never on a user's live desktop.
 param(
     [Parameter(Mandatory=$true)][string]$Candidate,
@@ -377,7 +377,7 @@ function Record($app,$phase,$trial,$m,$before,$after,$dpi){
     if($phase -eq 'content-search' -and (-not $before -or -not $after)){$status='inconclusive-search-not-confirmed'}
     $o=[pscustomobject]@{App=$app;Phase=$phase;Trial=$trial;Status=$status;Dpi=$dpi;SearchBefore=$before;SearchAfter=$after;Measurement=$m}
     $rows.Add($o)
-    Write-Host ("{0} {1} {2} {3}: {4}; interval {5:F1}–{6:F1} ms" -f $app,$phase,$m.Kind,$trial,$status,$m.LowerBoundMs,$m.UpperBoundMs)
+    Write-Host ("{0} {1} {2} {3}: {4}; interval {5:F1}-{6:F1} ms" -f $app,$phase,$m.Kind,$trial,$status,$m.LowerBoundMs,$m.UpperBoundMs)
 }
 function Measure-Case([IntPtr]$h,[string]$app,[string]$phase,[string[]]$kinds,[int]$count){
     $dpi=[MttResponseProbe]::GetDpiForWindow($h)

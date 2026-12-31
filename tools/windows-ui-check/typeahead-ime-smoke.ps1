@@ -139,8 +139,14 @@ with sqlite3.connect(p) as db:
     layout={"files":cols(["Name","Date","Type","Size"]),"computer":cols(["Name","TotalSpace","FreeSpace"]),"recycle_bin":cols(["Name","Date","Type","Size"])}
     db.execute("INSERT INTO user_preferences VALUES ('list_columns',?)",(json.dumps(layout),))
 '@
-python -c $seed
-if ($LASTEXITCODE) { throw 'Could not seed fixture profile.' }
+# Windows PowerShell 5.1 strips embedded quotes from a multiline native
+# python -c argument. A temporary synthetic script avoids any argv parsing.
+$seedPath=Join-Path $env:RUNNER_TEMP ("BD-Explorer-IME-seed-"+[guid]::NewGuid().ToString("N")+".py")
+[IO.File]::WriteAllText($seedPath,$seed,[Text.UTF8Encoding]::new($false))
+try {
+    & python $seedPath
+    if ($LASTEXITCODE) { throw 'Could not seed fixture profile.' }
+} finally { Remove-Item -LiteralPath $seedPath -Force }
 $out=New-Item -ItemType Directory -Path (Join-Path $env:GITHUB_WORKSPACE 'typeahead-ime-proof') -Force
 $proof=[ordered]@{appSha256=(Get-FileHash -LiteralPath $exe).Hash; os=(Get-CimInstance Win32_OperatingSystem).Caption; dpi=$null; latin='not-run'; koreanLayout=$null; koreanImeVisible=$null; koreanImeMode=$null; nativeIme='not-run'; preeditEvents=0; commitEvents=0; selections=[ordered]@{}; handoff=[ordered]@{}; error=$null}
 $ws=New-Object -ComObject WScript.Shell

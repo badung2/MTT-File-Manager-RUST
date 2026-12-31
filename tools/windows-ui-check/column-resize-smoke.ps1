@@ -135,7 +135,7 @@ $fixture=New-Item -ItemType Directory -Path (Join-Path $local "BD-Columns-$uid")
 $edited=New-Item -ItemType Directory -Path (Join-Path $fixture.FullName 'Edited')
 $other=New-Item -ItemType Directory -Path (Join-Path $fixture.FullName 'Untouched')
 foreach ($directory in @($edited,$other)) {
-    foreach ($name in @('Alpha','Bravo','Charlie')) { [IO.File]::WriteAllText((Join-Path $directory.FullName "$name.txt"),"Synthetic $name") }
+    foreach ($name in @('Alpha','Bravo-file-with-a-deliberately-long-name-to-test-manual-shrinking','Charlie')) { [IO.File]::WriteAllText((Join-Path $directory.FullName "$name.txt"),"Synthetic $name") }
 }
 $rootApp=@(Get-ChildItem -LiteralPath $Candidate -Recurse -Filter 'mtt-file-manager.exe' -File)
 if ($rootApp.Count -ne 1) { throw 'Expected precisely one release executable.' }
@@ -308,46 +308,75 @@ function Assert-Near([double]$Actual,[double]$Expected,[double]$Tolerance,[strin
     if ([Math]::Abs($Actual-$Expected) -gt $Tolerance) { throw "$Meaning actual=$Actual expected=$Expected tolerance=$Tolerance." }
     Write-Host "$Meaning actual=$Actual expected=$Expected"
 }
-function Scan-Boundary([IntPtr]$Handle,[int]$MinX,[int]$MaxX,[int[]]$Rows) {
+function Header-Geometry([IntPtr]$Handle) {
+    $r=Get-WindowBounds $Handle
+    # The exact same release's selection proof supplies the actual named
+    # UIA row bounds, irrespective of toolbar/window maximization geometry.
+    $alpha=Wait-Visible $Handle 'Alpha.txt'
+    $b=$alpha.Current.BoundingRectangle
+    if ($b.IsEmpty -or $b.Width -lt 250 -or $b.Top -lt $r.Top+115) { throw "Expected real Details row, got $b" }
+    $origin=[int]($b.Left-$r.Left)
+    $rowTop=[int]($b.Top-$r.Top)
+    Write-Host "Actual Details list origin=$origin, first row top=$rowTop bounds=$b"
+    [PSCustomObject]@{Origin=$origin;Rows=@(($rowTop-20),($rowTop-15),($rowTop-25),($rowTop-30))}
+}
+function Scan-Boundary([IntPtr]$Handle,[int]$Approximate,[int[]]$Rows) {
     if ([LocalSearchCapture]::GetForegroundWindow() -ne $Handle) { throw 'Candidate not foreground.' }
     $r=Get-WindowBounds $Handle
-    $MaxX=[Math]::Min($MaxX,$r.Right-$r.Left-26)
+    # Probe the visible header around its actual saved geometry. The OS
+    # horizontal cursor is the primary evidence; a visible painted marker
+    # corroborates it when GPU compositor color sampling is available.
+    $offsets=@(0,-4,4,-8,8,-12,12,-16,16,-20,20)
     foreach($y in $Rows) {
-        for($x=$MinX;$x -le $MaxX;$x+=5) {
-            if (-not [LocalSearchCapture]::OwnPoint($Handle,$r.Left+$x,$r.Top+$y)) { continue }
+        foreach($offset in $offsets) {
+            $x=$Approximate+$offset
+            if ($x -lt 0 -or $x -gt $r.Right-$r.Left-25 -or -not [LocalSearchCapture]::OwnPoint($Handle,$r.Left+$x,$r.Top+$y)) { continue }
             $null=[LocalSearchCapture]::SetCursorPos($r.Left+$x,$r.Top+$y)
-            Start-Sleep -Milliseconds 65
-            # Require the actual painted marker, not an inferred width.
-            $center=[LocalSearchCapture]::PaintedHeaderCenter($r.Left+$x,$r.Top+$y)
-            if ($center -ge 0) {
-                $null=[LocalSearchCapture]::SetCursorPos($center,$r.Top+$y)
-                Start-Sleep -Milliseconds 100
-                if ([LocalSearchCapture]::HorizontalCursor() -and [LocalSearchCapture]::PaintedHeaderCenter($center,$r.Top+$y) -ge 0) {
-                    return [PSCustomObject]@{X=$center-$r.Left;Y=$y}
+            Start-Sleep -Milliseconds 240
+            if (-not [LocalSearchCapture]::HorizontalCursor()) { continue }
+            $paint=[LocalSearchCapture]::PaintedHeaderCenter($r.Left+$x,$r.Top+$y)
+            if ($paint -ge 0) { $center=$paint-$r.Left }
+            else {
+                # Measure the center of the contiguous real 8px resize
+                # hitbox instead of assuming a particular rendered RGB.
+                $low=$x; $high=$x
+                foreach($direction in @(-1,1)) {
+                    for($i=1;$i -le 11;$i++) {
+                        $next=$x+$direction*$i
+                        $null=[LocalSearchCapture]::SetCursorPos($r.Left+$next,$r.Top+$y)
+                        Start-Sleep -Milliseconds 120
+                        if (-not [LocalSearchCapture]::HorizontalCursor()) { break }
+                        if ($direction -lt 0) { $low=$next } else { $high=$next }
+                    }
                 }
+                if ($high-$low -lt 3 -or $high-$low -gt 12) { continue }
+                $center=[int][Math]::Round(($low+$high)/2.0)
+            }
+            $null=[LocalSearchCapture]::SetCursorPos($r.Left+$center,$r.Top+$y)
+            Start-Sleep -Milliseconds 300
+            if ([LocalSearchCapture]::HorizontalCursor()) {
+                Write-Host "Actual resize cursor center=$center, y=$y, painted_marker=$($paint -ge 0), expected=$Approximate"
+                return [PSCustomObject]@{X=$center;Y=$y}
             }
         }
     }
-    throw "No actual painted resize handle found in x=$MinX..$MaxX, rows=$($Rows -join ',')."
+    throw "No stable real header-resize cursor near x=$Approximate, rows=$($Rows -join ',')."
 }
-function Measure-Columns([IntPtr]$Handle,[int]$ExpectedFirst=0,[int]$ExpectedY=148) {
-    $r=Get-WindowBounds $Handle
-    if ($ExpectedFirst -gt 0) {
-        $first=Scan-Boundary $Handle ([Math]::Max(275,$ExpectedFirst-18)) ($ExpectedFirst+18) @($ExpectedY,148,142,154,136,160)
-    } else {
-        # The synthetic profile uses a visible 200px sidebar, no details pane,
-        # and the real list-header band (the selection proof verifies 96 DPI).
-        $first=Scan-Boundary $Handle 275 ($r.Right-$r.Left-110) @(148,142,154,136,160)
-    }
-    $second=Scan-Boundary $Handle ($first.X+40) ([Math]::Min($first.X+300,$r.Right-$r.Left-25)) @($first.Y)
-    Write-Host "Actual Name/Date boundaries: x=$($first.X)/$($second.X), y=$($first.Y)"
-    [PSCustomObject]@{NameRight=$first.X;DateRight=$second.X;Y=$first.Y}
+function Measure-Columns([IntPtr]$Handle,[double]$ExpectedWidth=0,[double]$ExpectedDateWidth=0) {
+    $geometry=Header-Geometry $Handle
+    if ($ExpectedWidth -le 0) { $ExpectedWidth=[double](Read-Preference 'list_col_name_width') }
+    if ($ExpectedDateWidth -le 0) { $ExpectedDateWidth=[double](Read-Preference 'list_col_date_width') }
+    if ($ExpectedWidth -lt 100 -or $ExpectedDateWidth -lt 64) { throw "Missing actual persisted automatic geometry Name=$ExpectedWidth Date=$ExpectedDateWidth" }
+    $first=Scan-Boundary $Handle ([int]($geometry.Origin+$ExpectedWidth)) $geometry.Rows
+    $second=Scan-Boundary $Handle ([int]($first.X+$ExpectedDateWidth)) @($first.Y)
+    Write-Host "Actual Name/Date boundaries: x=$($first.X)/$($second.X), y=$($first.Y), origin=$($geometry.Origin)"
+    [PSCustomObject]@{NameRight=$first.X;DateRight=$second.X;Y=$first.Y;Origin=$geometry.Origin}
 }
 function Drag-Boundary([IntPtr]$Handle,[int]$From,[int]$To,[int]$Y) {
     Move-Real $Handle $From $Y
     Start-Sleep -Milliseconds 140
     $r=Get-WindowBounds $Handle
-    if (-not [LocalSearchCapture]::HorizontalCursor() -or [LocalSearchCapture]::PaintedHeaderCenter($r.Left+$From,$r.Top+$Y) -lt 0) {
+    if (-not [LocalSearchCapture]::HorizontalCursor()) {
         throw 'Pointer is not on actual header separator.'
     }
     [LocalSearchCapture]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
@@ -409,18 +438,21 @@ $instance=$null
 try {
     $instance=Open-Fixture $edited.FullName $true
     $h=$instance.Handle
+    Capture-Proof $h '00-actual-fixture-before-scan'
     $initial=Measure-Columns $h
     Capture-Proof $h '01-before-drag'
     $autoWidth=[double](Read-Preference 'list_col_name_width')
     # Verify actual Name origin rather than assuming the first cursor hit.
-    $origin=[int]($initial.NameRight-$autoWidth)
+    $origin=$initial.Origin
+    Assert-Near ($initial.NameRight-$origin) $autoWidth 6 'Initial automatic Name geometry'
+    $dateWidth=$initial.DateRight-$initial.NameRight
     if($origin -lt 150 -or $origin -gt 285 -or $autoWidth -lt 180) {
         throw "Unexpected auto-fit geometry: width=$autoWidth origin=$origin."
     }
     # Drag past the existing 100-point minimum. The visible header must stop
     # at that minimum, not bounce back to its automatic full-window width.
     Drag-Boundary $h $initial.NameRight ($origin+60) $initial.Y
-    $narrow=Measure-Columns $h ($origin+100) $initial.Y
+    $narrow=Measure-Columns $h 100 $dateWidth
     Assert-Near ($narrow.NameRight-$origin) 100 5 'Visible minimum Name width'
     Assert-Near ($initial.DateRight-$narrow.DateRight) ($initial.NameRight-$narrow.NameRight) 6 'Following Date separator moved left with Name'
     $savedNarrow=Wait-Width $edited.FullName 100
@@ -428,7 +460,7 @@ try {
     Capture-Proof $h '02-minimum-shrink'
 
     Drag-Boundary $h $narrow.NameRight ($narrow.NameRight+80) $narrow.Y
-    $wider=Measure-Columns $h ($narrow.NameRight+80) $narrow.Y
+    $wider=Measure-Columns $h 180 $dateWidth
     Assert-Near ($wider.NameRight-$narrow.NameRight) 80 6 'Manual widening'
     Assert-Near ($wider.DateRight-$narrow.DateRight) 80 6 'Date follows widening'
     $saved=Wait-Width $edited.FullName 180
@@ -438,8 +470,8 @@ try {
     Resize-Window $instance 900
     $after=Get-WindowBounds $h
     if ([Math]::Abs(($before.Right-$before.Left)-($after.Right-$after.Left)) -lt 70) { throw 'Window size did not actually change.' }
-    $resized=Measure-Columns $h $wider.NameRight $wider.Y
-    Assert-Near $resized.NameRight $wider.NameRight 6 'Name separator ignores viewport resize'
+    $resized=Measure-Columns $h 180 $dateWidth
+    Assert-Near ($resized.NameRight-$resized.Origin) ($wider.NameRight-$wider.Origin) 6 'Name separator ignores viewport resize'
     Assert-Near ($resized.DateRight-$resized.NameRight) ($wider.DateRight-$wider.NameRight) 6 'Date width ignores viewport resize'
     Capture-Proof $h '04-window-resized'
     Close-ByX $instance
@@ -448,8 +480,8 @@ try {
 
     $instance=Open-Fixture $edited.FullName $false
     Resize-Window $instance 900
-    $restored=Measure-Columns $instance.Handle $wider.NameRight $wider.Y
-    Assert-Near $restored.NameRight $resized.NameRight 6 'Reopened actual Name boundary'
+    $restored=Measure-Columns $instance.Handle 180 $dateWidth
+    Assert-Near ($restored.NameRight-$restored.Origin) ($resized.NameRight-$resized.Origin) 6 'Reopened actual Name boundary'
     Assert-Near ($restored.DateRight-$restored.NameRight) ($resized.DateRight-$resized.NameRight) 6 'Reopened actual Date width'
     Capture-Proof $instance.Handle '05-after-X-reopen'
     if ((Read-Preference 'list_column_size_mode') -cne 'auto') { throw 'Manual folder drag changed the global automatic preference.' }
@@ -458,7 +490,7 @@ try {
 
     $instance=Open-Fixture $other.FullName $true
     $untouched=Measure-Columns $instance.Handle
-    Assert-Near $untouched.NameRight $initial.NameRight 18 'Untouched sibling still autofits'
+    Assert-Near ($untouched.NameRight-$untouched.Origin) ($initial.NameRight-$initial.Origin) 18 'Untouched sibling still autofits'
     $otherWidths=Read-Widths $other.FullName
     if (@($otherWidths.PSObject.Properties).Count -ne 0) { throw 'Viewing the untouched sibling created manual widths.' }
     Capture-Proof $instance.Handle '06-untouched-auto-folder'
@@ -469,6 +501,11 @@ try {
     Write-Host 'PASS actual header drag left to minimum, expand, neighbor displacement, resize, X/reopen, per-folder persistence and untouched automatic folder.'
     Close-ByX $instance
     $instance=$null
+} catch {
+    if ($instance -and -not $instance.Process.HasExited -and [LocalSearchCapture]::GetForegroundWindow() -eq $instance.Handle) {
+        try { Capture-Proof $instance.Handle 'failure-actual-window' } catch { Write-Warning "Capture failure: $_" }
+    }
+    throw
 } finally {
     if ($instance -and -not $instance.Process.HasExited) {
         $null=$instance.Process.CloseMainWindow()

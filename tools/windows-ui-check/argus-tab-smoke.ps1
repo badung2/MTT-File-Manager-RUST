@@ -602,19 +602,56 @@ function Open-FirstExplorer {
 }
 function Assert-ReopenedExplorer([string]$ExpectedPath) {
     Ensure-Foreground
-    $matched=$false
-    for ($attempt=0;$attempt -lt 6;$attempt++) {
-        [Windows.Forms.SendKeys]::SendWait('^l')
-        Start-Sleep -Milliseconds 350
-        [Windows.Forms.Clipboard]::SetText('MTT proof sentinel')
-        [Windows.Forms.SendKeys]::SendWait('^c')
-        Start-Sleep -Milliseconds 500
-        if ([ArgusDesktopProbe]::GetForegroundWindow() -ne $hwnd) { throw 'Explorer address lost verified focus.' }
-        $address=[string]([Windows.Forms.Clipboard]::GetText())
-        if ($address.TrimEnd('\') -eq $ExpectedPath.TrimEnd('\')) { $matched=$true; break }
-    }
-    if (-not $matched) { throw "Current-location Explorer tab did not restore prior actual path. '$address' vs '$ExpectedPath'." }
-    [Windows.Forms.SendKeys]::SendWait('{ESC}')
+    # The actual visible breadcrumb is generated from current_path, while the
+    # row widget exposes the name of a rendered listing item. A clipboard
+    # sentinel after Ctrl+L is not a valid folder probe when keyboard focus
+    # has not yet returned from the embedded native child. Verify the full
+    # path through the real accessible navigation controls instead of assuming
+    # that an unrelated keyboard shortcut changed the clipboard.
+    $drive=[IO.Path]::GetPathRoot($ExpectedPath).TrimEnd('\')
+    $segments=@($ExpectedPath.Substring($drive.Length).Trim('\').Split('\') | Where-Object { $_ })
+    $observed=Wait-Until {
+        try {
+            $root=[Windows.Automation.AutomationElement]::FromHandle($hwnd)
+            $buttons=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button)
+            $frame=Rect $hwnd
+            $scale=[ArgusDesktopProbe]::GetDpiForWindow($hwnd)/96.0
+            $breadcrumbs=@($root.FindAll([Windows.Automation.TreeScope]::Descendants,$buttons) | ForEach-Object {
+                $item=$_; $rect=$item.Current.BoundingRectangle
+                if ($item.Current.ProcessId -eq $app.Id -and -not $item.Current.IsOffscreen -and $rect.Width -gt 2 -and
+                    $rect.Top -ge ($frame.T+37*$scale) -and $rect.Bottom -le ($frame.T+86*$scale)) {
+                    [pscustomobject]@{name=$item.Current.Name;left=$rect.Left;top=$rect.Top;right=$rect.Right;bottom=$rect.Bottom}
+                }
+            } | Sort-Object left)
+            $leaf=$segments[-1]
+            # The tab title has the same text but is in the upper row, outside
+            # this breadcrumb band. Ensure drive letter and every component
+            # appear in order in the same row, with the final actual folder.
+            $driveItem=$breadcrumbs | Where-Object {$_.name -ieq $drive -or $_.name.EndsWith("($drive)",[StringComparison]::OrdinalIgnoreCase)} | Select-Object -First 1
+            if (-not $driveItem) { return }
+            $right=$driveItem.right
+            $matched=@($driveItem)
+            foreach ($segment in $segments) {
+                $part=$breadcrumbs | Where-Object {$_.left -ge ($right-2) -and $_.name -ieq $segment} | Select-Object -First 1
+                if (-not $part) { return }
+                $matched+= $part
+                $right=$part.right
+            }
+            if ($matched[-1].name -ine $leaf) { return }
+            $item=Find-Name 'synthetic.txt'
+            if (-not $item -or $item.Current.ProcessId -ne $app.Id -or $item.Current.BoundingRectangle.Top -lt ($frame.T+100*$scale)) { return }
+            $sentinel=$item.Current.BoundingRectangle
+            [pscustomobject]@{
+                expectedPath=$ExpectedPath; observedDrive=$driveItem.name
+                observedSegments=@($matched | ForEach-Object name)
+                breadcrumbBounds=$matched; visibleFixtureRow=$item.Current.Name
+                fixtureRowBounds=@($sentinel.Left,$sentinel.Top,$sentinel.Right,$sentinel.Bottom)
+                foregroundHwnd=$hwnd.ToInt64(); pid=$app.Id; explorerTabs=@(Explorer-Closes).Count
+            }
+        } catch { Write-Host "Breadcrumb observation pending: $($_.Exception.Message)" }
+    } 'real complete current-folder breadcrumb and visible fixture row' 10
+    $observed | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $shots 'restored-current-path-ui.json') -Encoding UTF8
+    Write-Host "PASS actual restored current path: $($observed.observedSegments -join ' > '), fixture row $($observed.visibleFixtureRow)"
     # Wait for the ordinary asynchronous preference writer, then check the
     # actual active view (not only the seeded global default) and preview flag.
     Start-Sleep -Milliseconds 1600
@@ -988,11 +1025,13 @@ try {
         $child=Close-ExplorerTabs $id3
         Capture '07a-argus-only'
         $telemetry.argus_only_proof+= [ordered]@{stage='all-explorer-tabs-closed'; explorerTabs=0; sameArgusPid=$id3; visible=$true}
+        Write-Telemetry
         Open-FirstExplorer
         Assert-ReopenedExplorer $fixture.FullName
         Capture '07b-explorer-restored'
         if (-not (Get-Process -Id $id3 -ErrorAction SilentlyContinue)) { throw 'Reopening Explorer stopped the hidden Argus.' }
         $telemetry.argus_only_proof+= [ordered]@{stage='plus-explorer-restored'; explorerTabs=1; sameArgusPid=$id3; argusHidden=$true; currentPathRestored=$true; actualSavedView='list'; actualSavedPreview=$false}
+        Write-Telemetry
         Click-Name 'Close Task Manager'
         $null=Wait-Until { -not (Find-Name 'Close Task Manager') -and @(Explorer-Closes).Count -eq 1 -and -not (Probe-Child) } 'closing Argus preserves the reopened Explorer' 5
         Open-Argus
