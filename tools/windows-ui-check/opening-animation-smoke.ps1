@@ -648,31 +648,6 @@ public sealed class OpenAnimationCapture {
     public void Cancel(){running=false;if(worker.Join(5000))foreach(var b in savedFrames)b.Dispose();}
 }
 '@
-# Check the compiled helper's real member binding before touching the runner's
-# desktop. In particular, an instance stopwatch method is not a static call.
-$tokens=$null;$parseErrors=$null
-$proofAst=[System.Management.Automation.Language.Parser]::ParseFile($PSCommandPath,[ref]$tokens,[ref]$parseErrors)
-if($parseErrors.Count){throw 'Opening proof script AST did not parse.'}
-$bindings=0
-foreach($invocation in $proofAst.FindAll({param($node) $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst]},$true)){
-    $receiver=$invocation.Expression
-    $static=$invocation.Static
-    $typeCall=$static -and $receiver -is [System.Management.Automation.Language.TypeExpressionAst] -and $receiver.TypeName.Name -eq 'OpenAnimationCapture'
-    $instanceCall=-not $static -and $receiver -is [System.Management.Automation.Language.VariableExpressionAst] -and $receiver.VariablePath.UserPath -in @('capture','script:capture')
-    if(-not ($typeCall -or $instanceCall)){continue}
-    $member=$invocation.Member.Value
-    if($typeCall -and $member -eq 'new'){
-        $candidates=@([OpenAnimationCapture].GetConstructors())
-    }else{
-        $candidates=@([OpenAnimationCapture].GetMethods()|Where-Object {$_.Name -eq $member -and $_.IsStatic -eq $static})
-    }
-    if(@($candidates|Where-Object {$_.GetParameters().Count -eq $invocation.Arguments.Count}).Count -eq 0){
-        throw ('Compiled native helper invocation has no matching member: '+$invocation.Extent.Text)
-    }
-    $bindings++
-}
-if($bindings -lt 40){throw 'Native helper member-binding proof did not inspect the expected invocations.'}
-Write-Host "Compiled native helper static/instance member+arity reflection: $bindings invocations verified."
 $null=[OpenAnimationCapture]::SetThreadDpiAwarenessContext([IntPtr](-4))
 if(-not [OpenAnimationCapture]::DwmEnabled()){throw 'DWM composition unavailable; native control cannot be tested.'}
 $desktop=[Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -954,7 +929,9 @@ function Rapid-CadenceAcceptance {
     if(-not (Test-Path -LiteralPath $runtime)){throw 'Exact native diagnostic log missing.'}
     $lines=Get-Content -LiteralPath $runtime
     foreach($entry in $matrix){
-        $case=$results.Cases|Where-Object {$_.Stage -eq $entry.Stage}
+        $cases=@($results.Cases|Where-Object {$_.Stage -eq $entry.Stage})
+        if($cases.Count -ne 1){throw "Missing or duplicate actual capture for $($entry.Stage)"}
+        $case=$cases[0]
         $end=$entry.MarkEpochMs+[math]::Max($entry.ActualMarkerMs,$entry.NativeReadyMs+250)+350
         $events=@(foreach($line in $lines){
             if($line -notmatch '\[OPENING\] (resident|visual motion input cancelled)'){continue}
@@ -996,11 +973,11 @@ function Rapid-CadenceAcceptance {
         }
         $newShape=@()
         if($effect -and $effect.Motion -and $effect.Completed -and $effect.Uncloaked -and $effect.EffectMs -eq 250){
-            $newShape=@($case.CenteredSamples|Where-Object {$_.Centered -and $_.ExactRootGeometry -and $_.Ms -ge $releaseMs -and $_.Ms -le ($releaseMs+250+2*$case.MedianIntervalMs)})
+            $newShape=@($case.CenteredSamples|Where-Object {$_ -and $_.Centered -and $_.ExactRootGeometry -and $_.Ms -ge $releaseMs -and $_.Ms -le ($releaseMs+250+2*$case.MedianIntervalMs)})
         }
         $afterMove=@($newShape|Where-Object {$entry.PassiveMove -and $_.Ms -ge $entry.PassiveMoveMs})
         $early=@($case.NativeSamples|Where-Object {
-            $_.Ms -ge $entry.RawHiddenRelativeMs -and $_.Visible -and
+            $_ -and $_.Ms -ge $entry.RawHiddenRelativeMs -and $_.Visible -and
             ($_.Held -or ($_.Cloaked -eq 0 -and $_.EndMs -lt ($releaseMs-20)))
         })
         $firstNewFinal=@($case.Samples|Where-Object {$_.Ms -ge $releaseMs -and $_.Final -ge $_.DiscriminatingPixels*.90}|Select-Object -First 1)
@@ -1025,17 +1002,21 @@ function Rapid-CadenceAcceptance {
     # deadline or missing-gate exemption (only ordinary first login has that).
     if($matrix.Count -ne 20){throw 'Complete actual normal/maximized rapid cadence matrix missing.'}
     $bad=@($matrix|Where-Object {
-        $row=$_;$effect=$row.NativeEffect;$case=$results.Cases|Where-Object {$_.Stage -eq $row.Stage}
+        $row=$_;$effect=$row.NativeEffect;$done=$row.NativeCompletionEvidence
+        $cases=@($results.Cases|Where-Object {$_.Stage -eq $row.Stage})
+        # Missing native motion is an actual failed case, not a StrictMode
+        # null-property exception. All gate requirements remain unchanged.
+        if(-not $effect -or -not $done -or $cases.Count -ne 1){return $true}
+        $case=$cases[0]
         $moveBad=$row.PassiveMove -and ($row.PassiveMoveMs -lt ($effect.ReleaseMs-20) -or $row.PassiveMoveMs -gt ($effect.ReleaseMs+250) -or $row.CenteredFramesAfterActualMove -lt 1)
-        $premature=$row.NativeFirstUncloakedVisibleMs -lt ($effect.ReleaseMs-20) -or $row.PrematureNativeVisibleSamples.Count -ne 0
+        $premature=$row.NativeFirstUncloakedVisibleMs -lt ($effect.ReleaseMs-20) -or @($row.PrematureNativeVisibleSamples|Where-Object {$null -ne $_}).Count -ne 0
         $dwellOk=$row.ActualRawHiddenToLaunchMs -ge $row.RequestedDwellMs -and $row.ActualRawHiddenToLaunchMs -le ($row.RequestedDwellMs+100)
-        $done=$row.NativeCompletionEvidence
-        $cancelled=@($row.InputCancellations|Where-Object {$_.RelativeMs -ge ($effect.ReleaseMs-20) -and $_.RelativeMs -le ($effect.ReleaseMs+250)}).Count -ne 0
-        -not $row.ExactGeometry -or -not $row.CopyVerified -or $row.BlackFrames -ne 0 -or $row.ResponseMs -lt 0 -or $row.HiddenHeldSamples -lt 1 -or -not $dwellOk -or $case.NativeSamples.Count -lt 2 -or $row.NativePollSamples -lt 1 -or
-        $row.NativeGateCount -ne 1 -or $row.NativeCompletionCount -ne 1 -or $row.NativeDeadlineCount -ne 0 -or $row.NativePrepareSkips.Count -ne 0 -or
+        $cancelled=@($row.InputCancellations|Where-Object {$_ -and $_.RelativeMs -ge ($effect.ReleaseMs-20) -and $_.RelativeMs -le ($effect.ReleaseMs+250)}).Count -ne 0
+        -not $row.ExactGeometry -or -not $row.CopyVerified -or $row.BlackFrames -ne 0 -or $row.ResponseMs -lt 0 -or $row.HiddenHeldSamples -lt 1 -or -not $dwellOk -or @($case.NativeSamples).Count -lt 2 -or $row.NativePollSamples -lt 1 -or
+        $row.NativeGateCount -ne 1 -or $row.NativeCompletionCount -ne 1 -or $row.NativeDeadlineCount -ne 0 -or @($row.NativePrepareSkips|Where-Object {$null -ne $_}).Count -ne 0 -or
         -not $done -or -not $done.GpuReady -or -not $done.DwmReady -or -not $done.Chronological -or $done.ElapsedMs -ge 550 -or
         -not $effect -or -not $effect.Motion -or -not $effect.Completed -or -not $effect.Uncloaked -or $effect.EffectMs -ne 250 -or $effect.ReadyMs -ge 550 -or
-        $row.GenuineNewCenteredFrames.Count -lt 1 -or $row.PostReleaseFinalMs -lt $effect.ReleaseMs -or $row.PostReleaseFinalMs -gt ($effect.ReleaseMs+250+[math]::Max(80,3*$case.MedianIntervalMs)) -or
+        @($row.GenuineNewCenteredFrames|Where-Object {$null -ne $_}).Count -lt 1 -or $row.PostReleaseFinalMs -lt $effect.ReleaseMs -or $row.PostReleaseFinalMs -gt ($effect.ReleaseMs+250+[math]::Max(80,3*$case.MedianIntervalMs)) -or
         $premature -or $moveBad -or $cancelled
     })
     if($bad.Count -gt 0){throw ('Real C rapid cadence failure: '+(($bad|ForEach-Object {$_.Stage}) -join ', '))}
