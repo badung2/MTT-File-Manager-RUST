@@ -648,6 +648,31 @@ public sealed class OpenAnimationCapture {
     public void Cancel(){running=false;if(worker.Join(5000))foreach(var b in savedFrames)b.Dispose();}
 }
 '@
+# Check the compiled helper's real member binding before touching the runner's
+# desktop. In particular, an instance stopwatch method is not a static call.
+$tokens=$null;$parseErrors=$null
+$proofAst=[System.Management.Automation.Language.Parser]::ParseFile($PSCommandPath,[ref]$tokens,[ref]$parseErrors)
+if($parseErrors.Count){throw 'Opening proof script AST did not parse.'}
+$bindings=0
+foreach($invocation in $proofAst.FindAll({param($node) $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst]},$true)){
+    $receiver=$invocation.Expression
+    $static=$invocation.Static
+    $typeCall=$static -and $receiver -is [System.Management.Automation.Language.TypeExpressionAst] -and $receiver.TypeName.Name -eq 'OpenAnimationCapture'
+    $instanceCall=-not $static -and $receiver -is [System.Management.Automation.Language.VariableExpressionAst] -and $receiver.VariablePath.UserPath -in @('capture','script:capture')
+    if(-not ($typeCall -or $instanceCall)){continue}
+    $member=$invocation.Member.Value
+    if($typeCall -and $member -eq 'new'){
+        $candidates=@([OpenAnimationCapture].GetConstructors())
+    }else{
+        $candidates=@([OpenAnimationCapture].GetMethods()|Where-Object {$_.Name -eq $member -and $_.IsStatic -eq $static})
+    }
+    if(@($candidates|Where-Object {$_.GetParameters().Count -eq $invocation.Arguments.Count}).Count -eq 0){
+        throw ('Compiled native helper invocation has no matching member: '+$invocation.Extent.Text)
+    }
+    $bindings++
+}
+if($bindings -lt 40){throw 'Native helper member-binding proof did not inspect the expected invocations.'}
+Write-Host "Compiled native helper static/instance member+arity reflection: $bindings invocations verified."
 $null=[OpenAnimationCapture]::SetThreadDpiAwarenessContext([IntPtr](-4))
 if(-not [OpenAnimationCapture]::DwmEnabled()){throw 'DWM composition unavailable; native control cannot be tested.'}
 $desktop=[Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -903,7 +928,7 @@ function Rapid-CadenceAcceptance {
                 $capture.Mark();$launchWatch=[Diagnostics.Stopwatch]::StartNew()
                 $launcher=Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) -PassThru
                 $callMs=$launchWatch.Elapsed.TotalMilliseconds
-                $new=[OpenAnimationCapture]::WaitCadenceForeground($appWindow,[uint32]$app.Id,$move)
+                $new=$capture.WaitCadenceForeground($appWindow,[uint32]$app.Id,$move)
                 $responseMs=-1;if([OpenAnimationCapture]::Responds($appWindow)){$responseMs=$capture.ElapsedSinceMark()}
                 $null=Wait-Until {$launcher.HasExited} 'secondary launcher exits' 12
                 $null=Wait-FileMarker $appWindow;$markerMs=$capture.ElapsedSinceMark()
