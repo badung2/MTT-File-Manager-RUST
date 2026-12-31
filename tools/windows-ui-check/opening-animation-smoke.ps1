@@ -635,15 +635,38 @@ function Get-ResidentGateEvidence($case,$runtimeLines){
     $gates=@($events|Where-Object {$_.Text -match '\[OPENING\] resident ready gate cloaked'})
     $completions=@($events|Where-Object {$_.Text -match '\[OPENING\] resident completion '})
     $releases=@($events|Where-Object {$_.Text -match '\[OPENING\] resident compositor_motion='})
-    if($gates.Count -ne 1 -or $completions.Count -ne 1 -or $releases.Count -ne 1){throw "Exact single gate/completion/release not found inside UTC capture interval for $($case.Stage)"}
-    if($gates[0].At -gt $completions[0].At -or $completions[0].At -gt $releases[0].At){throw "Native gate events out of order in $($case.Stage)"}
+    $deadlines=@($events|Where-Object {$_.Text -match '\[OPENING\] resident ready gate deadline; failed open'})
+    if($gates.Count -ne 1 -or $completions.Count -ne 1){throw "Exact single gate/completion not found inside UTC capture interval for $($case.Stage)"}
     $done=[regex]::Match($completions[0].Text,'gpu_ready=(true|false) dwm_ready=(true|false) gpu_ms=(\d+) dwm_ms=(\d+) elapsed_ms=(\d+)')
+    if(-not $done.Success){throw "Native gate evidence parse failure $($case.Stage)"}
+    if($case.Stage -eq 'bd-prewarm-first-reopen-on' -and $deadlines.Count -eq 1 -and $releases.Count -eq 0){
+        # Exact native timer-first path: expire() released the cloak and
+        # cancelled this pending generation before the worker reported its
+        # unsuccessful GPU wait. No handle_ready() release log is expected.
+        # Do not invent an uncloak-success log; actual geometry must prove it.
+        $readyMs=$deadlines[0].At-$gates[0].At
+        $elapsed=[int]$done.Groups[5].Value
+        if($readyMs -lt 550 -or $elapsed -lt 550 -or $deadlines[0].At -gt $completions[0].At -or
+           [math]::Abs(($completions[0].At-$gates[0].At)-$elapsed) -gt 25 -or
+           $done.Groups[1].Value -ne 'false' -or $done.Groups[2].Value -ne 'false' -or [int]$done.Groups[4].Value -ne 0 -or
+           @($events|Where-Object {$_.Text -match 'resident uncloak failed'}).Count -gt 0){
+            throw 'First hidden timer-first fallback did not match its exact canceled native completion.'
+        }
+        return [pscustomobject]@{
+            Stage=$case.Stage;CaptureStartEpochMs=$case.MarkEpochMs;GateEpochMs=$gates[0].At;CompletionEpochMs=$completions[0].At
+            ReleaseEpochMs=$null;DeadlineEpochMs=$deadlines[0].At;ReleaseKind='timer-first-deadline'
+            GpuReady=$false;DwmReady=$false;GpuWaitMs=[int]$done.Groups[3].Value;DwmWaitMs=0;ElapsedMs=$elapsed
+            Motion=$false;Completed=$false;Uncloaked=$null;ReadyMs=$readyMs
+        }
+    }
+    if($releases.Count -ne 1 -or $deadlines.Count -ne 0){throw "Exact single release not found or unexpected deadline inside UTC capture interval for $($case.Stage)"}
+    if($gates[0].At -gt $completions[0].At -or $completions[0].At -gt $releases[0].At){throw "Native gate events out of order in $($case.Stage)"}
     $reveal=[regex]::Match($releases[0].Text,'compositor_motion=(true|false) completed=(true|false) uncloak=(true|false) ready_ms=(\d+)')
-    if(-not $done.Success -or -not $reveal.Success){throw "Native gate evidence parse failure $($case.Stage)"}
+    if(-not $reveal.Success){throw "Native gate release parse failure $($case.Stage)"}
     $readyMs=[int]$reveal.Groups[4].Value
     if([math]::Abs(($releases[0].At-$gates[0].At)-$readyMs) -gt 25){throw "Native gate elapsed time inconsistent with exact logged interval $($case.Stage)"}
     [pscustomobject]@{
-        Stage=$case.Stage;CaptureStartEpochMs=$case.MarkEpochMs;GateEpochMs=$gates[0].At;CompletionEpochMs=$completions[0].At;ReleaseEpochMs=$releases[0].At
+        Stage=$case.Stage;CaptureStartEpochMs=$case.MarkEpochMs;GateEpochMs=$gates[0].At;CompletionEpochMs=$completions[0].At;ReleaseEpochMs=$releases[0].At;DeadlineEpochMs=$null;ReleaseKind='worker-first'
         GpuReady=($done.Groups[1].Value -eq 'true');DwmReady=($done.Groups[2].Value -eq 'true');GpuWaitMs=[int]$done.Groups[3].Value
         DwmWaitMs=[int]$done.Groups[4].Value;ElapsedMs=[int]$done.Groups[5].Value;Motion=($reveal.Groups[1].Value -eq 'true')
         Completed=($reveal.Groups[2].Value -eq 'true');Uncloaked=($reveal.Groups[3].Value -eq 'true');ReadyMs=$readyMs
@@ -769,8 +792,10 @@ with sqlite3.connect(p) as db:
                 # HWND/PID/maximized geometry, and actually copy the file.
                 $geometry=$results.Windows|Where-Object {$_.Stage -eq $stage}
                 $repeat=$results.Windows|Where-Object {$_.Stage -eq 'bd-prewarm-repeat-reopen-on'}
-                $fallback=$trace.GpuReady -and -not $trace.DwmReady -and $trace.DwmWaitMs -eq 0 -and
-                    -not $trace.Motion -and $trace.Uncloaked -and $trace.ElapsedMs -ge 550 -and
+                $workerDeadline=$trace.ReleaseKind -eq 'worker-first' -and $trace.GpuReady -and $trace.Uncloaked
+                $timerDeadline=$trace.ReleaseKind -eq 'timer-first-deadline' -and -not $trace.GpuReady -and $null -eq $trace.Uncloaked
+                $fallback=($workerDeadline -or $timerDeadline) -and -not $trace.DwmReady -and $trace.DwmWaitMs -eq 0 -and
+                    -not $trace.Motion -and $trace.ElapsedMs -ge 550 -and
                     $trace.ReadyMs -ge 550 -and $trace.ReadyMs -le (550+$tolerance) -and
                     $case[0].CoherentOpeningFrames -eq 0 -and $geometry.Hwnd -eq $results.HiddenLogon.Root -and
                     $geometry.Hwnd -eq $repeat.Hwnd -and $geometry.Pid -eq $repeat.Pid -and
@@ -833,14 +858,15 @@ with sqlite3.connect(p) as db:
     }
     # Check the product's own exact native fence/DWM readiness, not just pixel
     # movement from a window-manager geometry change. Diagnostics opted in above.
-    $expectedFallbacks=if($null -ne $results.FirstHiddenDeadlineFallback){1}else{0}
-    if(@($runtimeLines|Where-Object {$_ -match '\[OPENING\] resident compositor_motion=false completed=false'}).Count -ne $expectedFallbacks){throw 'Unexpected additional native gate fallback.'}
+    $workerFallbacks=if($null -ne $results.FirstHiddenDeadlineFallback -and $results.FirstHiddenDeadlineFallback.Trace.ReleaseKind -eq 'worker-first'){1}else{0}
+    $timerFallbacks=if($null -ne $results.FirstHiddenDeadlineFallback -and $results.FirstHiddenDeadlineFallback.Trace.ReleaseKind -eq 'timer-first-deadline'){1}else{0}
+    if(@($runtimeLines|Where-Object {$_ -match '\[OPENING\] resident compositor_motion=false completed=false'}).Count -ne $workerFallbacks -or
+       @($runtimeLines|Where-Object {$_ -match '\[OPENING\] resident ready gate deadline; failed open'}).Count -ne $timerFallbacks){throw 'Unexpected additional native gate fallback.'}
     if(@($runtimeLines|Where-Object {$_ -match '\[OPENING\] cold compositor_motion=true'}).Count -lt 1 -or
        @($runtimeLines|Where-Object {$_ -match '\[OPENING\] resident compositor_motion=true'}).Count -lt 1 -or
        @($runtimeLines|Where-Object {$_ -match '\[OPENING\] cold compositor_motion=false'}).Count -lt 1 -or
        @($runtimeLines|Where-Object {$_ -match '\[OPENING\] resident compositor_motion=false completed=true uncloak=true'}).Count -lt 1 -or
-       @($runtimeLines|Where-Object {$_ -match '\[OPENING\] resident completion gpu_ready=true dwm_ready=true'}).Count -lt 5 -or
-       @($runtimeLines|Where-Object {$_ -match '\[OPENING\] resident ready gate deadline'}).Count -gt 0){throw 'Expected genuine native completed reveal, OS-disabled fallback, and no deadline fail-open on this supported fixture.'}
+       @($runtimeLines|Where-Object {$_ -match '\[OPENING\] resident completion gpu_ready=true dwm_ready=true'}).Count -lt 5){throw 'Expected genuine native completed reveal and OS-disabled fallback on this supported fixture.'}
     Write-Host 'Actual opening content, native responsiveness, no solid black frames, physical shortcut, hidden resident login command, repeated same-HWND restore, OS animation off/on and original close verified.'
 } catch {
     $results.Error=$_.Exception.Message;throw
