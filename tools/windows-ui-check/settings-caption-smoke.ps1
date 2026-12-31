@@ -2,6 +2,8 @@
 param(
     [Parameter(Mandatory=$true)][string]$ReleaseDirectory,
     [switch]$ExpectBroken,
+    [switch]$VerifyPagesOnly,
+    [ValidateSet('light','dark')][string]$VerificationTheme='light',
     [string]$OutputDirectory=(Join-Path $env:GITHUB_WORKSPACE 'settings-caption-proof')
 )
 $ErrorActionPreference = 'Stop'
@@ -71,6 +73,16 @@ public static class MttSettingsCaptionProbe {
         mouse_event(2,0,0,0,UIntPtr.Zero); Thread.Sleep(80); mouse_event(4,0,0,0,UIntPtr.Zero);
         return true;
     }
+    public static void Move(IntPtr hwnd,int x,int y) {
+        if(GetForegroundWindow()!=hwnd || GetAncestor(WindowFromPoint(new Point {X=x,Y=y}),2)!=hwnd)
+            throw new InvalidOperationException("Pointer does not belong to the verified settings window");
+        if(!SetCursorPos(x,y)) throw new InvalidOperationException("Pointer move failed");
+    }
+    public static void Wheel(IntPtr hwnd,int x,int y,int delta) {
+        Move(hwnd,x,y); Thread.Sleep(150);
+        if(GetForegroundWindow()!=hwnd) throw new InvalidOperationException("Settings lost focus");
+        mouse_event(0x0800,0,0,delta,UIntPtr.Zero);
+    }
     public static bool Focus(IntPtr hwnd) {
         SetWindowPos(hwnd,new IntPtr(-1),0,0,0,0,0x0013);
         Thread.Sleep(700);
@@ -114,6 +126,8 @@ if ($matches.Count -ne 1) { throw 'Expected one release executable.' }
 $state = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MTT-File-Manager\state\app_state.db'
 if (Test-Path $state) { throw 'Expected a clean CI app profile.' }
 $env:MTT_CAPTION_FIXTURE_STATE = $state
+$env:MTT_CAPTION_PAGES_ONLY = if ($VerifyPagesOnly) { '1' } else { '0' }
+$env:MTT_CAPTION_THEME = $VerificationTheme
 @'
 import json, os, sqlite3
 from pathlib import Path
@@ -121,10 +135,11 @@ p = Path(os.environ["MTT_CAPTION_FIXTURE_STATE"])
 p.parent.mkdir(parents=True, exist_ok=True)
 with sqlite3.connect(p) as db:
     db.execute("CREATE TABLE user_preferences (key TEXT PRIMARY KEY, value TEXT)")
+    large = os.environ.get('MTT_CAPTION_PAGES_ONLY') == '1'
     db.executemany("INSERT INTO user_preferences VALUES (?,?)", [
-        ("language","ko-KR"),("theme_mode","light"),("interface_scale","1"),
+        ("language","ko-KR"),("theme_mode",os.environ['MTT_CAPTION_THEME']),("interface_scale","1"),
         ("window_width","980"),("window_height","650"),("window_is_maximized","false"),
-        ("minimize_to_tray","false"),("settings_window_geometry",json.dumps({"x":75.0,"y":0.0,"width":700.0,"height":460.0}))
+        ("minimize_to_tray","false"),("settings_window_geometry",json.dumps({"x":75.0,"y":0.0,"width":800.0 if large else 700.0,"height":620.0 if large else 460.0}))
     ])
 '@ | python -
 if ($LASTEXITCODE) { throw 'Could not create settings fixture profile.' }
@@ -213,6 +228,100 @@ with sqlite3.connect(uri,uri=True) as db:
             Start-Sleep -Milliseconds 250
         }
         throw 'No visible, enabled settings close button.'
+    }
+    if ($VerifyPagesOnly) {
+        function Find-VisibleSetting([string]$Name,[switch]$Button) {
+            $root=[Windows.Automation.AutomationElement]::FromHandle($hwnd)
+            $filter=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$Name)
+            foreach ($element in $root.FindAll([Windows.Automation.TreeScope]::Descendants,$filter)) {
+                $b=$element.Current.BoundingRectangle
+                if ($element.Current.IsOffscreen -or $b.IsEmpty -or -not $element.Current.IsEnabled) { continue }
+                if ($Button -and $element.Current.ControlType -ne [Windows.Automation.ControlType]::Button) { continue }
+                return $element
+            }
+            return $null
+        }
+        function Wait-VisibleSetting([string]$Name,[switch]$Button) {
+            for ($i=0;$i -lt 35;$i++) {
+                $element=Find-VisibleSetting $Name -Button:$Button
+                if ($element) { return $element }
+                Start-Sleep -Milliseconds 200
+            }
+            throw "Expected visibly rendered settings UIA label '$Name'"
+        }
+        function Click-SettingsNav([string]$Name,[string]$VerifiedPageLabel) {
+            $nav=Wait-VisibleSetting $Name -Button
+            $b=$nav.Current.BoundingRectangle
+            $x=[int]($b.Left+$b.Width/2); $y=[int]($b.Top+$b.Height/2)
+            if ([MttSettingsCaptionProbe]::GetForegroundWindow() -ne $hwnd -or
+                [MttSettingsCaptionProbe]::Hit($hwnd,$x,$y) -ne 1 -or
+                -not [MttSettingsCaptionProbe]::Click($hwnd,$x,$y)) { throw "Native click failed for $Name" }
+            Write-Host "Actual pointer clicked '$Name' at $x,$y, bounds=$b"
+            $null=Wait-VisibleSetting $VerifiedPageLabel
+            Start-Sleep -Milliseconds 650
+            $null=Wait-VisibleSetting $VerifiedPageLabel
+            $close=Get-SettingsClose
+            if (-not $close) { throw 'Settings closed unexpectedly during page navigation.' }
+            [MttSettingsCaptionProbe]::Move($hwnd,[int]($close.Left-130),[int]($close.Top+$close.Height/2))
+            Start-Sleep -Milliseconds 350
+        }
+        function Assert-NoSmoothScroll([string]$Surface) {
+            $root=[Windows.Automation.AutomationElement]::FromHandle($hwnd)
+            $names=@($root.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name })
+            if ($names | Where-Object { $_ -match '부드러운 스크롤|Smooth scroll' }) { throw "Hidden smooth-scroll setting is exposed on $Surface" }
+            $names | Sort-Object -Unique | Set-Content -Encoding UTF8 (Join-Path $out.FullName ($Surface+'-uia.txt'))
+        }
+        $null=Open-Settings
+        $null=Wait-VisibleSetting '언어 및 지역'
+        Start-Sleep -Milliseconds 700
+        $g=Read-SettingsGeometry
+        Capture-Settings 'general'
+        Click-SettingsNav '모양' '테마 및 글꼴'
+        Capture-Settings 'appearance'
+        Click-SettingsNav '그래픽' '그래픽 렌더러'
+        Assert-NoSmoothScroll 'graphics-top'
+        Capture-Settings 'graphics'
+        # Inspect the bottom of the Graphics page too; absence on the first
+        # visible viewport alone would not prove that a control was removed.
+        $client=[MttSettingsCaptionProbe]::ClientBounds($hwnd)
+        $scrollX=[int]($client.Left+$g.x+$g.width-28)
+        $scrollY=[int]($client.Top+$g.y+$g.height*.65)
+        for ($j=0;$j -lt 3;$j++) {
+            [MttSettingsCaptionProbe]::Wheel($hwnd,$scrollX,$scrollY,-120)
+            Start-Sleep -Milliseconds 300
+            Assert-NoSmoothScroll ('graphics-scroll-'+$j)
+        }
+        $null=Wait-VisibleSetting '동영상 GPU'
+        Capture-Settings 'graphics-bottom'
+        $env:BD_SETTINGS_PROOF_DIR=$out.FullName
+        $env:BD_SETTINGS_PROOF_GEOMETRY=($g | ConvertTo-Json -Compress)
+        $check=@'
+import json,os
+from pathlib import Path
+from PIL import Image,ImageChops
+p=Path(os.environ['BD_SETTINGS_PROOF_DIR']); g=json.loads(os.environ['BD_SETTINGS_PROOF_GEOMETRY'])
+imgs={n:Image.open(p/(n+'.png')).convert('RGB') for n in ('general','appearance','graphics')}
+width,height=imgs['general'].size
+# Compare content only, excluding nav highlights/cursor, outer window and title.
+roi=(int(g['x']+260),int(g['y']+82),min(width-12,int(g['x']+g['width']-18)),min(height-12,int(g['y']+g['height']-18)))
+assert roi[2]>roi[0]+100 and roi[3]>roi[1]+100, roi
+area=(roi[2]-roi[0])*(roi[3]-roi[1]); result={}
+for a,b in [('general','appearance'),('general','graphics'),('appearance','graphics')]:
+    assert imgs[a].size==imgs[b].size, (a,b)
+    diff=sum(max(rgb)>20 for rgb in ImageChops.difference(imgs[a].crop(roi),imgs[b].crop(roi)).getdata())
+    result[a+'-vs-'+b]=diff
+    assert diff>=max(1800,area*.015),(a,b,diff,area)
+print('Actual content pixel differences:',result,'ROI=',roi)
+(p/'distinct-pages.json').write_text(json.dumps({'region':roi,'changed_pixels':result},indent=2))
+'@
+        $check | python -
+        if ($LASTEXITCODE) { throw 'Settings page captures do not prove distinct rendered content.' }
+        $close=Get-SettingsClose
+        if (-not $close -or -not [MttSettingsCaptionProbe]::Click($hwnd,[int]($close.Left+$close.Width/2),[int]($close.Top+$close.Height/2))) { throw 'Could not close verified settings pages.' }
+        Start-Sleep -Milliseconds 500
+        if (Get-SettingsClose) { throw 'Page verification left settings open.' }
+        Write-Host 'PASS: actual pointer selected Appearance and Graphics, unique content labels and content-only pixel differences proved page changes; smooth-scroll absent including Graphic settings bottom.'
+        return
     }
     $rootBefore=Get-Bounds
     # Record native top-strip hit-test values before opening the modal.

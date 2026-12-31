@@ -1,0 +1,41 @@
+name: Verify distinct BD Explorer settings pages from the existing artifact
+on:
+  push:
+    branches: [magi/20261231-bd-settings-pages-proof]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  distinct-pages:
+    name: Distinct appearance and graphics settings in ${{ matrix.theme }} theme
+    runs-on: windows-2025
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        theme: [light, dark]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Windows-x64
+          run-id: 52885565916
+          github-token: ${{ github.token }}
+          path: tested-release
+      - name: Prove actual rendered distinct pages and absence of smooth scrolling toggle
+        run: |
+          if ((Get-FileHash -LiteralPath tested-release/mtt-file-manager.exe -Algorithm SHA256).Hash -ne '4CEEBF729B2D71B5CBB4ADFB95247F779550AC13A3109E26A0C6C4162DFC0380') { throw 'Candidate SHA mismatch' }
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/settings-caption-smoke.ps1 -ReleaseDirectory tested-release -VerifyPagesOnly -OutputDirectory "$env:GITHUB_WORKSPACE/settings-pages-proof" -VerificationTheme ${{ matrix.theme }}
+          if ($LASTEXITCODE) { throw 'Distinct settings proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Settings-Pages-${{ matrix.theme }}
+          path: settings-pages-proof/
+          if-no-files-found: warn
+          retention-days: 7
