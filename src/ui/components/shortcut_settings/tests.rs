@@ -145,7 +145,7 @@ fn capture_hint_and_validation_errors_do_not_move_reset_buttons() {
         render_frame(&ctx, &mut shortcuts, &mut editor);
     }
     let baseline = reset_positions(&render_frame(&ctx, &mut shortcuts, &mut editor));
-    assert_eq!(baseline.len(), ShortcutAction::CONFIGURABLE_COUNT);
+    assert_eq!(baseline.len(), visible_shortcut_actions().count());
 
     editor.begin_capture(ShortcutAction::GoBack);
     for error in [

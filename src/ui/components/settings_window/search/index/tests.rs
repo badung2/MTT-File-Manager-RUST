@@ -1,6 +1,20 @@
 use super::*;
-use crate::app::shortcuts::ShortcutBinding;
+use crate::app::shortcuts::{ShortcutAction, ShortcutBinding};
 use eframe::egui;
+
+#[test]
+fn hidden_controls_are_not_exposed_in_settings_search() {
+    let indexed = entries("ko-KR", &ShortcutBindings::default(), false);
+    assert!(!indexed
+        .iter()
+        .any(|entry| entry.destination.key == "settings.graphics_interpolation"));
+    assert_eq!(
+        indexed.iter().any(|entry| {
+            entry.destination.key == ShortcutAction::CommandPalette.translation_key()
+        }),
+        crate::ui::command_palette::COMMAND_PALETTE_ENABLED,
+    );
+}
 
 #[test]
 fn every_page_has_unambiguous_localized_targets_and_search_terms() {
@@ -213,7 +227,7 @@ fn results_reflect_language_and_binding_changes_even_with_the_same_query() {
     assert!(results
         .iter()
         .all(|e| e.destination.key != action.translation_key()));
-    for action in ShortcutAction::CONFIGURABLE {
+    for action in visible_shortcut_actions() {
         results.update(&shortcuts.label(action), "en", &shortcuts, false);
         assert!(results
             .iter()
