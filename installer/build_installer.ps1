@@ -52,7 +52,9 @@ if (-not $SkipBuild) {
     try {
         $cargoArguments = @('build', '--release', '--workspace', '--locked', '--target-dir', $buildTargetDir)
         if ($Variant -eq 'NoUpdate') {
-            $cargoArguments += @('--no-default-features', '--features', 'notify-watcher')
+            $cargoArguments += @('--no-default-features', '--features', 'notify-watcher,argus-experiment')
+        } else {
+            $cargoArguments += @('--features', 'argus-experiment')
         }
         Invoke-InstallerCargo $buildRoots $cargoArguments
     } finally {
@@ -64,6 +66,9 @@ if (-not $SkipBuild) {
     }
     $manifest = Get-Content -LiteralPath $buildManifestPath -Raw | ConvertFrom-Json
     if ($manifest.Variant -ne $Variant) { throw 'The existing build is for a different variant.' }
+    if (-not $manifest.PSObject.Properties['ArgusBundling'] -or -not $manifest.ArgusBundling) {
+        throw 'The existing build predates Argus bundling. Run without -SkipBuild first.'
+    }
     if (-not $manifest.PSObject.Properties['BuildPathsChecked'] -or
         $manifest.BuildPathsChecked -isnot [bool] -or -not $manifest.BuildPathsChecked) {
         throw 'The existing build predates the build path check. Run without -SkipBuild first.'
@@ -87,7 +92,7 @@ foreach ($binary in $binaries) {
     }
 }
 if (-not $SkipBuild) {
-    @{ Variant = $Variant; Binaries = $hashes; BuildPathsChecked = $true } |
+    @{ Variant = $Variant; Binaries = $hashes; BuildPathsChecked = $true; ArgusBundling = $true } |
         ConvertTo-Json | Set-Content -LiteralPath $buildManifestPath -Encoding UTF8
 }
 
@@ -253,7 +258,11 @@ Or download:     https://jrsoftware.org/isdl.php
 Write-Host "  Using: $isccCandidates" -ForegroundColor DarkGray
 
 $issFile = "$RepoRoot\installer\setup.iss"
-$compilerArguments = @("/DBuildOutputDir=$buildOutputDir")
+$argusStage = Join-Path $buildTargetDir 'argus-stage'
+& (Join-Path $PSScriptRoot 'stage-argus.ps1') -OutputDirectory $argusStage
+. (Join-Path $PSScriptRoot 'verify-argus-staging.ps1')
+$argusBundle = Get-VerifiedArgusBundle $argusStage
+$compilerArguments = @("/DBuildOutputDir=$buildOutputDir", "/DArgusBundleDir=$argusBundle")
 if ($Variant -eq 'NoUpdate') { $compilerArguments += '/DNoOnlineUpdates=1' }
 & $isccCandidates @compilerArguments $issFile
 if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed (exit code $LASTEXITCODE)" }

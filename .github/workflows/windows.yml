@@ -2,7 +2,7 @@ name: Windows x64 test and build
 
 on:
   push:
-    branches: [main, integrated-kr-installer-candidate]
+    branches: [main, integrated-kr-installer-candidate, magi/20261231-batch-integration]
   workflow_dispatch:
 
 permissions:
@@ -102,7 +102,7 @@ jobs:
           Copy-Item -LiteralPath $env:MTT_TEST_MPV_DLL -Destination $debug
           Copy-Item -LiteralPath $env:MTT_TEST_MPV_DLL -Destination $deps
           $env:PATH = "$debug;$env:PATH"
-          cargo +1.99.0-x86_64-pc-windows-msvc test --locked --workspace
+          cargo +1.99.0-x86_64-pc-windows-msvc test --locked --workspace --features argus-experiment
           if ($LASTEXITCODE) { throw 'Workspace tests failed' }
 
   release-build:
@@ -116,7 +116,7 @@ jobs:
 
       - name: Build x64 release
         run: |
-          cargo +1.99.0-x86_64-pc-windows-msvc build --locked --workspace --release
+          cargo +1.99.0-x86_64-pc-windows-msvc build --locked --workspace --release --features argus-experiment
           if ($LASTEXITCODE) { throw 'Release build failed' }
 
       - name: Stage portable build and notices
@@ -167,7 +167,7 @@ jobs:
 
 
   installer-proof:
-    name: Package and verify installed indexing service
+    name: Package and verify installed indexing and Argus
     runs-on: windows-2025
     needs: release-build
     timeout-minutes: 20
@@ -181,13 +181,15 @@ jobs:
         run: |
           $matches = @(Get-ChildItem -LiteralPath tested-release -Recurse -Filter mtt-file-manager.exe -File)
           if ($matches.Count -ne 1) { throw 'Expected exactly one release executable' }
-          foreach ($script in @('installer/search_service_guard.ps1','installer/package-release.ps1','installer/tests/smoke-installed.ps1','installer/tests/search-installed-ui.ps1')) {
+          foreach ($script in @('installer/search_service_guard.ps1','installer/package-release.ps1','installer/stage-argus.ps1','installer/verify-argus-staging.ps1','installer/tests/smoke-installed.ps1','installer/tests/search-installed-ui.ps1','tools/windows-ui-check/argus-tab-smoke.ps1')) {
             $tokens = $null; $errors = $null
             $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script),[ref]$tokens,[ref]$errors)
             if ($errors.Count) { throw "$script syntax errors: $($errors | Out-String)" }
           }
           ./installer/tests/test_index_cache.ps1
-          ./installer/package-release.ps1 -ReleaseDirectory $matches[0].Directory.FullName -OutputDirectory installer-output
+          $argusStage = Join-Path $env:RUNNER_TEMP 'mtt-argus-stage'
+          ./installer/stage-argus.ps1 -OutputDirectory $argusStage
+          ./installer/package-release.ps1 -ReleaseDirectory $matches[0].Directory.FullName -OutputDirectory installer-output -ArgusBundleDirectory $argusStage
           powershell.exe -NoProfile -Sta -File installer/tests/smoke-installed.ps1 -Installer installer-output/MTT-File-Manager-KR-Setup-x64.exe -ReleaseDirectory $matches[0].Directory.FullName -DisposableCi
           if ($LASTEXITCODE) { throw 'Installer lifecycle test failed' }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -195,6 +197,14 @@ jobs:
           name: MTT-File-Manager-KR-Setup-x64
           path: installer-output/MTT-File-Manager-KR-Setup-x64.exe
           if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: MTT-Argus-Installed-UI-Proof
+          path: ${{ runner.temp }}/mtt-argus-actual-shots/
+          if-no-files-found: ignore
           retention-days: 7
 
   local-search-proof:

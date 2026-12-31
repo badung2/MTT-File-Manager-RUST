@@ -1120,7 +1120,7 @@ settings:
   remember_column_widths_description: "保存并恢复每个文件夹、此电脑和回收站的手动列宽。列的顺序和可见性仍为全局设置。"
   auto_resize_columns_description: "根据内容调整列宽，必要时使用水平滚动。"
   hover_preview: "悬停时显示预览"
-  hover_preview_description: "在列表、网格和全局搜索结果中悬停时显示缩略图及文件/文件夹信息。"
+  hover_preview_description: "仅在内容搜索结果上悬停时显示匹配的源代码行。"
   copy_path_quotes: "复制路径：用引号括起路径"
   copy_path_forward_slashes: "复制路径：使用正斜杠 (/)"
   copy_path_description: "设置“复制路径”（Ctrl+Shift+C）写入的路径格式。引号和反斜杠与文件资源管理器一致。"
@@ -2291,6 +2291,14 @@ copy_engine:
 search_view:
   title: "在 %{folder} 中的搜索结果"
   truncated: "仅显示前 %{count} 个结果。请细化搜索以缩小范围。"
+  scanning: "搜索中… 已检查 %{count} 个文件"
+  cancel: "取消"
+  cancelled: "搜索已取消；部分结果"
+  timed_out: "搜索超时；部分结果"
+  failed: "搜索失败；部分结果"
+  incomplete: "已跳过 %{count} 个无法读取的文件或文件夹"
+  no_matches: "无匹配文件"
+  source_preview: "第 %{line} 行 · %{count} 行匹配"
 cleanup:
   title: "清理文件"
   scanning: "正在查找可清理的文件…"

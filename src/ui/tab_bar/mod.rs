@@ -111,13 +111,29 @@ pub fn render_tab_bar(
         egui::Sense::hover(),
     );
     let layout = if argus.0 {
-        strip::StripLayout::with_extra_width(bar_rect, num_tabs, new_tab_area::ARGUS_TAB_WIDTH)
+        strip::StripLayout::with_pinned_width(bar_rect, num_tabs, new_tab_area::ARGUS_TAB_WIDTH)
     } else {
         strip::StripLayout::new(bar_rect, num_tabs)
     };
     let tab_reorder_active = ctx
         .data(|data| data.get_temp::<usize>(egui::Id::new("tab_reorder_drag")))
         .is_some();
+
+    #[cfg(all(windows, feature = "argus-experiment"))]
+    if layout.pinned.width() > 0.0 {
+        let pinned_action = ui.scope_builder(
+            egui::UiBuilder::new().max_rect(layout.pinned),
+            |ui| {
+                ui.shrink_clip_rect(layout.pinned);
+                new_tab_area::render_argus_tab(
+                    ui, tab_height, backgrounds.hover, text_color, argus.1, &backgrounds,
+                )
+            },
+        ).inner;
+        if !tab_reorder_active && !is_item_dragging {
+            action = pinned_action;
+        }
+    }
 
     let tabs_action = strip::show(
         ui,
@@ -195,8 +211,6 @@ pub fn render_tab_bar(
                     backgrounds.hover,
                     text_color,
                     tab_reorder_active,
-                    argus,
-                    &backgrounds,
                 );
                 if !tab_reorder_active && !is_item_dragging && !matches!(button, TabBarAction::None)
                 {

@@ -17,6 +17,15 @@
     </windowsSettings>
   </application>
 
+  <!-- This build always runs with the user's consent at administrator integrity. -->
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+
   <!-- Request Common Controls v6 (visual styles) -->
   <dependency>
     <dependentAssembly>

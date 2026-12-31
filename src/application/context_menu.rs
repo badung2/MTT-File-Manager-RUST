@@ -267,6 +267,7 @@ pub struct ContextMenuState {
     pub loading_submenu_ids: HashSet<i32>,
     /// Signals that a newly opened menu must discard hover state from the prior session.
     submenu_reset_pending: bool,
+    needs_population: bool,
 }
 
 impl Default for ContextMenuState {
@@ -294,6 +295,7 @@ impl Default for ContextMenuState {
             pending_load_item: None,
             loading_submenu_ids: HashSet::new(),
             submenu_reset_pending: false,
+            needs_population: false,
         }
     }
 }
@@ -313,6 +315,7 @@ impl ContextMenuState {
         is_empty_area: bool,
     ) {
         self.is_open = true;
+        self.needs_population = true;
         self.submenu_reset_pending = true;
         self.position = position;
         self.item_index = item_index;
@@ -348,6 +351,7 @@ impl ContextMenuState {
         primary_is_directory: bool,
     ) {
         self.is_open = true;
+        self.needs_population = true;
         self.submenu_reset_pending = true;
         self.position = position;
         self.item_index = None;
@@ -366,9 +370,16 @@ impl ContextMenuState {
         self.sidebar_folder_target = None;
     }
 
+    /// Once per opening: the view now has the complete request, including the pane
+    /// and every path, so it can try the native menu before building the fallback.
+    pub(crate) fn take_open_request(&mut self) -> bool {
+        self.is_open && std::mem::take(&mut self.needs_population)
+    }
+
     /// Closes the context menu
     pub fn close(&mut self) {
         self.is_open = false;
+        self.needs_population = false;
         self.item_index = None;
         self.target_paths.clear();
         self.folder_targets.clear();

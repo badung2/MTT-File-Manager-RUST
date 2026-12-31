@@ -3,7 +3,7 @@
 ; MTT File Manager - Inno Setup Script
 ; ==========================================================================
 ; Requires: Inno Setup 6.5+ (https://jrsoftware.org/isinfo.php)
-; Build:    ISCC.exe installer\setup.iss
+; Build:    installer\build_installer.ps1
 ; ==========================================================================
 
 #define MyAppName      "MTT File Manager"
@@ -18,6 +18,9 @@
 #define SrcRoot        ".."
 #ifndef BuildOutputDir
   #define BuildOutputDir AddBackslash(SourcePath) + SrcRoot + "\target\release"
+#endif
+#ifndef ArgusBundleDir
+  #error "Stage the pinned Argus binary and matching source before compiling this installer."
 #endif
 #ifdef NoOnlineUpdates
   #define InstallerSuffix "-no-update"
@@ -79,6 +82,13 @@ Type: files; Name: "{app}\unregister_sparse_package.ps1"
 ; Main executable
 Source: "{#BuildOutputDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 
+; The pinned upstream application is a separate executable and license aggregate.
+Source: "{#ArgusBundleDir}\Argus.exe"; DestDir: "{app}\argus"; Flags: ignoreversion
+Source: "{#ArgusBundleDir}\Argus-0.10.1-source.zip"; DestDir: "{app}\argus"; Flags: ignoreversion
+Source: "{#ArgusBundleDir}\LICENSE.txt"; DestDir: "{app}\argus"; Flags: ignoreversion
+Source: "{#ArgusBundleDir}\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}\argus"; Flags: ignoreversion
+Source: "{#SrcRoot}\docs\ARGUS-TAB-CANDIDATE.md"; DestDir: "{app}\argus"; Flags: ignoreversion
+
 ; License and notice files
 Source: "{#SrcRoot}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SrcRoot}\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
@@ -116,8 +126,9 @@ Name: "{group}\{#MyAppName}";         Filename: "{app}\{#MyAppExeName}"; Working
 Name: "{autodesktop}\{#MyAppName}";   Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon; WorkingDir: "{app}"; IconFilename: "{win}\explorer.exe"; IconIndex: 0
 
 [Run]
-; Start only if explicitly selected, under the original user's token.
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser unchecked; Check: SearchServiceReady
+; Start only if explicitly selected. Shell launch lets Windows evaluate the manifest
+; from the original user token instead of failing a normal CreateProcess at elevation.
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: shellexec postinstall skipifsilent runasoriginaluser unchecked; Check: SearchServiceReady
 
 [UninstallRun]
 ; Older uninstall logs retain the removed MSIX command. The latest entry with

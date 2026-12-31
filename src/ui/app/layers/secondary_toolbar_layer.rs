@@ -12,6 +12,8 @@ mod group_controls;
 mod sort_controls;
 mod view_zoom_controls;
 
+const SHOW_FILE_ARRANGEMENT_CONTROLS: bool = false;
+
 #[cfg(test)]
 mod menu_tests;
 
@@ -103,22 +105,24 @@ pub(crate) fn render_secondary_toolbar_layer(app: &mut ImageViewerApp, root_ui: 
                     7.0
                 };
                 let show_media_play_button = app.should_show_secondary_toolbar_media_play_button();
-                let separator_count = if show_media_play_button { 5.0 } else { 4.0 };
-                let total_item_count =
-                    action_button_count + if show_media_play_button { 14.0 } else { 12.0 };
-                let gap_count = total_item_count - 1.0;
-                // Includes action buttons, sort controls, the folder-position menu,
-                // lock, view buttons, the global-search button, and an optional
-                // standalone media-player button for selected audio/video files.
-                let content_width = action_button_count * 28.0
-                    + 30.0
-                    + 110.0
-                    + 180.0
-                    + sort_controls::FOLDERS_POSITION_MENU_WIDTH
-                    + 28.0
-                    + 3.0 * 28.0
-                    + 28.0
-                    + if show_media_play_button { 28.0 } else { 0.0 }
+                // Includes action buttons, visible arrangement controls, view buttons,
+                // dual-panel and global-search buttons, and an optional media button.
+                let (arrangement_count, arrangement_width, arrangement_separators) =
+                    if SHOW_FILE_ARRANGEMENT_CONTROLS {
+                        (
+                            6.0,
+                            30.0 + 110.0 + 180.0 + sort_controls::FOLDERS_POSITION_MENU_WIDTH + 28.0,
+                            2.0,
+                        )
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
+                let media_count = if show_media_play_button { 1.0 } else { 0.0 };
+                let button_count = action_button_count + 6.0 + media_count;
+                let separator_count = 3.0 + arrangement_separators + media_count;
+                let gap_count = button_count + arrangement_count + separator_count - 1.0;
+                let content_width = button_count * 28.0
+                    + arrangement_width
                     + separator_count * 8.0
                     + gap_count * 12.0;
                 let reserved_left_width = sidebar_button.rect.right() - row_left + toggle_gap;
@@ -135,10 +139,12 @@ pub(crate) fn render_secondary_toolbar_layer(app: &mut ImageViewerApp, root_ui: 
 
                 let action = actions::render_action_buttons(ui, app);
                 ui.separator();
-                sort_controls::render_sort_controls(ui, app);
-                ui.separator();
-                render_lock_button(ui, app);
-                ui.separator();
+                if SHOW_FILE_ARRANGEMENT_CONTROLS {
+                    sort_controls::render_sort_controls(ui, app);
+                    ui.separator();
+                    render_lock_button(ui, app);
+                    ui.separator();
+                }
                 view_zoom_controls::render_view_and_zoom_controls(ui, app);
                 actions::execute_action(action, app);
             });

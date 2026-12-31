@@ -261,6 +261,9 @@ impl ImageViewerApp {
             && !is_virtual_path
             && !self.navigation_state.current_path.is_empty();
 
+        if self.needs_content_search_reload(&self.navigation_state.current_path, self.generation) {
+            needs_reload = true;
+        }
         if restored_load_in_progress && !self.navigation_state.is_computer_view {
             self.loaded_path.clear();
             if let Some(tag_id) = crate::domain::special_paths::tag_id_from_view_path(
@@ -336,6 +339,7 @@ impl ImageViewerApp {
                 .as_ref()
                 .is_some_and(|snapshot| {
                     reload::inactive_panel_needs_load(snapshot, &self.directory_dirty_registry)
+                        || self.needs_content_search_reload(&snapshot.path, snapshot.generation)
                 });
 
         if needs_reload {

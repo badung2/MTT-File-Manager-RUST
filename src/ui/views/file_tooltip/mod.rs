@@ -10,6 +10,8 @@ mod header;
 mod hover;
 mod metadata;
 mod thumbnail;
+mod source_preview;
+pub(crate) use source_preview::show_source_preview;
 
 pub(crate) use entry::{cached_media_thumbnail, entry_card, EntryCardInput};
 pub(crate) use hover::tooltip_ready;

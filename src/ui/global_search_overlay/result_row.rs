@@ -23,7 +23,6 @@ mod action_button;
 mod interactions;
 mod name_text;
 mod rename;
-mod tooltip;
 
 pub(super) fn row_height(compact: bool) -> f32 {
     if compact {
@@ -483,21 +482,6 @@ pub(super) fn render_result_row(
             );
         }
     }
-
-    tooltip::render(
-        ui,
-        app,
-        &row_resp,
-        source_idx,
-        &full_path,
-        &result_name,
-        is_dir,
-        size,
-        &file_type,
-        &tag_ids,
-        icon_tex.as_ref(),
-        !is_renaming && !pointer_on_actions,
-    );
 
     if row_resp.double_clicked() && !is_renaming {
         *activate_result = Some(ResultAction::OpenFolder(full_path, is_dir));

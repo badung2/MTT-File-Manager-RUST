@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Windows 11 x64 single-file portable launcher. No admin install or network.
+// Windows 11 x64 single-file portable launcher. No installation or network.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -20,7 +20,7 @@ internal static class PortableLauncher
     private const string AppName = "mtt-file-manager.exe";
     private const string ResourceArchive = "mtt.payload.tar.xz";
     private const string ResourceManifest = "mtt.payload.manifest";
-    private const string CacheFolder = "MTT-File-Manager-Portable";
+    private const string CacheFolder = "MTT-File-Manager-Portable-Admin";
     private const uint ShareRead = 1, ShareWrite = 2, OpenExisting = 3;
     private const uint GenericRead = 0x80000000, ReadAttributes = 0x80;
     private const uint BackupSemantics = 0x02000000, OpenReparsePoint = 0x00200000;
@@ -161,39 +161,51 @@ internal static class PortableLauncher
 
     private static DirectorySecurity PrivateAcl()
     {
-        SecurityIdentifier owner = WindowsIdentity.GetCurrent().User;
+        var admin = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
         DirectorySecurity acl = new DirectorySecurity();
-        acl.SetOwner(owner);
+        acl.SetOwner(admin);
         acl.SetAccessRuleProtection(true, false);
         foreach (SecurityIdentifier sid in new[] {
-            owner, new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null) })
+            admin, new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null) })
         {
             acl.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
                 InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
                 PropagationFlags.None, AccessControlType.Allow));
         }
+        // Make the default owner of children unable to change their ACL from
+        // a limited token. Enabled administrators still get the grant above.
+        acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier("S-1-3-4"),
+            FileSystemRights.ReadPermissions,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+            PropagationFlags.None, AccessControlType.Allow));
         return acl;
     }
 
-    // Existing root must already be user-private. Never change ACLs on an
+    // Existing root must already be administrator-private. Never change ACLs on an
     // arbitrary pre-existing path, and never delete a corrupt cache tree.
     private static void VerifyPrivateAcl(string path, bool isRoot)
     {
         DirectorySecurity acl = Directory.GetAccessControl(path);
-        SecurityIdentifier owner = WindowsIdentity.GetCurrent().User;
         SecurityIdentifier system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
         SecurityIdentifier admin = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+        SecurityIdentifier ownerRights = new SecurityIdentifier("S-1-3-4");
         IdentityReference actualOwner = acl.GetOwner(typeof(SecurityIdentifier));
-        if ((isRoot && (!acl.AreAccessRulesProtected || !owner.Equals(actualOwner))) ||
-            (!isRoot && !owner.Equals(actualOwner) && !admin.Equals(actualOwner) && !system.Equals(actualOwner)))
-            throw new IOException("Cache directory is not private: " + path);
+        bool privilegedOwner = admin.Equals(actualOwner) || system.Equals(actualOwner);
+        if (isRoot && (!acl.AreAccessRulesProtected || !privilegedOwner))
+            throw new IOException("Cache directory is not administrator-owned: " + path);
+        bool ownerLimited = false;
         foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(SecurityIdentifier)))
         {
-            if (rule.AccessControlType == AccessControlType.Allow &&
-                !owner.Equals(rule.IdentityReference) && !system.Equals(rule.IdentityReference) &&
-                !admin.Equals(rule.IdentityReference))
+            if (rule.AccessControlType != AccessControlType.Allow) continue;
+            if (admin.Equals(rule.IdentityReference) || system.Equals(rule.IdentityReference)) continue;
+            // .NET may add Synchronize to an allow ACE.
+            if (!ownerRights.Equals(rule.IdentityReference) ||
+                (rule.FileSystemRights & ~(FileSystemRights.ReadPermissions | FileSystemRights.Synchronize)) != 0)
                 throw new IOException("Unexpected cache access rule: " + path);
+            ownerLimited = true;
         }
+        if (!privilegedOwner && !ownerLimited)
+            throw new IOException("Unrestricted cache owner: " + path);
     }
 
     private static FileStream TakeLock(string root)
@@ -441,14 +453,14 @@ internal static class PortableLauncher
             }
 
             Manifest manifest = ReadManifest();
-            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            if (String.IsNullOrEmpty(local)) throw new IOException("Missing LocalAppData");
-            root = Path.Combine(local, CacheFolder);
+            string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+            if (String.IsNullOrEmpty(programData)) throw new IOException("Missing ProgramData");
+            root = Path.Combine(programData, CacheFolder);
             string target = Path.Combine(root, "app-" + manifest.ArchiveHash);
             List<IDisposable> pins = null;
-            // Pin LocalAppData to prevent replacement of the cache parent while
-            // launching. This is a per-user cache, not an OS security boundary.
-            using (Pin(local, true))
+            // This executable is already elevated by its application manifest.
+            // Only administrator-writable files and directories may participate.
+            using (Pin(programData, true))
             {
                 if (!Directory.Exists(root)) Directory.CreateDirectory(root, PrivateAcl());
                 VerifyDirectory(root);

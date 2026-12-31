@@ -64,8 +64,7 @@ pub(super) fn apply(
             .ctx()
             .input(|input| input.pointer.hover_pos().unwrap_or_default());
         app.context_menu
-            .open(position, None, vec![path_buf.clone()], false);
+            .open(position, None, vec![path_buf], false);
         app.context_menu.primary_is_directory = Some(true);
-        app.populate_context_menu(root_ui.ctx(), &[path_buf], false, None);
     }
 }

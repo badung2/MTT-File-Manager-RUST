@@ -13,6 +13,15 @@ Full license texts and release-sensitive binary provenance are kept in
 `third_party_licenses/`. Public installers copy that directory into the
 installation folder alongside this notice file.
 
+## Argus task manager (Windows installer only)
+
+The unchanged [Argus v0.10.1 x64 portable release](https://github.com/Ray-lea/Argus/releases/tag/v0.10.1)
+is installed as a separate process under `argus/`, not linked into MTT.
+Argus is licensed under AGPL-3.0-or-later. The installer contains the license,
+upstream third-party notices, and matching source with build scripts and
+vendored inputs. See [the Argus bundle and source documentation](docs/ARGUS-TAB-CANDIDATE.md).
+The MTT portable archive does not contain Argus.
+
 ## Practical Public Distribution Rules
 
 MTT File Manager is intended to be published as a free and open-source project.

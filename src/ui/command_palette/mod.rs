@@ -12,6 +12,9 @@ mod selection;
 mod shortcuts;
 mod tooltip;
 pub(crate) use keyboard::consume_toggle;
+
+// Keep shared command execution and existing shortcut preferences intact in the fork.
+pub(crate) const COMMAND_PALETTE_ENABLED: bool = false;
 #[cfg(test)]
 mod description_tests;
 #[cfg(test)]

@@ -443,6 +443,9 @@ impl ImageViewerApp {
     }
 
     fn indices_for_selected_paths(&self, selected_paths: &FxHashSet<PathBuf>) -> FxHashSet<usize> {
+        if selected_paths.is_empty() {
+            return FxHashSet::default();
+        }
         self.items
             .iter()
             .enumerate()

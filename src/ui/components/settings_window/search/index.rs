@@ -1,9 +1,10 @@
 use super::{catalog, SettingsSection};
 use crate::app::command_palette::search::normalize;
-use crate::app::shortcuts::{ShortcutAction, ShortcutBindings};
+use crate::app::shortcuts::ShortcutBindings;
 use crate::ui::components::settings_window::sidebar::ENTRIES;
 use crate::ui::components::{
-    language_settings::LANGUAGES, startup_date_settings::DATE_FORMAT_LABELS,
+    language_settings::LANGUAGES, shortcut_settings::visible_shortcut_actions,
+    startup_date_settings::DATE_FORMAT_LABELS,
 };
 use rust_i18n::t;
 
@@ -116,7 +117,7 @@ fn entries(locale: &str, shortcuts: &ShortcutBindings, editing_rule: bool) -> Ve
             }
         }
         if section == SettingsSection::Shortcuts {
-            for action in ShortcutAction::CONFIGURABLE {
+            for action in visible_shortcut_actions() {
                 let path = format!("{category}  ›  {}", shortcuts.label(action));
                 add(
                     action.translation_key(),

@@ -54,7 +54,6 @@ impl ImageViewerApp {
 
         let operation_directory = PathBuf::from(&self.navigation_state.current_path);
         let pointer_pos = ctx.pointer_latest_pos().unwrap_or(egui::Pos2::ZERO);
-        self.populate_context_menu(ctx, &paths, false, Some(idx));
         self.context_menu.open(pointer_pos, Some(idx), paths, false);
         self.context_menu.primary_is_directory = Some(primary_is_directory);
         self.context_menu.operation_directory = Some(operation_directory);

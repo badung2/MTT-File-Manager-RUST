@@ -26,6 +26,7 @@ pub enum StatusBarAction {
     ShowHiddenChanged,
     /// Clear the active tag filter
     ClearTagFilter,
+    CancelContentSearch,
     /// Select every item in the active panel's current listing
     SelectAll,
     /// Clear the active panel's file selection
@@ -55,6 +56,8 @@ pub(crate) fn render_status_bar(
     video_preview_active: bool,
     active_tag_filter_name: Option<&str>,
     search_truncated: bool,
+    content_search_message: Option<&str>,
+    content_search_running: bool,
     compact_layout: bool,
     shortcuts: &crate::app::shortcuts::ShortcutBindings,
 ) -> (StatusBarAction, egui::Response) {
@@ -103,21 +106,22 @@ pub(crate) fn render_status_bar(
             }
 
             // === COMMAND PALETTE button ===
-            if widgets::toggle_icon_button_sized(
-                ui,
-                svg_manager,
-                "command",
-                false,
-                &format!(
-                    "{} ({})",
-                    t!("command_palette.title"),
-                    shortcuts.label(crate::app::shortcuts::ShortcutAction::CommandPalette)
-                ),
-                theme::ICON_SIZE_SM,
-                1.0,
-                0.75,
-            )
-            .clicked()
+            if crate::ui::command_palette::COMMAND_PALETTE_ENABLED
+                && widgets::toggle_icon_button_sized(
+                    ui,
+                    svg_manager,
+                    "command",
+                    false,
+                    &format!(
+                        "{} ({})",
+                        t!("command_palette.title"),
+                        shortcuts.label(crate::app::shortcuts::ShortcutAction::CommandPalette)
+                    ),
+                    theme::ICON_SIZE_SM,
+                    1.0,
+                    0.75,
+                )
+                .clicked()
             {
                 action = StatusBarAction::OpenCommandPalette;
             }
@@ -159,7 +163,12 @@ pub(crate) fn render_status_bar(
 
             egui::Frame::NONE.show(ui, |ui| {
                 if *is_loading_folder {
-                    ui.label(t!("status_bar.loading").to_string());
+                    ui.add(egui::Label::new(content_search_message
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| t!("status_bar.loading").to_string())).truncate());
+                    if content_search_running && ui.small_button(t!("search_view.cancel")).clicked() {
+                        action = StatusBarAction::CancelContentSearch;
+                    }
                 } else {
                     let item_text = if total_items == 1 {
                         t!("status_bar.item_one").to_string()
@@ -167,6 +176,11 @@ pub(crate) fn render_status_bar(
                         t!("status_bar.item_many", count = total_items).to_string()
                     };
                     ui.label(item_text);
+                    if let Some(message) = content_search_message {
+                        ui.separator();
+                        ui.add(egui::Label::new(egui::RichText::new(message)
+                            .color(ui.visuals().warn_fg_color)).truncate());
+                    }
                     if search_truncated {
                         ui.separator();
                         ui.label(

@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 $launcher = (Resolve-Path -LiteralPath $Launcher).Path
 $manifestLines = @(Get-Content -LiteralPath $Manifest)
 $archiveHash = $manifestLines[1].Split([char]9)[0]
-$cacheRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MTT-File-Manager-Portable'
+$cacheRoot = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'MTT-File-Manager-Portable-Admin'
 $cache = Join-Path $cacheRoot ('app-' + $archiveHash)
 if (Test-Path -LiteralPath $cache) { throw 'Smoke test requires untouched payload cache' }
 

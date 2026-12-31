@@ -1,10 +1,10 @@
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use windows::core::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::HKEY;
-use windows::Win32::UI::Shell::Common::*;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -92,170 +92,281 @@ pub fn open_with_dialog(path: &Path, hwnd: HWND) -> Result<()> {
     }
 }
 
-/// RAII guard to balance CoInitializeEx/CoUninitialize calls.
-struct ComGuard;
+const FIRST_COMMAND: u32 = 1;
+const LAST_COMMAND: u32 = 0x7FFF;
+const MENU_SUBCLASS_ID: usize = 2;
 
-impl ComGuard {
-    fn new() -> Result<Option<Self>> {
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        if hr == RPC_E_CHANGED_MODE {
-            return Ok(None);
+/// Commands that require MTT's own selection, clipboard, or folder view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppMenuVerb {
+    Open,
+    Cut,
+    Copy,
+    Paste,
+    Rename,
+    Refresh,
+}
+
+impl AppMenuVerb {
+    fn from_canonical_verb(verb: &str) -> Option<Self> {
+        match verb.to_ascii_lowercase().as_str() {
+            "open" => Some(Self::Open),
+            "cut" => Some(Self::Cut),
+            "copy" => Some(Self::Copy),
+            "paste" => Some(Self::Paste),
+            "rename" => Some(Self::Rename),
+            "refresh" => Some(Self::Refresh),
+            _ => None,
         }
-        if hr.is_err() {
-            return Err(hr.into());
-        }
-        Ok(Some(Self))
     }
 }
 
-impl Drop for ComGuard {
+#[derive(Clone, Copy)]
+pub(crate) enum PopupTarget<'a> {
+    Items(&'a [PathBuf]),
+    Background(&'a Path),
+}
+
+pub(crate) enum PopupOutcome {
+    Dismissed,
+    Invoked,
+    /// Command selected but execution failed. Never retry through the fallback menu.
+    CommandFailed(Error),
+    AppCommand(AppMenuVerb),
+}
+
+struct PopupMenu(HMENU);
+
+impl Drop for PopupMenu {
     fn drop(&mut self) {
         unsafe {
-            CoUninitialize();
+            let _ = DestroyMenu(self.0);
         }
     }
 }
 
-/// Result of showing a shell context menu.
-#[derive(Debug)]
-pub struct ContextMenuResult {
-    /// True if the menu was cancelled (dismissed without selection).
-    pub was_cancelled: bool,
-    /// Cursor position when the menu was dismissed (screen coordinates).
-    pub cursor_x: i32,
-    pub cursor_y: i32,
-    /// True if right button is currently pressed (for right-click detection).
-    pub right_button_down: bool,
+enum MenuMessages {
+    V3(IContextMenu3),
+    V2(IContextMenu2),
 }
 
-/// Shows the native Windows shell context menu for a single filesystem path.
-/// Returns Ok with info about how the menu was dismissed.
-pub fn show_shell_context_menu(
+struct MenuSubclass<'a> {
     hwnd: HWND,
-    path: &Path,
-    screen_x: i32,
-    screen_y: i32,
-) -> Result<ContextMenuResult> {
-    let _com_guard = ComGuard::new()?;
+    // Keep the borrowed message receiver alive until the subclass is removed.
+    _messages: &'a MenuMessages,
+}
 
-    // Convert path to wide string for SHParseDisplayName.
-    let wide_path: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+impl<'a> MenuSubclass<'a> {
+    fn install(hwnd: HWND, messages: &'a MenuMessages) -> Result<Self> {
+        let installed = unsafe {
+            SetWindowSubclass(
+                hwnd,
+                Some(forward_menu_message),
+                MENU_SUBCLASS_ID,
+                std::ptr::from_ref(messages) as usize,
+            )
+        };
+        if !installed.as_bool() {
+            return Err(Error::new(E_FAIL, "Cannot subclass the Shell menu owner"));
+        }
+        Ok(Self {
+            hwnd,
+            _messages: messages,
+        })
+    }
+}
 
-    // RAII guard to ensure PIDL is always freed, even on early `?` returns.
-    struct PidlGuard(*mut ITEMIDLIST);
-    impl Drop for PidlGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    CoTaskMemFree(Some(self.0 as _));
-                }
-            }
+impl Drop for MenuSubclass<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RemoveWindowSubclass(self.hwnd, Some(forward_menu_message), MENU_SUBCLASS_ID);
         }
     }
+}
 
-    // RAII guard to ensure HMENU is always destroyed, even on early `?` returns.
-    struct MenuGuard(HMENU);
-    impl Drop for MenuGuard {
-        fn drop(&mut self) {
-            if !self.0 .0.is_null() {
-                unsafe {
-                    let _ = DestroyMenu(self.0);
+extern "system" fn forward_menu_message(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    data: usize,
+) -> LRESULT {
+    unsafe {
+        if message == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(hwnd, Some(forward_menu_message), id);
+        } else if message == WM_INITMENUPOPUP
+            || message == WM_MENUCHAR
+            || ((message == WM_DRAWITEM || message == WM_MEASUREITEM) && wparam.0 == 0)
+        {
+            // The owner thread enters the modal menu loop with the receiver still alive.
+            let receiver = &*(data as *const MenuMessages);
+            match receiver {
+                MenuMessages::V3(menu) => {
+                    let mut result = LRESULT(0);
+                    if menu
+                        .HandleMenuMsg2(message, wparam, lparam, Some(&mut result))
+                        .is_ok()
+                    {
+                        return if message == WM_DRAWITEM || message == WM_MEASUREITEM {
+                            LRESULT(1)
+                        } else {
+                            result
+                        };
+                    }
                 }
+                MenuMessages::V2(menu) if message != WM_MENUCHAR => {
+                    if menu.HandleMenuMsg(message, wparam, lparam).is_ok() {
+                        return LRESULT(if message == WM_INITMENUPOPUP { 0 } else { 1 });
+                    }
+                }
+                MenuMessages::V2(_) => {}
             }
         }
+        DefSubclassProc(hwnd, message, wparam, lparam)
     }
+}
+
+fn bind_context_menu(hwnd: HWND, target: PopupTarget<'_>) -> Result<IContextMenu> {
+    match target {
+        PopupTarget::Items(paths) => super::super::native_menu::selection_context_menu(hwnd, paths),
+        PopupTarget::Background(path) => {
+            super::super::shell_new::background_context_menu(hwnd, path)
+        }
+    }
+}
+
+/// Display the Shell's real classic menu on the owning window's STA.
+/// Errors returned before showing the menu are safe to fall back from.
+pub(crate) fn show_shell_context_menu(
+    hwnd: HWND,
+    target: PopupTarget<'_>,
+    screen: POINT,
+    allow_rename: bool,
+    handle_app_verb: impl Fn(AppMenuVerb) -> bool,
+) -> Result<PopupOutcome> {
+    use super::super::{native_menu, shell_transfer::OleScope};
+
+    if hwnd.0.is_null() || unsafe { GetWindowThreadProcessId(hwnd, None) != GetCurrentThreadId() } {
+        return Err(Error::new(
+            E_INVALIDARG,
+            "Shell menu needs its owner's UI thread",
+        ));
+    }
+    let _ole = OleScope::initialize()?;
+    let menu = bind_context_menu(hwnd, target)?;
+    let working_directory = match target {
+        PopupTarget::Items(paths) => paths.first().and_then(|path| path.parent()),
+        PopupTarget::Background(path) => Some(path),
+    };
 
     unsafe {
-        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-        SHParseDisplayName(PCWSTR(wide_path.as_ptr()), None, &mut pidl, 0, None)?;
-
-        let pidl_guard = PidlGuard(pidl);
-
-        if pidl_guard.0.is_null() {
-            return Ok(ContextMenuResult {
-                was_cancelled: true,
-                cursor_x: screen_x,
-                cursor_y: screen_y,
-                right_button_down: false,
-            });
+        let popup = PopupMenu(CreatePopupMenu()?);
+        let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+        let mut flags = CMF_NORMAL;
+        if shift {
+            flags |= CMF_EXTENDEDVERBS;
         }
-
-        let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
-        let parent_folder: IShellFolder = SHBindToParent(pidl_guard.0, Some(&mut child))?;
-
-        let items: [*const ITEMIDLIST; 1] = [child as *const ITEMIDLIST];
-        let context_menu: IContextMenu = parent_folder.GetUIObjectOf(hwnd, &items, None)?;
-
-        let hmenu = CreatePopupMenu()?;
-        let menu_guard = MenuGuard(hmenu);
-
-        if menu_guard.0 .0.is_null() {
-            return Ok(ContextMenuResult {
-                was_cancelled: true,
-                cursor_x: screen_x,
-                cursor_y: screen_y,
-                right_button_down: false,
-            });
+        if allow_rename {
+            flags |= CMF_CANRENAME;
         }
-
-        context_menu
-            .QueryContextMenu(
-                menu_guard.0,
-                0,
-                1,
-                0x7FFF,
-                windows::Win32::UI::Shell::CMF_NORMAL,
-            )
+        menu.QueryContextMenu(popup.0, 0, FIRST_COMMAND, LAST_COMMAND, flags)
             .ok()?;
+        if GetMenuItemCount(Some(popup.0)) <= 0 {
+            return Err(Error::new(E_FAIL, "Shell produced no context menu items"));
+        }
 
-        let command_id = TrackPopupMenuEx(
-            menu_guard.0,
+        let receiver = menu
+            .cast::<IContextMenu3>()
+            .map(MenuMessages::V3)
+            .or_else(|_| menu.cast::<IContextMenu2>().map(MenuMessages::V2))
+            .ok();
+        let subclass = receiver
+            .as_ref()
+            .map(|receiver| MenuSubclass::install(hwnd, receiver))
+            .transpose()?;
+        let chosen = TrackPopupMenuEx(
+            popup.0,
             (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
-            screen_x,
-            screen_y,
+            screen.x,
+            screen.y,
             hwnd,
             None,
         )
         .0 as u32;
+        drop(subclass);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
 
-        let mut cursor = POINT::default();
-        let _ = GetCursorPos(&mut cursor);
-
-        let right_down = windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x02) < 0;
-
-        let was_cancelled = command_id == 0;
-
-        if command_id != 0 {
-            let invoke = CMINVOKECOMMANDINFOEX {
-                cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-                fMask: CMIC_MASK_PTINVOKE,
-                hwnd,
-                lpVerb: PCSTR((command_id - 1) as usize as *const u8),
-                nShow: SW_SHOWNORMAL.0,
-                ptInvoke: POINT {
-                    x: screen_x,
-                    y: screen_y,
-                },
-                ..Default::default()
-            };
-
-            context_menu.InvokeCommand(
-                &invoke as *const CMINVOKECOMMANDINFOEX as *const CMINVOKECOMMANDINFO,
-            )?;
+        if !(FIRST_COMMAND..=LAST_COMMAND).contains(&chosen) || !IsWindow(Some(hwnd)).as_bool() {
+            return Ok(PopupOutcome::Dismissed);
         }
 
-        // pidl_guard and menu_guard are dropped here, cleaning up PIDL and HMENU
-        // regardless of which path we took.
+        if let Some(verb) = native_menu::get_command_string(&menu, chosen)
+            .and_then(|verb| AppMenuVerb::from_canonical_verb(&verb))
+            .filter(|verb| handle_app_verb(*verb))
+        {
+            return Ok(PopupOutcome::AppCommand(verb));
+        }
 
-        Ok(ContextMenuResult {
-            was_cancelled,
-            cursor_x: cursor.x,
-            cursor_y: cursor.y,
-            right_button_down: right_down,
+        let mut modifiers = 0;
+        if GetKeyState(VK_SHIFT.0 as i32) < 0 {
+            modifiers |= CMIC_MASK_SHIFT_DOWN;
+        }
+        if GetKeyState(VK_CONTROL.0 as i32) < 0 {
+            modifiers |= CMIC_MASK_CONTROL_DOWN;
+        }
+        Ok(match native_menu::invoke_menu_command_with_modifiers(
+            hwnd, &menu, chosen, screen, working_directory, modifiers,
+        ) {
+            Ok(()) => PopupOutcome::Invoked,
+            Err(error) => PopupOutcome::CommandFailed(error),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::windows::shell_transfer::OleScope;
+
+    fn assert_shell_builds_menu(hwnd: HWND, target: PopupTarget<'_>) {
+        let menu = bind_context_menu(hwnd, target).unwrap();
+        unsafe {
+            let popup = PopupMenu(CreatePopupMenu().unwrap());
+            menu.QueryContextMenu(popup.0, 0, FIRST_COMMAND, LAST_COMMAND, CMF_NORMAL)
+                .ok()
+                .unwrap();
+            assert!(GetMenuItemCount(Some(popup.0)) > 0);
+        }
+    }
+
+    #[test]
+    fn builds_real_windows_file_folder_multi_selection_and_background_menus() {
+        let _ole = OleScope::initialize().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("한글 Folder");
+        std::fs::create_dir(&folder).unwrap();
+        let file = temp.path().join("한글 File.txt");
+        std::fs::write(&file, b"fixture").unwrap();
+        let hwnd = unsafe { GetDesktopWindow() };
+        assert_shell_builds_menu(hwnd, PopupTarget::Items(std::slice::from_ref(&file)));
+        assert_shell_builds_menu(hwnd, PopupTarget::Items(std::slice::from_ref(&folder)));
+        assert_shell_builds_menu(hwnd, PopupTarget::Items(&[file, folder]));
+        assert_shell_builds_menu(hwnd, PopupTarget::Background(temp.path()));
+    }
+
+    #[test]
+    fn rejects_cross_folder_selection_without_creating_a_partial_menu() {
+        let _ole = OleScope::initialize().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("other");
+        std::fs::create_dir(&folder).unwrap();
+        let paths = [temp.path().join("one.txt"), folder.join("two.txt")];
+        for path in &paths {
+            std::fs::write(path, b"fixture").unwrap();
+        }
+        let hwnd = unsafe { GetDesktopWindow() };
+        let failure = bind_context_menu(hwnd, PopupTarget::Items(&paths)).unwrap_err();
+        assert_eq!(failure.code(), E_INVALIDARG);
     }
 }

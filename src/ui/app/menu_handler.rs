@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 mod background_actions;
 mod folder_tabs;
+mod native_popup;
 
 fn is_cloud_files_pin_text(text: &str) -> bool {
     let lower = text.trim().to_lowercase();
@@ -152,6 +153,32 @@ fn apply_cloud_files_pin(
 }
 
 pub fn handle_context_menu(app: &mut ImageViewerApp, ctx: &egui::Context) {
+    let native_app_command = if app.context_menu.take_open_request() {
+        let origin_panel = app.context_menu.origin_panel_is_left;
+        // Check both still-open panes before swapping an inactive pane into the app.
+        let protects_open_panel = !app.context_menu.is_empty_area
+            && app.context_menu.target_paths.iter()
+                .any(|path| app.path_is_same_or_ancestor_of_open_panel(path));
+        let Some(disposition) = run_in_context_panel(app, origin_panel, |app| {
+            native_popup::prepare(app, ctx, protects_open_panel)
+        }) else {
+            // The pane that opened the menu has disappeared; never retarget it.
+            app.dismiss_context_menu();
+            return;
+        };
+        match disposition {
+            native_popup::Disposition::Complete => {
+                app.dismiss_context_menu();
+                ctx.request_repaint();
+                return;
+            }
+            native_popup::Disposition::UseFallback => None,
+            native_popup::Disposition::DispatchAppCommand(command) => Some(command),
+        }
+    } else {
+        None
+    };
+
     // 1. Render the menu (ui construction)
     let mut context_menu = std::mem::take(&mut app.context_menu);
 
@@ -161,11 +188,21 @@ pub fn handle_context_menu(app: &mut ImageViewerApp, ctx: &egui::Context) {
         &app.shortcuts,
     );
 
-    let _ = crate::ui::context_menu::render_context_menu(
-        ctx,
-        &mut context_menu,
-        &mut app.svg_icon_manager,
-    );
+    if let Some(command) = native_app_command {
+        context_menu.selected_command_id = context_menu.items.iter()
+            .any(|item| item.id == command && item.is_enabled)
+            .then_some(command);
+        // The native menu is already closed; never show a second menu.
+        if context_menu.selected_command_id.is_none() {
+            context_menu.close();
+        }
+    } else {
+        let _ = crate::ui::context_menu::render_context_menu(
+            ctx,
+            &mut context_menu,
+            &mut app.svg_icon_manager,
+        );
+    }
 
     // 2. Handle lazy load request
     if let Some(id) = context_menu.pending_load_item.take() {

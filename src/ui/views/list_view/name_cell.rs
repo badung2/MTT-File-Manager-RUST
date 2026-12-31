@@ -29,7 +29,7 @@ pub(super) fn render(
     let clip = rect.intersect(ui.clip_rect());
     let old_clip = ui.clip_rect();
     ui.set_clip_rect(clip);
-    let icon = if clip.width() > 0.0 || (ctx.hover_preview && response.hovered()) {
+    let icon = if clip.width() > 0.0 {
         let tint = Color32::WHITE.gamma_multiply(
             opacity * crate::ui::clipboard_feedback::icon_opacity(ui.ctx(), &item.path),
         );

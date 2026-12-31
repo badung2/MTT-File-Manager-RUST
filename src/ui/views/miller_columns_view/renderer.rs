@@ -232,8 +232,8 @@ pub fn render_miller_column(
     if let Some(start) = rectangle_start {
         rectangle_selection_frame.request_start(start);
     }
-    if let Some(state) = ctx.rectangle_selection_state {
-        paint_overlay(ui, state, scroll_output.inner_rect, 0.0, current_scroll_y);
+    if !ctx.is_item_dragging && ctx.renaming_state.is_none() {
+        paint_overlay(ui, ctx.rectangle_selection_state, &rectangle_selection_frame);
     }
     let all_groups_collapsed = groups.as_ref().and_then(|groups| {
         crate::ui::views::group_header::take_bulk_collapse_request(ui.ctx()).map(|collapse| {

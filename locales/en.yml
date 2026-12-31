@@ -1120,7 +1120,7 @@ settings:
   remember_column_widths_description: "Save and restore manual widths for each folder, This PC, and Recycle Bin. Column order and visibility remain global."
   auto_resize_columns_description: "Size columns to their content, with horizontal scrolling when needed."
   hover_preview: "Show preview on hover"
-  hover_preview_description: "Show thumbnails and file/folder information on hover in lists, grids and global search results."
+  hover_preview_description: "Show the matched source lines on hover in content search results only."
   copy_path_quotes: "Copy path: wrap paths in quotes"
   copy_path_forward_slashes: "Copy path: use forward slashes (/)"
   copy_path_description: "Formats the paths written by Copy path (Ctrl+Shift+C). Quotes and backslashes match File Explorer."
@@ -2306,6 +2306,14 @@ copy_engine:
 search_view:
   title: "Search results in %{folder}"
   truncated: "Showing the first %{count} results. Refine the search to narrow them down."
+  scanning: "Searching… %{count} files checked"
+  cancel: "Cancel"
+  cancelled: "Search cancelled; partial results"
+  timed_out: "Search timed out; partial results"
+  failed: "Search failed; partial results"
+  incomplete: "Skipped %{count} unreadable files or folders"
+  no_matches: "No matching files"
+  source_preview: "Line %{line} · %{count} matching lines"
 cleanup:
   title: "Clean up files"
   scanning: "Looking for files that can be cleaned up…"

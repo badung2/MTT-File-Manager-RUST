@@ -72,6 +72,13 @@ impl ImageViewerApp {
             match self.file_entry_receiver.try_recv() {
                 Ok((gen_id, mut new_batch)) => {
                     processed_batches += 1;
+                    // A stopped scan can still return from blocked SMB I/O.
+                    // Keep the visible prefix, but discard later queued hits.
+                    if !new_batch.is_empty() && self.subtree_search.content_runs
+                        .get(&gen_id).is_some_and(|run| run.stopped())
+                    {
+                        continue;
+                    }
 
                     if gen_id == self.generation {
                         // ── Active panel batch ──
@@ -83,10 +90,10 @@ impl ImageViewerApp {
                         } else {
                             let all_items_will_be_empty =
                                 self.pending_all_items_clear || self.all_items.is_empty();
-                            let rebuild_first_tag_batch_now =
-                                crate::domain::special_paths::is_tag_view_path(
+                            let rebuild_first_virtual_batch_now =
+                                (crate::domain::special_paths::is_tag_view_path(
                                     &self.navigation_state.current_path,
-                                ) && self.items.is_empty()
+                                ) || self.content_search_run().is_some()) && self.items.is_empty()
                                     && all_items_will_be_empty;
                             if self.pending_all_items_clear {
                                 self.capture_stale_items_snapshot();
@@ -98,9 +105,9 @@ impl ImageViewerApp {
                             self.pending_items_rebuild = true;
                             self.reconcile_restored_covers(&mut new_batch);
                             self.all_items_mut().extend(new_batch);
-                            if rebuild_first_tag_batch_now {
+                            if rebuild_first_virtual_batch_now {
                                 // Submit immediately for first paint, but keep sorting
-                                // and grouping off the UI thread even for small tags.
+                                // and grouping off the UI thread even for one result.
                                 self.spawn_items_rebuild_job();
                                 self.clear_pending_items_rebuild_flags();
                                 self.last_items_rebuild = Instant::now();

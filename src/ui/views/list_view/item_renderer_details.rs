@@ -6,95 +6,21 @@ use super::ListViewContext;
 use super::ListViewOperations;
 use crate::domain::file_entry::FileEntry;
 
-#[derive(Clone, Copy)]
-struct TooltipLiveFileStat {
-    checked_at: f64,
-    size: u64,
-}
-
-fn resolve_tooltip_live_size(ui: &egui::Ui, item: &FileEntry, ctx: &mut ListViewContext) -> u64 {
-    if item.is_dir {
-        return item.size;
-    }
-
-    let now = ui.input(|i| i.time);
-    let cache_id = egui::Id::new("tooltip_live_file_size").with(&item.path);
-    let mut resolved = item.size;
-
-    ui.ctx().data_mut(|d| {
-        let mut state =
-            d.get_temp::<TooltipLiveFileStat>(cache_id)
-                .unwrap_or(TooltipLiveFileStat {
-                    checked_at: -10.0,
-                    size: item.size,
-                });
-
-        if (now - state.checked_at) >= 1.0 {
-            state.size = crate::app::live_file_size::resolve_cached_or_enqueue_live_file_size(
-                &item.path,
-                item.modified,
-                item.size,
-                ctx.live_file_size_cache,
-                ctx.live_file_size_loading,
-                ctx.live_file_size_req_sender,
-            );
-            state.checked_at = now;
-            d.insert_temp(cache_id, state);
-        }
-
-        resolved = state.size;
-    });
-
-    resolved
-}
-
 use super::super::common::snap_rect_to_physical_pixels;
 
-/// Renders the hover card of a list item after the hover delay. `icon` is the
-/// icon the row drew; list rows never draw thumbnails.
+/// Only content search results carry a source preview.
 pub(crate) fn render_item_tooltip(
     ui: &mut Ui,
     response: &egui::Response,
     item: &FileEntry,
-    ctx: &mut ListViewContext,
-    is_recycle_bin: bool,
-    icon: Option<&egui::TextureHandle>,
+    ctx: &ListViewContext,
 ) {
-    if !crate::ui::views::file_tooltip::tooltip_ready(
-        ui.ctx(),
-        response.id,
-        &item.path,
-        ctx.hover_preview && response.hovered(),
-    ) {
+    if ctx.global_search_active || ctx.renaming_state.is_some() {
         return;
     }
-
-    let thumbnail = if item.drive_info.is_some() {
-        None
-    } else {
-        crate::ui::views::file_tooltip::tooltip_thumbnail(false, || {
-            crate::ui::views::file_tooltip::cached_media_thumbnail(
-                ui.ctx(),
-                item,
-                ctx.texture_cache,
-            )
-        })
-    };
-    let size = (item.drive_info.is_none() && (!item.is_dir || item.is_archive()))
-        .then(|| resolve_tooltip_live_size(ui, item, ctx));
-    let card = crate::ui::views::file_tooltip::entry_card(
-        ui.ctx(),
-        crate::ui::views::file_tooltip::EntryCardInput {
-            item,
-            is_recycle_bin,
-            icon,
-            size,
-            thumbnail: thumbnail.as_ref(),
-            tag_assignments: ctx.tag_assignments,
-            tag_definitions: ctx.tag_definitions,
-        },
-    );
-    crate::ui::views::file_tooltip::show(ui, response.id, &card);
+    if let Some(run) = &ctx.content_preview {
+        crate::ui::views::file_tooltip::show_source_preview(ui, response, item, run);
+    }
 }
 
 /// Paints `icon` in `rect` and hands it back for the row's hover card.

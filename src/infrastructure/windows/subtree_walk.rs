@@ -3,8 +3,10 @@
 //! The fallback for folder searches the search service cannot answer: network
 //! shares, volumes it does not index, and an older or stopped service.
 
+mod content_run;
 mod source_content;
 
+pub(crate) use content_run::{ContentSearchRun, ContentSearchStatus, SourcePreview};
 pub(crate) use source_content::walk_content_subtree;
 
 use std::path::{Path, PathBuf};
@@ -31,6 +33,7 @@ pub(crate) enum WalkEnd {
     /// `limit` matches were found; the rest of the folder was not searched.
     Truncated,
     Cancelled,
+    Failed,
 }
 
 /// Emits every item below `root` whose name matches `query`, in batches.
@@ -88,7 +91,7 @@ fn list_folder(
     show_hidden: bool,
 ) -> Vec<(FileEntry, Option<PathBuf>)> {
     let mut items = Vec::new();
-    visit_folder(folder, is_onedrive, show_hidden, |entry, descend, _attributes| {
+    let _ = visit_folder(folder, is_onedrive, show_hidden, |entry, descend, _attributes| {
         items.push((entry, descend));
         true
     });
@@ -102,7 +105,7 @@ fn visit_folder(
     is_onedrive: bool,
     show_hidden: bool,
     mut visit: impl FnMut(FileEntry, Option<PathBuf>, u32) -> bool,
-) {
+) -> bool {
     let wide: Vec<u16> = folder
         .join("*")
         .as_os_str()
@@ -111,7 +114,7 @@ fn visit_folder(
         .chain(std::iter::once(0))
         .collect();
     let mut data = WIN32_FIND_DATAW::default();
-    let Ok(handle) = (unsafe {
+    let handle = match unsafe {
         FindFirstFileExW(
             PCWSTR(wide.as_ptr()),
             FindExInfoBasic,
@@ -120,8 +123,12 @@ fn visit_folder(
             None,
             FIND_FIRST_EX_LARGE_FETCH,
         )
-    }) else {
-        return;
+    } {
+        Ok(handle) => handle,
+        Err(error) => {
+            // An empty directory is a successful enumeration.
+            return error.code() == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult();
+        }
     };
     struct SearchHandle(windows::Win32::Foundation::HANDLE);
     impl Drop for SearchHandle {
@@ -148,10 +155,11 @@ fn visit_folder(
                 }
             }
         }
-        if unsafe { FindNextFileW(handle.0, &mut data) }.is_err() {
-            break;
+        if let Err(error) = unsafe { FindNextFileW(handle.0, &mut data) } {
+            return error.code() == windows::Win32::Foundation::ERROR_NO_MORE_FILES.to_hresult();
         }
     }
+    true
 }
 
 #[cfg(test)]

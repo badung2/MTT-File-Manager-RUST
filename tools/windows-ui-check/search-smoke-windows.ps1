@@ -96,8 +96,8 @@ $deep = New-Item -ItemType Directory -Path (Join-Path $fixture.FullName 'nested\
 $nested = $deep.Parent.FullName
 [IO.File]::WriteAllText((Join-Path $deep.FullName 'mttproof-name.txt'), 'name-only')
 [IO.File]::WriteAllText((Join-Path $deep.FullName 'module.php'), "<?php echo 'MTTPROOF'; ?>")
-[IO.File]::WriteAllText((Join-Path $nested 'legacy.asp'), '<% Response.Write("mttproof") %> 레거시한글', [Text.Encoding]::GetEncoding(949))
-[IO.File]::WriteAllText((Join-Path $nested 'module.vbs'), 'MsgBox "mttproof" 유니코드한글', [Text.Encoding]::Unicode)
+[IO.File]::WriteAllText((Join-Path $nested 'legacy.asp'), (@('CP949-BEFORE','<% Response.Write("mttproof") %> 레거시한글','CP949-AFTER') -join "`r`n"), [Text.Encoding]::GetEncoding(949))
+[IO.File]::WriteAllText((Join-Path $nested 'module.vbs'), (@('UTF16-BEFORE','UTF16-CONTEXT','MsgBox "mttproof" 유니코드한글','UTF16-AFTER') -join "`r`n"), [Text.Encoding]::Unicode)
 [IO.File]::WriteAllBytes((Join-Path $nested 'binary.bin'), [Text.Encoding]::UTF8.GetBytes('mttproof'))
 [IO.File]::WriteAllBytes((Join-Path $nested 'fake.txt'), [byte[]](0, 1, 2, 3, 109, 116, 116, 112, 114, 111, 111, 102))
 [IO.File]::WriteAllText((Join-Path $fixture.FullName 'other.txt'), 'unrelated')
@@ -121,7 +121,7 @@ with sqlite3.connect(p) as db:
     db.executemany("INSERT INTO user_preferences VALUES (?,?)", [
         ("language","ko-KR"),("theme_mode","light"),("view_mode","list"),
         ("interface_scale","1"),("list_stripes_enabled","false"),
-        ("dual_panel_enabled","false"),("minimize_to_tray","false"),
+        ("dual_panel_enabled","false"),("minimize_to_tray","false"),("hover_preview","true"),
         ("window_is_maximized","false"),("window_width","1100"),("window_height","700"),
         # A legacy preference must not be interpreted as content mode.
         ("local_search_include_subfolders","false"),
@@ -225,6 +225,37 @@ function Wait-Visible {
     } while ([DateTime]::UtcNow -lt $until)
     throw "Expected visible UI element '$Label'."
 }
+function Move-ToRow([IntPtr]$Handle,[string]$Name) {
+    if ([LocalSearchCapture]::GetForegroundWindow() -ne $Handle) { throw 'MTT lost focus; refusing pointer move.' }
+    $row = Wait-Visible $Handle $Name
+    $b = $row.Current.BoundingRectangle
+    if ($b.IsEmpty -or $row.Current.IsOffscreen) { throw "Row '$Name' is not visible." }
+    $x = [int]($b.Left + [Math]::Min(70,$b.Width/2))
+    $y = [int]($b.Top + $b.Height/2)
+    $null = [LocalSearchCapture]::SetCursorPos($x,$y)
+    Start-Sleep -Milliseconds 1000
+}
+function Assert-NoFilePopup([IntPtr]$Handle) {
+    $root = [Windows.Automation.AutomationElement]::FromHandle($Handle)
+    foreach ($label in @('수정한 날짜:','만든 날짜:','2행 · 일치하는 행 1개','3행 · 일치하는 행 1개')) {
+        $element = Find-Element $root $label
+        if ($element -and -not $element.Current.IsOffscreen) {
+            throw "Unexpected file hover popup: '$label'"
+        }
+    }
+}
+function Assert-SourceContext([IntPtr]$Handle,[string]$Heading,[string]$Before,[string]$Match,[string]$After) {
+    $null = Wait-Visible $Handle $Heading 4
+    $root = [Windows.Automation.AutomationElement]::FromHandle($Handle)
+    $names = @($root.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) |
+        Where-Object { -not $_.Current.IsOffscreen } | ForEach-Object { $_.Current.Name })
+    foreach ($needle in @($Before,$Match,$After)) {
+        if (-not ($names | Where-Object { $_ -and $_.Contains($needle) })) {
+            throw "Missing actual source preview text '$needle': $($names -join ' | ')"
+        }
+    }
+    Write-Host "Verified actual row hover: $Heading / $Before / $Match / $After"
+}
 function Ensure-Foreground([IntPtr]$Handle,[int]$ProcessId) {
     for ($i=0;$i -lt 5;$i++) {
         if ([LocalSearchCapture]::GetForegroundWindow() -eq $Handle) { return }
@@ -277,6 +308,12 @@ function Input-Search([IntPtr]$Handle, $Mode, [string]$Text) {
     Start-Sleep -Milliseconds 500
     Confirm-FocusedText $Handle $Text
 }
+function Assert-ControlHidden([IntPtr]$Handle,[string]$Label) {
+    $window = [Windows.Automation.AutomationElement]::FromHandle($Handle)
+    $el = Find-Element $window $Label
+    if ($el -and -not $el.Current.IsOffscreen) { throw "Unexpected visible control: $Label" }
+}
+
 function Assert-NoTagControls([IntPtr]$Handle, [string]$Surface) {
     $root = [Windows.Automation.AutomationElement]::FromHandle($Handle)
     foreach ($element in $root.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)) {
@@ -311,10 +348,18 @@ try {
     $folder = Wait-Visible $hwnd $folderLabel
     Start-Sleep -Milliseconds 850
     Assert-NoTagControls $hwnd 'main file list with legacy tag fixture'
+    Assert-ControlHidden $hwnd '정렬 및 그룹화'
+    Assert-ControlHidden $hwnd '명령 팔레트'
     Capture-Window $hwnd 'legacy-tags-hidden-main'
+    Move-ToRow $hwnd 'other.txt'
+    Assert-NoFilePopup $hwnd
+    Capture-Window $hwnd 'normal-file-hover-no-popup'
     Input-Search $hwnd $folder 'mttproof'
     $null = Wait-Visible $hwnd '항목 1개'
     Capture-Window $hwnd 'folder-name-recursive'
+    Move-ToRow $hwnd 'mttproof-name.txt'
+    Assert-NoFilePopup $hwnd
+    Capture-Window $hwnd 'filename-search-hover-no-popup'
     Write-Host 'Folder mode returned exactly one deep filename match.'
 
     $folder = Wait-Visible $hwnd $folderLabel
@@ -333,13 +378,22 @@ try {
     Start-Sleep -Milliseconds 750
     $null = Wait-Visible $hwnd '항목 1개' 3
     Capture-Window $hwnd 'cp949-korean-content'
+    Move-ToRow $hwnd 'legacy.asp'
+    Assert-SourceContext $hwnd '2행 · 일치하는 행 1개' 'CP949-BEFORE' '레거시한글' 'CP949-AFTER'
+    Capture-Window $hwnd 'cp949-source-hover'
     Input-Search $hwnd $document '유니코드한글'
     $null = Wait-Visible $hwnd '항목 1개'
     Start-Sleep -Milliseconds 750
     $null = Wait-Visible $hwnd '항목 1개' 3
     Capture-Window $hwnd 'utf16-korean-content'
+    Move-ToRow $hwnd 'module.vbs'
+    Assert-SourceContext $hwnd '3행 · 일치하는 행 1개' 'UTF16-BEFORE' '유니코드한글' 'UTF16-AFTER'
+    Capture-Window $hwnd 'utf16-source-hover'
     Input-Search $hwnd $document 'mttproof'
     $null = Wait-Visible $hwnd '4개 항목'
+    Move-ToRow $hwnd 'mttproof-name.txt'
+    Assert-NoFilePopup $hwnd
+    Capture-Window $hwnd 'document-name-only-hover-no-popup'
     Write-Host 'Korean-only CP949 and UTF16 queries returned exactly one unique content match each.'
 
     Click-Element $document $hwnd
@@ -356,30 +410,21 @@ try {
     Capture-Window $hwnd 'replacement-query-empty'
     Write-Host 'New query superseded earlier search results.'
 
-    # Clear the local result view and check actual visible settings/palette and
-    # global search filters against a profile with legacy tag data.
+    # Verify the retired controls are absent in the candidate UI.
     Send-AppKeys $hwnd '{ESC}'
     Start-Sleep -Milliseconds 800
     Send-AppKeys $hwnd '^,'
     $null = Wait-Visible $hwnd '모양'
     $null = Wait-Visible $hwnd '자동 파일 정리'
     Assert-NoTagControls $hwnd 'settings navigation'
+    Assert-ControlHidden $hwnd '부드러운 스크롤'
     Capture-Window $hwnd 'legacy-tags-hidden-settings'
     Send-AppKeys $hwnd '{ESC}'
     Start-Sleep -Milliseconds 650
     Send-AppKeys $hwnd '^+p'
-    $null = Wait-Visible $hwnd '명령 팔레트'
-    Send-AppKeys $hwnd '^a'
-    Start-Sleep -Milliseconds 350
-    [Windows.Forms.Clipboard]::SetText('태그 관리')
-    Send-AppKeys $hwnd '^v'
-    Start-Sleep -Milliseconds 450
-    Confirm-FocusedText $hwnd '태그 관리'
-    $null = Wait-Visible $hwnd '일치하는 명령이 없습니다.'
-    Assert-NoTagControls $hwnd 'command palette tag query'
-    Capture-Window $hwnd 'legacy-tags-hidden-palette'
-    Send-AppKeys $hwnd '{ESC}'
     Start-Sleep -Milliseconds 650
+    Assert-ControlHidden $hwnd '명령 팔레트'
+    Capture-Window $hwnd 'command-palette-disabled'
     Send-AppKeys $hwnd '^+f'
     $filters = Wait-Visible $hwnd '필터'
     $root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
@@ -391,7 +436,7 @@ try {
     Assert-NoTagControls $hwnd 'global search advanced filters'
     Capture-Window $hwnd 'legacy-tags-hidden-global-filter'
     Send-AppKeys $hwnd '{ESC}'
-    Write-Host 'PASS: legacy tag fixture exposes no custom tag UI in file list, Settings, command palette, or Global Search filters.'
+    Write-Host 'PASS: legacy tag fixture exposes no custom tag UI in file list, Settings, or Global Search filters; command palette shortcut remains disabled.'
 } finally {
     $app.Refresh()
     if (-not $app.HasExited) {
