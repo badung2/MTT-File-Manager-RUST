@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory=$true)][string]$Installer,
     [Parameter(Mandatory=$true)][string]$ReleaseDirectory,
     [Parameter(Mandatory=$true)][switch]$DisposableCi,
-    [switch]$CloseTimingDiagnostic
+    [switch]$CloseTimingDiagnostic,
+    [ValidateSet('Full','CloseAndTabs','ResidentOnly','ResidentStartupOnly','ConflictSetup')][string]$ProofScope='Full'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -49,7 +50,7 @@ try {
     $null = Get-VerifiedArgusBundle (Join-Path $install 'argus')
     Write-Host 'Installed executable, service, PDFium and pinned offline Argus bundle verified.'
     $argusProof = Join-Path $PSScriptRoot '../../tools/windows-ui-check/argus-tab-smoke.ps1'
-    & $argusProof -Candidate (Join-Path $install 'mtt-file-manager.exe') -Mode installed -BaselineCandidate (Join-Path $release 'mtt-file-manager.exe') -CloseTimingDiagnostic:$CloseTimingDiagnostic
+    & $argusProof -Candidate (Join-Path $install 'mtt-file-manager.exe') -Mode installed -BaselineCandidate (Join-Path $release 'mtt-file-manager.exe') -CloseTimingDiagnostic:$CloseTimingDiagnostic -ProofScope $ProofScope
 } finally {
     if (Test-Path -LiteralPath $install) {
         $uninstall = @(Get-ChildItem -LiteralPath $install -Filter 'unins*.exe' -File)

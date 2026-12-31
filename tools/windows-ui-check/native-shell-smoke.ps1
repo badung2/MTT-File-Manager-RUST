@@ -691,6 +691,10 @@ try {
     if (-not (Test-Path -LiteralPath $marker)) { throw 'The registered actual native Shell verb did not execute.' }
     if ([IO.File]::ReadAllText($marker) -ine $probe) { throw 'Shell verb executed for the wrong target path.' }
     Write-Host 'Real registered Shell verb invoked for exact fixture path.'
+    # The real verb launches a separate process that can legitimately steal
+    # foreground activation. Reacquire only the verified app before sending
+    # subsequent physical keyboard input, preserving all Shell assertions.
+    Ensure-Foreground $hwnd $app.Id
 
     # Search result from a deeper folder must still resolve to the actual item.
     $searchMode=Wait-Visible $hwnd '파일·폴더 이름 검색 (하위 폴더 포함). 클릭하면 내용 검색으로 전환합니다.'
