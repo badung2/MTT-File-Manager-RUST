@@ -3,7 +3,9 @@
 param([Parameter(Mandatory=$true)][string]$Candidate,
       [Parameter(Mandatory=$true)][switch]$DisposableCi,
       [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedSha256,
-      [Alias('RapidCadenceDiagnostic')][switch]$RapidCadence)
+      [Alias('RapidCadenceDiagnostic')][switch]$RapidCadence,
+      [ValidateSet('both','max','normal')][string]$RapidCadenceMode='both',
+      [ValidateSet('both','still','hover')][string]$RapidCadencePointer='both')
 $ErrorActionPreference='Stop'
 if(-not $DisposableCi -or $env:GITHUB_ACTIONS -ne 'true' -or -not $env:RUNNER_TEMP -or -not $env:GITHUB_WORKSPACE) {throw 'Disposable Windows Actions desktop only.'}
 if([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA'){throw 'Run in STA.'}
@@ -46,6 +48,10 @@ public sealed class OpenAnimationCapture {
         public bool Visible,Held,Iconic,Foreground;
         public int Cloaked;
         public long Hwnd;
+    }
+    public sealed class OpeningLogSnapshot {
+        public long Bytes,AtEpochMs;
+        public string[] Lines;
     }
     public sealed class CadenceOpen {
         public double NativeReadyMs=-1,PassiveMoveMs=-1,FirstUncloakedVisibleMs=-1;
@@ -280,6 +286,69 @@ public sealed class OpenAnimationCapture {
         Rect r;Point p=new Point();
         if(!GetClientRect(hwnd,out r)||!ClientToScreen(hwnd,ref p))throw new InvalidOperationException("No caption geometry.");
         ClickAt(hwnd,p.X+r.Right-69,p.Y+17);
+    }
+    private static bool CaptionHit(IntPtr hwnd,int x,int y){
+        UIntPtr value;long packed=((long)(y&0xffff)<<16)|(uint)(x&0xffff);
+        return GetAncestor(WindowFromPoint(new Point{X=x,Y=y}),2)==hwnd&&
+            SendMessageTimeoutW(hwnd,0x84,IntPtr.Zero,new IntPtr(packed),3,1000,out value)!=IntPtr.Zero&&value.ToUInt64()==2;
+    }
+    public static bool ClientStripsUncovered(IntPtr hwnd,int left,int top,int right,int bottom){
+        Rect c=ClientScreenBounds(hwnd);int w=c.Right-c.Left,h=c.Bottom-c.Top;
+        if(c.Left<left||c.Top<top||c.Right>right||c.Bottom>bottom||w<400||h<250)return false;
+        foreach(int n in new int[]{2,4,6}){
+            int x=c.Left+w*n/8,y=c.Top+h*n/8;
+            foreach(Point p in new Point[]{new Point{X=c.Left+4,Y=y},new Point{X=c.Right-4,Y=y},new Point{X=x,Y=c.Top+4},new Point{X=x,Y=c.Bottom-4}})
+                if(GetAncestor(WindowFromPoint(p),2)!=hwnd)return false;
+        }
+        return true;
+    }
+    public static void PlaceNormalByCaptionDrag(IntPtr hwnd,int left,int top,int right,int bottom){
+        if(IsZoomed(hwnd)||IsIconic(hwnd)||GetForegroundWindow()!=hwnd||!PassiveKeysReleased())
+            throw new InvalidOperationException("Expected actual normal foreground fixture before caption drag.");
+        Rect b=Bounds(hwnd),c=ClientScreenBounds(hwnd);int w=b.Right-b.Left,h=b.Bottom-b.Top;
+        if(w+24>right-left||h+24>bottom-top)throw new InvalidOperationException("Normal fixture cannot fit its actual work area.");
+        int dx=left+(right-left-w)/2-b.Left,dy=top+(bottom-top-h)/2-b.Top;
+        if(dx==0&&dy==0)dx=12;
+        int y=c.Top+17,x=0;bool found=false;
+        // Only a real HTCAPTION blank area can begin the single physical drag.
+        for(int pct=40;pct<=78;pct+=4){int px=c.Left+(c.Right-c.Left)*pct/100;if(CaptionHit(hwnd,px,y)){x=px;found=true;break;}}
+        if(!found||!SetCursorPos(x,y))throw new InvalidOperationException("No actual native caption drag point found.");
+        Thread.Sleep(100);Point pos;
+        if(!GetCursorPos(out pos)||pos.X!=x||pos.Y!=y||GetForegroundWindow()!=hwnd||!CaptionHit(hwnd,x,y)||!PassiveKeysReleased())
+            throw new InvalidOperationException("Actual caption drag point changed before mouse-down.");
+        mouse_event(2,0,0,0,UIntPtr.Zero);
+        try{Thread.Sleep(90);for(int i=1;i<=6;i++){if(!SetCursorPos(x+dx*i/6,y+dy*i/6))throw new InvalidOperationException("Native caption drag move failed.");Thread.Sleep(30);}}
+        finally{mouse_event(4,0,0,0,UIntPtr.Zero);}
+        var watch=Stopwatch.StartNew();
+        do{
+            Rect a=Bounds(hwnd);
+            if(!IsZoomed(hwnd)&&!IsIconic(hwnd)&&GetForegroundWindow()==hwnd&&PassiveKeysReleased()&&
+               a.Right-a.Left==w&&a.Bottom-a.Top==h&&(a.Left!=b.Left||a.Top!=b.Top)&&
+               a.Left>=left&&a.Top>=top&&a.Right<=right&&a.Bottom<=bottom&&ClientStripsUncovered(hwnd,left,top,right,bottom))return;
+            Thread.Sleep(50);
+        }while(watch.ElapsedMilliseconds<3000);
+        throw new InvalidOperationException("Normal root did not physically move to a fully visible same-size work-area rectangle.");
+    }
+    public static OpeningLogSnapshot ReadOpeningSnapshot(string path){
+        // Diagnostic logging may continue indefinitely. Read precisely the
+        // file length observed on open, never a live tail to a moving EOF.
+        using(var stream=new System.IO.FileStream(path,System.IO.FileMode.Open,System.IO.FileAccess.Read,System.IO.FileShare.ReadWrite|System.IO.FileShare.Delete)){
+            long len=stream.Length;const int MaxBytes=64*1024*1024;
+            if(len>MaxBytes)throw new InvalidOperationException("Opening diagnostic snapshot exceeds bounded 64MiB proof budget.");
+            byte[] bytes=new byte[(int)len];int offset=0;var watch=Stopwatch.StartNew();
+            while(offset<bytes.Length){int got=stream.Read(bytes,offset,Math.Min(64*1024,bytes.Length-offset));if(got<=0)throw new InvalidOperationException("Opening diagnostic snapshot truncated.");offset+=got;if(watch.ElapsedMilliseconds>3000)throw new InvalidOperationException("Opening diagnostic snapshot read exceeded 3s.");}
+            // A partial line at the fixed endpoint is deliberately ignored;
+            // the next bounded snapshot can capture its complete record.
+            var lines=new List<string>();int start=0;
+            for(int i=0;i<bytes.Length;i++){
+                if((i&0xfffff)==0&&watch.ElapsedMilliseconds>5000)throw new InvalidOperationException("Opening diagnostic snapshot filtering exceeded 5s.");
+                if(bytes[i]!=10)continue;
+                var line=Encoding.UTF8.GetString(bytes,start,i-start).TrimEnd('\r');
+                if(line.Contains("[OPENING]"))lines.Add(line);
+                start=i+1;
+            }
+            return new OpeningLogSnapshot{Bytes=len,AtEpochMs=(long)(DateTime.UtcNow-new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc)).TotalMilliseconds,Lines=lines.ToArray()};
+        }
     }
     public static void QuickClickCaptionX(IntPtr hwnd){
         // Actual input edge for a rapid reopen/close. Do not precede it with
@@ -869,80 +938,36 @@ function Rapid-ResidentCycle {
     $results['RapidCycle']=[ordered]@{SameRootPid=$app.Id;SameRootHwnd=$same.ToInt64();MarkEpochMs=$markEpoch;ActualPhysicalXMs=$clickMs;ActualRawHiddenMs=$hiddenMs;StableBackgroundMatch=$desktopStable.StableMatch}
     Write-Host ($results.RapidCycle|ConvertTo-Json -Compress)
 }
-function Rapid-CadenceAcceptance {
-    $matrix=[Collections.Generic.List[object]]::new()
-    $results['RapidCadenceMatrix']=$matrix
-    $results['DiagnosticOnly']=$false
-    $results['LaunchRoute']='Actual native X; exact installed executable, no arguments; same RESTORE_MESSAGE path as plain shortcut. Ordinary proof separately verifies the physical installed shortcut.'
-    $results['MatrixRequestedDwellMs']=@(0,250,750,1500,3000)
-    foreach($mode in @('max','normal')){
-        if($mode -eq 'normal'){
-            [OpenAnimationCapture]::RestoreCaption($appWindow)
-            $null=Wait-Until {-not [OpenAnimationCapture]::IsZoomed($appWindow) -and [OpenAnimationCapture]::GetForegroundWindow() -eq $appWindow} 'actual caption restore to normal window' 8
-            $null=Wait-FileMarker $appWindow
-            Start-Sleep -Milliseconds 400 # fixture geometry settling; never inside the requested reopen dwell
-        }
-        $zoom=[OpenAnimationCapture]::IsZoomed($appWindow)
-        if($zoom -ne ($mode -eq 'max')){throw "Actual root not in expected $mode geometry"}
-        $bounds=[OpenAnimationCapture]::Bounds($appWindow);$client=[OpenAnimationCapture]::ClientScreenBounds($appWindow)
-        $initialBounds=@($bounds.Left,$bounds.Top,$bounds.Right,$bounds.Bottom,$client.Left,$client.Top,$client.Right,$client.Bottom)
-        if($client.Left -lt $desktop.Left -or $client.Top -lt $desktop.Top -or $client.Right -gt $desktop.Right -or $client.Bottom -gt $desktop.Bottom){throw 'Restored real client outside proof desktop; do not infer visual geometry.'}
-        Window-Evidence "cadence-$mode-start" $appWindow
-        foreach($dwell in $results.MatrixRequestedDwellMs){
-            foreach($move in @($false,$true)){
-                $label=if($move){'hover'}else{'still'}
-                $stage='bd-cadence-{0}-{1:D4}-{2}' -f $mode,$dwell,$label
-                $script:capture=[OpenAnimationCapture]::new($out.FullName,$stage,$desktop.Left,$desktop.Top,$desktop.Width,$desktop.Height,$background)
-                $capture.ObserveRoot($app.Id,$appWindow);$capture.ObserveLauncher($app.Id)
-                Start-Sleep -Milliseconds 70 # warm capture before physical X
-                [OpenAnimationCapture]::QuickClickCaptionX($appWindow)
-                if(-not [OpenAnimationCapture]::WaitRawHiddenHeld($appWindow,[uint32]$app.Id)){throw "Physical X did not hide/hold exact resident root: $stage"}
-                $hidden=[Diagnostics.Stopwatch]::StartNew()
-                $hiddenSamples=[OpenAnimationCapture]::WaitHeldDwell($appWindow,[uint32]$app.Id,$dwell,$hidden)
-                $actualDwell=$hidden.Elapsed.TotalMilliseconds
-                $capture.Mark();$launchWatch=[Diagnostics.Stopwatch]::StartNew()
-                $launcher=Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) -PassThru
-                $callMs=$launchWatch.Elapsed.TotalMilliseconds
-                $new=$capture.WaitCadenceForeground($appWindow,[uint32]$app.Id,$move)
-                $responseMs=-1;if([OpenAnimationCapture]::Responds($appWindow)){$responseMs=$capture.ElapsedSinceMark()}
-                $null=Wait-Until {$launcher.HasExited} 'secondary launcher exits' 12
-                $null=Wait-FileMarker $appWindow;$markerMs=$capture.ElapsedSinceMark()
-                Complete-Capture $callMs $new.NativeReadyMs $markerMs $responseMs $new.NativeReadyMs
-                Window-Evidence $stage $appWindow
-                Verify-StableInput $stage $appWindow $launchWatch
-                $case=$results.Cases[$results.Cases.Count-1]
-                $final=[OpenAnimationCapture]::Bounds($appWindow);$finalClient=[OpenAnimationCapture]::ClientScreenBounds($appWindow)
-                $endBounds=@($final.Left,$final.Top,$final.Right,$final.Bottom,$finalClient.Left,$finalClient.Top,$finalClient.Right,$finalClient.Bottom)
-                $matrix.Add([pscustomobject][ordered]@{
-                    Stage=$stage;Mode=$mode;RequestedDwellMs=$dwell;ActualRawHiddenToLaunchMs=$actualDwell;RawHiddenRelativeMs=-$actualDwell;HiddenHeldSamples=$hiddenSamples;
-                    PassiveMove=$move;PassiveMoveMs=$new.PassiveMoveMs;ExactRootPid=$app.Id;ExactRootHwnd=$appWindow.ToInt64();MarkEpochMs=$case.MarkEpochMs;
-                    NativeReadyMs=$new.NativeReadyMs;NativeFirstUncloakedVisibleMs=$new.FirstUncloakedVisibleMs;NativePollSamples=$new.PollSamples;NativeCloakedSamples=$new.VisibleCloakedSamples;
-                    ResponseMs=$responseMs;ActualMarkerMs=$markerMs;CoherentFrames=$case.CoherentOpeningFrames;CenteredFrames=$case.CenteredOpeningFrames;BlackFrames=$case.BlankChangedFrames;
-                    ExactGeometry=($case.VisibleRootSamples -gt 0 -and $case.VisibleRootGeometryChanges -eq 0 -and $case.ObservedRootHwnd -eq $appWindow.ToInt64() -and [OpenAnimationCapture]::Pid($appWindow) -eq $app.Id -and [OpenAnimationCapture]::IsZoomed($appWindow) -eq $zoom -and ($initialBounds -join ',') -eq ($endBounds -join ',') -and -not [OpenAnimationCapture]::Hold($appWindow))
-                })
-                # Save completed entries even if a later native or input guard fails.
-                $results|ConvertTo-Json -Depth 12|Set-Content -LiteralPath (Join-Path $out.FullName 'rapid-cadence.json') -Encoding UTF8
-            }
-        }
-    }
-    $runtime=Join-Path $profile 'logs\diagnostic.log'
-    if(-not (Test-Path -LiteralPath $runtime)){throw 'Exact native diagnostic log missing.'}
-    $lines=Get-Content -LiteralPath $runtime
-    foreach($entry in $matrix){
+function Complete-CadenceRowEvidence($entry){
         $cases=@($results.Cases|Where-Object {$_.Stage -eq $entry.Stage})
         if($cases.Count -ne 1){throw "Missing or duplicate actual capture for $($entry.Stage)"}
         $case=$cases[0]
         $end=$entry.MarkEpochMs+[math]::Max($entry.ActualMarkerMs,$entry.NativeReadyMs+250)+350
-        $events=@(foreach($line in $lines){
-            if($line -notmatch '\[OPENING\] (resident|visual motion input cancelled)'){continue}
-            $t=[regex]::Match($line,'captured_at_epoch_ms=(\d+)')
-            if(-not $t.Success){continue}
-            $ts=[long]$t.Groups[1].Value
-            if($ts -ge $entry.MarkEpochMs -and $ts -le $end){[pscustomobject]@{RelativeMs=$ts-$entry.MarkEpochMs;Line=$line}}
-        })
-        $gates=@($events|Where-Object {$_.Line -match 'resident ready gate cloaked'})
-        $completions=@($events|Where-Object {$_.Line -match 'resident completion '})
-        $releases=@($events|Where-Object {$_.Line -match 'resident compositor_motion='})
+        $runtime=Join-Path $profile 'logs\diagnostic.log'
+        $snapshot=$null;$snapshotWait=[Diagnostics.Stopwatch]::StartNew()
+        do{
+            if(Test-Path -LiteralPath $runtime){
+                $snapshot=[OpenAnimationCapture]::ReadOpeningSnapshot($runtime)
+                $lines=$snapshot.Lines
+                $events=@(foreach($line in $lines){
+                    if($line -notmatch '\[OPENING\] (resident|visual motion input cancelled)'){continue}
+                    $t=[regex]::Match($line,'captured_at_epoch_ms=(\d+)')
+                    if(-not $t.Success){continue}
+                    $ts=[long]$t.Groups[1].Value
+                    if($ts -ge $entry.MarkEpochMs -and $ts -le $end){[pscustomobject]@{RelativeMs=$ts-$entry.MarkEpochMs;Line=$line}}
+                })
+                $gates=@($events|Where-Object {$_.Line -match 'resident ready gate cloaked'})
+                $completions=@($events|Where-Object {$_.Line -match 'resident completion '})
+                $releases=@($events|Where-Object {$_.Line -match 'resident compositor_motion='})
+                if(($gates.Count -gt 0 -and $completions.Count -gt 0 -and $releases.Count -gt 0) -or @($events|Where-Object {$_.Line -match 'resident (ready gate deadline|prepare skipped)'}).Count -gt 0){break}
+            }
+            Start-Sleep -Milliseconds 100
+        }while($snapshotWait.ElapsedMilliseconds -lt 2000)
+        if($null -eq $snapshot){throw "Exact native diagnostic snapshot missing: $($entry.Stage)"}
+        # Persist the exact filtered native records before any gate assertion.
+        $snapshot.Lines|Set-Content -LiteralPath (Join-Path $out.FullName "$($entry.Stage)-native-opening.log") -Encoding UTF8
+        $entry|Add-Member NoteProperty NativeSnapshotBytes $snapshot.Bytes
+        $entry|Add-Member NoteProperty NativeSnapshotAtEpochMs $snapshot.AtEpochMs
         $deadline=@($events|Where-Object {$_.Line -match 'resident ready gate deadline; failed open'})
         $cancel=@(foreach($e in $events){
             $m=[regex]::Match($e.Line,'visual motion input cancelled hwnd=(\d+) msg=0x([0-9A-F]+) age_ms=(\d+)')
@@ -996,13 +1021,9 @@ function Rapid-CadenceAcceptance {
         $copy=@($results.InputChecks|Where-Object {$_.Stage -eq $entry.Stage -and $_.ActualFileCopy})
         $entry|Add-Member NoteProperty CopyVerified ($copy.Count -eq 1 -and $copy[0].CopySentCount -eq 1 -and $copy[0].SelectionEvidence.SelectedPixels -ge 0.80)
         Write-Host ($entry|ConvertTo-Json -Depth 8 -Compress)
-    }
-    $results|ConvertTo-Json -Depth 12|Set-Content -LiteralPath (Join-Path $out.FullName 'rapid-cadence.json') -Encoding UTF8
-    # Every ordinary rapid reopen must produce the selected new motion. No
-    # deadline or missing-gate exemption (only ordinary first login has that).
-    if($matrix.Count -ne 20){throw 'Complete actual normal/maximized rapid cadence matrix missing.'}
-    $bad=@($matrix|Where-Object {
-        $row=$_;$effect=$row.NativeEffect;$done=$row.NativeCompletionEvidence
+}
+function Test-CadenceRowFailed($entry){
+        $row=$entry;$effect=$row.NativeEffect;$done=$row.NativeCompletionEvidence
         $cases=@($results.Cases|Where-Object {$_.Stage -eq $row.Stage})
         # Missing native motion is an actual failed case, not a StrictMode
         # null-property exception. All gate requirements remain unchanged.
@@ -1018,9 +1039,95 @@ function Rapid-CadenceAcceptance {
         -not $effect -or -not $effect.Motion -or -not $effect.Completed -or -not $effect.Uncloaked -or $effect.EffectMs -ne 250 -or $effect.ReadyMs -ge 550 -or
         @($row.GenuineNewCenteredFrames|Where-Object {$null -ne $_}).Count -lt 1 -or $row.PostReleaseFinalMs -lt $effect.ReleaseMs -or $row.PostReleaseFinalMs -gt ($effect.ReleaseMs+250+[math]::Max(80,3*$case.MedianIntervalMs)) -or
         $premature -or $moveBad -or $cancelled
-    })
-    if($bad.Count -gt 0){throw ('Real C rapid cadence failure: '+(($bad|ForEach-Object {$_.Stage}) -join ', '))}
-    Write-Host 'All 20 actual 250ms normal/maximized rapid cycles: new centered frames, passive hover survives, no premature raw visibility or black, same root and actual copy.'
+}
+function Rapid-CadenceAcceptance {
+    $matrix=[Collections.Generic.List[object]]::new()
+    $results['RapidCadenceMatrix']=$matrix
+    $results['DiagnosticOnly']=$false
+    $results['LaunchRoute']='Actual native X; exact installed executable, no arguments; same RESTORE_MESSAGE path as plain shortcut. Ordinary proof separately verifies the physical installed shortcut.'
+    $results['MatrixRequestedDwellMs']=@(0,250,750,1500,3000)
+    $modes=@(@('max','normal')|Where-Object {$RapidCadenceMode -eq 'both' -or $_ -eq $RapidCadenceMode})
+    $pointers=@(@($false,$true)|Where-Object {$RapidCadencePointer -eq 'both' -or $_ -eq ($RapidCadencePointer -eq 'hover')})
+    $expectedStages=@(foreach($mode in $modes){foreach($dwell in $results.MatrixRequestedDwellMs){foreach($move in $pointers){'bd-cadence-{0}-{1:D4}-{2}' -f $mode,$dwell,$(if($move){'hover'}else{'still'})}}})
+    $expectedCount=$expectedStages.Count
+    $results['CadenceShard']=[ordered]@{Mode=$RapidCadenceMode;Pointer=$RapidCadencePointer;ExpectedRows=$expectedCount;ExpectedStages=$expectedStages}
+    $results['CadenceFixtures']=[Collections.Generic.List[object]]::new()
+    foreach($mode in $modes){
+        if($mode -eq 'normal'){
+            [OpenAnimationCapture]::RestoreCaption($appWindow)
+            $null=Wait-Until {-not [OpenAnimationCapture]::IsZoomed($appWindow) -and [OpenAnimationCapture]::GetForegroundWindow() -eq $appWindow} 'actual caption restore to normal window' 8
+            $null=Wait-FileMarker $appWindow
+            Start-Sleep -Milliseconds 400 # fixture geometry settling; never inside the requested reopen dwell
+            $work=[Windows.Forms.Screen]::FromHandle($appWindow).WorkingArea
+            $beforeDrag=[OpenAnimationCapture]::Bounds($appWindow)
+            [OpenAnimationCapture]::PlaceNormalByCaptionDrag($appWindow,$work.Left,$work.Top,$work.Right,$work.Bottom)
+            $afterDrag=[OpenAnimationCapture]::Bounds($appWindow)
+            $results['NormalCaptionDrag']=[ordered]@{Before=@($beforeDrag.Left,$beforeDrag.Top,$beforeDrag.Right,$beforeDrag.Bottom);After=@($afterDrag.Left,$afterDrag.Top,$afterDrag.Right,$afterDrag.Bottom);ActualMoved=$true}
+            Start-Sleep -Milliseconds 300 # only fixture placement, not reopening latency
+        }
+        $work=[Windows.Forms.Screen]::FromHandle($appWindow).WorkingArea
+        $zoom=[OpenAnimationCapture]::IsZoomed($appWindow)
+        if($zoom -ne ($mode -eq 'max')){throw "Actual root not in expected $mode geometry"}
+        $bounds=[OpenAnimationCapture]::Bounds($appWindow);$client=[OpenAnimationCapture]::ClientScreenBounds($appWindow)
+        $initialBounds=@($bounds.Left,$bounds.Top,$bounds.Right,$bounds.Bottom,$client.Left,$client.Top,$client.Right,$client.Bottom)
+        if(-not [OpenAnimationCapture]::ClientStripsUncovered($appWindow,$work.Left,$work.Top,$work.Right,$work.Bottom)){throw "Actual $mode client edge strip outside work area or occluded; do not infer visual geometry."}
+        if($mode -eq 'normal' -and ($bounds.Left -lt $work.Left -or $bounds.Top -lt $work.Top -or $bounds.Right -gt $work.Right -or $bounds.Bottom -gt $work.Bottom)){throw 'Actual normal outer rectangle outside work area.'}
+        $results.CadenceFixtures.Add([pscustomobject]@{Mode=$mode;Work=@($work.Left,$work.Top,$work.Right,$work.Bottom);Bounds=$initialBounds;AllClientStripsUncovered=$true})
+        Window-Evidence "cadence-$mode-start" $appWindow
+        foreach($dwell in $results.MatrixRequestedDwellMs){
+            foreach($move in $pointers){
+                $label=if($move){'hover'}else{'still'}
+                $stage='bd-cadence-{0}-{1:D4}-{2}' -f $mode,$dwell,$label
+                Write-Host "Cadence begin $stage"
+                if(-not [OpenAnimationCapture]::ClientStripsUncovered($appWindow,$work.Left,$work.Top,$work.Right,$work.Bottom)){throw "Actual client edge strip covered before $stage"}
+                $script:capture=[OpenAnimationCapture]::new($out.FullName,$stage,$desktop.Left,$desktop.Top,$desktop.Width,$desktop.Height,$background)
+                $capture.ObserveRoot($app.Id,$appWindow);$capture.ObserveLauncher($app.Id)
+                Start-Sleep -Milliseconds 70 # warm capture before physical X
+                [OpenAnimationCapture]::QuickClickCaptionX($appWindow)
+                if(-not [OpenAnimationCapture]::WaitRawHiddenHeld($appWindow,[uint32]$app.Id)){throw "Physical X did not hide/hold exact resident root: $stage"}
+                $hidden=[Diagnostics.Stopwatch]::StartNew()
+                $hiddenSamples=[OpenAnimationCapture]::WaitHeldDwell($appWindow,[uint32]$app.Id,$dwell,$hidden)
+                $actualDwell=$hidden.Elapsed.TotalMilliseconds
+                $capture.Mark();$launchWatch=[Diagnostics.Stopwatch]::StartNew()
+                $launcher=Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) -PassThru
+                $callMs=$launchWatch.Elapsed.TotalMilliseconds
+                $new=$capture.WaitCadenceForeground($appWindow,[uint32]$app.Id,$move)
+                Write-Host "Cadence $stage raw hidden dwell=$actualDwell native ready=$($new.NativeReadyMs) passive move=$($new.PassiveMoveMs)"
+                $responseMs=-1;if([OpenAnimationCapture]::Responds($appWindow)){$responseMs=$capture.ElapsedSinceMark()}
+                $null=Wait-Until {$launcher.HasExited} 'secondary launcher exits' 12
+                $null=Wait-FileMarker $appWindow;$markerMs=$capture.ElapsedSinceMark()
+                Complete-Capture $callMs $new.NativeReadyMs $markerMs $responseMs $new.NativeReadyMs
+                Window-Evidence $stage $appWindow
+                Verify-StableInput $stage $appWindow $launchWatch
+                $case=$results.Cases[$results.Cases.Count-1]
+                $final=[OpenAnimationCapture]::Bounds($appWindow);$finalClient=[OpenAnimationCapture]::ClientScreenBounds($appWindow)
+                $endBounds=@($final.Left,$final.Top,$final.Right,$final.Bottom,$finalClient.Left,$finalClient.Top,$finalClient.Right,$finalClient.Bottom)
+                $matrix.Add([pscustomobject][ordered]@{
+                    Stage=$stage;Mode=$mode;RequestedDwellMs=$dwell;ActualRawHiddenToLaunchMs=$actualDwell;RawHiddenRelativeMs=-$actualDwell;HiddenHeldSamples=$hiddenSamples;
+                    PassiveMove=$move;PassiveMoveMs=$new.PassiveMoveMs;ExactRootPid=$app.Id;ExactRootHwnd=$appWindow.ToInt64();MarkEpochMs=$case.MarkEpochMs;
+                    NativeReadyMs=$new.NativeReadyMs;NativeFirstUncloakedVisibleMs=$new.FirstUncloakedVisibleMs;NativePollSamples=$new.PollSamples;NativeCloakedSamples=$new.VisibleCloakedSamples;
+                    ResponseMs=$responseMs;ActualMarkerMs=$markerMs;CoherentFrames=$case.CoherentOpeningFrames;CenteredFrames=$case.CenteredOpeningFrames;BlackFrames=$case.BlankChangedFrames;
+                    ExactGeometry=($case.VisibleRootSamples -gt 0 -and $case.VisibleRootGeometryChanges -eq 0 -and $case.ObservedRootHwnd -eq $appWindow.ToInt64() -and [OpenAnimationCapture]::Pid($appWindow) -eq $app.Id -and [OpenAnimationCapture]::IsZoomed($appWindow) -eq $zoom -and ($initialBounds -join ',') -eq ($endBounds -join ',') -and -not [OpenAnimationCapture]::Hold($appWindow) -and [OpenAnimationCapture]::ClientStripsUncovered($appWindow,$work.Left,$work.Top,$work.Right,$work.Bottom))
+                })
+                # Raw checkpoint first; even a failing native snapshot retains real captures and input.
+                $results|ConvertTo-Json -Depth 12|Set-Content -LiteralPath (Join-Path $out.FullName 'rapid-cadence.json') -Encoding UTF8
+                $entry=$matrix[$matrix.Count-1]
+                Complete-CadenceRowEvidence $entry
+                $rowFailed=Test-CadenceRowFailed $entry
+                $entry|Add-Member NoteProperty StrictPassed (-not $rowFailed)
+                $results|ConvertTo-Json -Depth 12|Set-Content -LiteralPath (Join-Path $out.FullName 'rapid-cadence.json') -Encoding UTF8
+                if($rowFailed){throw "Real C rapid cadence failure: $stage"}
+                Write-Host "Cadence strict actual row passed: $stage"
+            }
+        }
+    }
+    $actualStages=@($matrix|ForEach-Object {$_.Stage})
+    $roots=@($matrix|ForEach-Object {"$($_.ExactRootPid):$($_.ExactRootHwnd)"}|Select-Object -Unique)
+    if($matrix.Count -ne $expectedCount -or $roots.Count -ne 1 -or @($actualStages|Select-Object -Unique).Count -ne $expectedCount -or
+       @(Compare-Object -ReferenceObject $expectedStages -DifferenceObject $actualStages).Count -ne 0 -or @($matrix|Where-Object {-not $_.StrictPassed}).Count -ne 0){throw "Complete strict actual cadence shard missing ($($matrix.Count)/$expectedCount)."}
+    $results['CadenceShard']['StrictPassed']=$true
+    $results|ConvertTo-Json -Depth 12|Set-Content -LiteralPath (Join-Path $out.FullName 'rapid-cadence.json') -Encoding UTF8
+    Write-Host "All $expectedCount actual 250ms cadence shard cycles passed: mode=$RapidCadenceMode pointer=$RapidCadencePointer; new centered frames, passive hover survives, no premature raw visibility or black, same root and actual copy."
 }
 function Native-Show([string]$stage,[IntPtr]$hwnd,[int]$show){
     New-Capture $stage;$capture.Mark();$watch=[Diagnostics.Stopwatch]::StartNew()

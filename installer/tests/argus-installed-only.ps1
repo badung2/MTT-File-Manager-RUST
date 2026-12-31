@@ -6,12 +6,15 @@ param(
     [Parameter(Mandatory=$true)][switch]$DisposableCi,
     [switch]$CloseTimingDiagnostic,
     [Alias('RapidCadenceDiagnostic')][switch]$RapidCadence,
+    [ValidateSet('both','max','normal')][string]$RapidCadenceMode='both',
+    [ValidateSet('both','still','hover')][string]$RapidCadencePointer='both',
     [ValidateSet('Full','CloseAndTabs','ResidentOnly','ResidentStartupOnly','ConflictSetup','OpeningAnimation')][string]$ProofScope='Full'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (-not $DisposableCi -or $env:GITHUB_ACTIONS -ne 'true') { throw 'Run only in a disposable GitHub Actions VM.' }
 if ($RapidCadence -and $ProofScope -ne 'OpeningAnimation') { throw 'Rapid cadence acceptance requires the opening-animation proof scope.' }
+if (-not $RapidCadence -and ($RapidCadenceMode -ne 'both' -or $RapidCadencePointer -ne 'both')) { throw 'Cadence shard selectors require rapid cadence acceptance.' }
 $serviceName = 'MTTFileManagerSearch'
 function Get-MttServiceRegistration { @(Get-CimInstance Win32_Service -Filter "Name='$serviceName'") }
 $install = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'MTT File Manager'
@@ -54,7 +57,7 @@ try {
     if ($ProofScope -eq 'OpeningAnimation') {
         $openingProof = Join-Path $PSScriptRoot '../../tools/windows-ui-check/opening-animation-smoke.ps1'
         $sha = (Get-FileHash -LiteralPath (Join-Path $release 'mtt-file-manager.exe') -Algorithm SHA256).Hash
-        & $openingProof -Candidate $install -DisposableCi -ExpectedSha256 $sha -RapidCadence:$RapidCadence
+        & $openingProof -Candidate $install -DisposableCi -ExpectedSha256 $sha -RapidCadence:$RapidCadence -RapidCadenceMode $RapidCadenceMode -RapidCadencePointer $RapidCadencePointer
     } else {
         $argusProof = Join-Path $PSScriptRoot '../../tools/windows-ui-check/argus-tab-smoke.ps1'
         & $argusProof -Candidate (Join-Path $install 'mtt-file-manager.exe') -Mode installed -BaselineCandidate (Join-Path $release 'mtt-file-manager.exe') -CloseTimingDiagnostic:$CloseTimingDiagnostic -ProofScope $ProofScope
