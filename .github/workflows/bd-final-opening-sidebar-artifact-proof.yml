@@ -1,0 +1,92 @@
+name: BD Explorer exact final artifact opening and remote sidebar proof
+
+on:
+  push:
+    branches: [magi/20270101-opening-sidebar-artifact-proof]
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  BD_EXPLORER_EMBEDDED_ARGUS_SHA256: '9495514a9b65b47d75745a559a534586778f04a621d057ac6b96060af8831344'
+
+jobs:
+  sidebar-network-fill-proof:
+    name: Verify settled remote sidebar row and second drive navigation
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - &checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - &release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18338421416'
+          path: tested-release
+          run-id: 52980804726
+          github-token: ${{ github.token }}
+      - &verify_release
+        name: Verify immutable executable from final release run
+        run: |
+          $exe = Get-ChildItem -LiteralPath tested-release -Filter mtt-file-manager.exe -Recurse -File
+          if (@($exe).Count -ne 1 -or (Get-FileHash -LiteralPath $exe.FullName).Hash -ne '7F41F35E016E4645D6AD3D13D952E3A2BCB6C74B133297574112EBD9A9BC8A67') { throw 'Exact final release SHA mismatch' }
+          if ($exe.DirectoryName -ne (Resolve-Path tested-release).Path) { throw 'Unexpected artifact extraction layout' }
+          "BD_RELEASE_DIR=$($exe.DirectoryName)" >> $env:GITHUB_ENV
+          Write-Host "Final release 52980804726/18338421416 and exact SHA verified."
+      - name: Exercise actual disposable remote drive tree, layout, hover and navigation
+        run: |
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/sidebar-network-fill-smoke.ps1 -Candidate tested-release -DisposableCi
+          if ($LASTEXITCODE) { throw 'Remote sidebar actual proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Remote-Sidebar-Fill-Proof
+          path: sidebar-network-fill-proof/
+          if-no-files-found: warn
+          retention-days: 7
+
+  opening-motion-proof:
+    name: Verify real final native opening, strict warm motion and bounded first-login fail-open
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *release
+      - *verify_release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18338392109'
+          path: installer-output
+          run-id: 52980804726
+          github-token: ${{ github.token }}
+      - name: Verify exact final Setup and release manifest
+        run: |
+          $manifest = Get-Content -LiteralPath installer-output/sha256.json -Raw | ConvertFrom-Json
+          if ($manifest.commit -ne '8597e00fa4818d4df30415b99d0416e06edff592') { throw 'Exact build commit mismatch' }
+          if ($manifest.argus_binary_sha256 -ne $env:BD_EXPLORER_EMBEDDED_ARGUS_SHA256) { throw 'Argus binary digest changed' }
+          if ($manifest.argus_source_sha256 -ne 'd2ca735e17bd2f2e8f6607bcdfb42eecb8c187a48e47f3b723ebef11198a5d42' -or $manifest.argus_source_tree -ne '77e61b2318299a102eeade58c595d0e0195c38ae') { throw 'Argus corresponding source identity changed' }
+          foreach ($name in @('mtt-file-manager.exe','mtt-search-service.exe','pdfium.dll')) {
+            if ((Get-FileHash -LiteralPath (Join-Path $env:BD_RELEASE_DIR $name)).Hash -ne $manifest.binaries.$name) { throw "Candidate binary changed: $name" }
+          }
+          if ($manifest.setup -ne 'EEDA75DB8C447C6230A4C11FDC840310E8320D9F5E2ADB0C39E31458635D6D2B' -or (Get-FileHash -LiteralPath installer-output/BD-Explorer-Setup-x64.exe).Hash -ne $manifest.setup) { throw 'Exact final Setup SHA mismatch' }
+          Get-Content installer-output/sha256.json
+      - name: Exercise actual installed opening on clean disposable profile
+        run: |
+          powershell.exe -NoProfile -Sta -File installer/tests/argus-installed-only.ps1 -Installer installer-output/BD-Explorer-Setup-x64.exe -ReleaseDirectory "$env:BD_RELEASE_DIR" -DisposableCi -ProofScope OpeningAnimation
+          if ($LASTEXITCODE) { throw 'Actual native opening motion proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Opening-Motion-Desktop-Proof
+          path: |
+            opening-animation-proof/
+            ${{ runner.temp }}/mtt-installer-argus-*/
+          if-no-files-found: warn
+          retention-days: 7
