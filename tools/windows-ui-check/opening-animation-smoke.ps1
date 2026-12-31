@@ -30,6 +30,7 @@ public sealed class OpenAnimationCapture {
         public int Intermediate;
         public int Black;
         public int CoherentMixed;
+        public int ActualStructure;
         public int DiscriminatingPixels;
     }
     public sealed class Result {
@@ -38,9 +39,10 @@ public sealed class OpenAnimationCapture {
         public double NativeCallMs;
         public int LauncherPid;
         public double LauncherObservedMs=-1,LauncherCreatedMs=-1;
-        public double FirstNativeVisibleMs=-1, AccessibleMarkerMs=-1, NativeResponseMs=-1;
+        public double FirstNativeVisibleMs=-1, ActualForegroundMs=-1, AccessibleMarkerMs=-1, NativeResponseMs=-1;
         public double MedianIntervalMs;
         public int DiscriminatingPixels;
+        public int StructureWitnesses;
         public int TransitionalFrames;
         public int BlankChangedFrames;
         public int CoherentOpeningFrames;
@@ -255,6 +257,31 @@ public sealed class OpenAnimationCapture {
         for(int c=0;c<24;c+=8){double a=(from>>c)&255,b=(to>>c)&255,x=(pixel>>c)&255;residual+=Math.Abs(x-(a+alpha*(b-a)));}
         return residual<=42;
     }
+    // A darkening desktop can resemble a dark final app on individual pixels.
+    // Real app content also creates the *final* spatial contrast where the
+    // underlying desktop had nearly identical neighboring colors. A black
+    // overlay cannot create those file/text/icon edges. Keep the original
+    // strict blank-frame detector, and use these spatial witnesses for onset
+    // and coherent-motion proof instead of mistaking darkening for content.
+    private static bool SpatialMatch(int a,int b,int fa,int fb,int x,int y){
+        double dot=0,norm=0;
+        for(int c=0;c<24;c+=8){
+            double original=((a>>c)&255)-((b>>c)&255);
+            double final=((fa>>c)&255)-((fb>>c)&255);
+            double actual=((x>>c)&255)-((y>>c)&255);
+            double d=final-original;dot+=(actual-original)*d;norm+=d*d;
+        }
+        if(norm<200)return false;
+        double alpha=dot/norm;if(alpha<0.18||alpha>1.15)return false;
+        double residual=0;
+        for(int c=0;c<24;c+=8){
+            double original=((a>>c)&255)-((b>>c)&255);
+            double final=((fa>>c)&255)-((fb>>c)&255);
+            double actual=((x>>c)&255)-((y>>c)&255);
+            residual+=Math.Abs(actual-original-alpha*(final-original));
+        }
+        return residual<=40;
+    }
     private void Run(){
         try{
             SetThreadDpiAwarenessContext(new IntPtr(-4));
@@ -296,8 +323,19 @@ public sealed class OpenAnimationCapture {
             if(allowSame)return new Result{Stage=stage,NativeCallMs=nativeMs,DiscriminatingPixels=mask.Count,LauncherPid=launcherPid,LauncherObservedMs=launcherObservedMs,LauncherCreatedMs=launcherCreatedMs};
             throw new InvalidOperationException("Before/after display distinguishable at fewer than 30 sample points.");
         }
+        var pairs=new List<int[]>();
+        int columns=0;while(columns<points.Count&&points[columns].Y==points[0].Y)columns++;
+        for(int i=0;i<points.Count;i++){
+            foreach(int step in new int[]{1,columns}){
+                int j=i+step;if(j>=points.Count)continue;
+                if(step==1&&points[i].Y!=points[j].Y)continue;
+                if(Dist(original[i],original[j])<=15&&Dist(final[i],final[j])>=90)pairs.Add(new int[]{i,j});
+            }
+        }
+        bool appOpening=!allowSame && stage.StartsWith("bd-") && !stage.StartsWith("bd-hide") && !stage.Contains("-hide");
+        if(appOpening&&pairs.Count<20)throw new InvalidOperationException("Actual app fixture has fewer than 20 spatial content witnesses.");
         var observations=new List<Sample>();var gaps=new List<double>();
-        var result=new Result{Stage=stage,NativeCallMs=nativeMs,DiscriminatingPixels=mask.Count,LauncherPid=launcherPid,LauncherObservedMs=launcherObservedMs,LauncherCreatedMs=launcherCreatedMs};
+        var result=new Result{Stage=stage,NativeCallMs=nativeMs,DiscriminatingPixels=mask.Count,StructureWitnesses=pairs.Count,LauncherPid=launcherPid,LauncherObservedMs=launcherObservedMs,LauncherCreatedMs=launcherCreatedMs};
         double previous=-1;
         foreach(var f in frames){
             double elapsed=f.Ms-markMs;if(elapsed<0)continue;
@@ -314,8 +352,13 @@ public sealed class OpenAnimationCapture {
             }
             if(result.MarkToFirstChangedMs<0 && sample.Changed>=Math.Max(3,mask.Count/20))result.MarkToFirstChangedMs=elapsed;
             if(sample.Changed>=mask.Count*.05 && sample.Black>=mask.Count*.90 && sample.Final<mask.Count*.10)result.BlankChangedFrames++;
-            if(sample.CoherentMixed>=mask.Count*.15 && sample.Black<mask.Count*.90 && sample.Final<mask.Count*.90)result.CoherentOpeningFrames++;
-            if(result.FirstNonblankContentMs<0 && sample.Black<mask.Count*.90 && (sample.CoherentMixed>=mask.Count*.15 || sample.Final>=mask.Count*.10))result.FirstNonblankContentMs=elapsed;
+            foreach(var pair in pairs){
+                int i=pair[0],j=pair[1];
+                if(SpatialMatch(original[i],original[j],final[i],final[j],f.Pixels[i],f.Pixels[j]))sample.ActualStructure++;
+            }
+            bool actualStructure=!appOpening||sample.ActualStructure>=Math.Max(3,pairs.Count*.15);
+            if(actualStructure && sample.CoherentMixed>=mask.Count*.15 && sample.Black<mask.Count*.90 && sample.Final<mask.Count*.90)result.CoherentOpeningFrames++;
+            if(result.FirstNonblankContentMs<0 && actualStructure && sample.Black<mask.Count*.90 && (sample.CoherentMixed>=mask.Count*.15 || sample.Final>=mask.Count*.10))result.FirstNonblankContentMs=elapsed;
             if(result.MarkToFirstNearFinalMs<0 && sample.Final>=mask.Count*.90)result.MarkToFirstNearFinalMs=elapsed;
             if(result.MarkToFirstNearFinalMs<0 && sample.Changed>=mask.Count*.05 && sample.Final<mask.Count*.90)result.TransitionalFrames++;
             observations.Add(sample);
@@ -381,13 +424,13 @@ function New-Capture([string]$stage){
     $script:capture=[OpenAnimationCapture]::new($out.FullName,$stage,$desktop.Left,$desktop.Top,$desktop.Width,$desktop.Height)
     Start-Sleep -Milliseconds 150
 }
-function Complete-Capture([double]$nativeMs,[double]$visibleMs=-1,[double]$markerMs=-1,[double]$responseMs=-1){
+function Complete-Capture([double]$nativeMs,[double]$visibleMs=-1,[double]$markerMs=-1,[double]$responseMs=-1,[double]$foregroundMs=-1){
     Start-Sleep -Milliseconds 1000
     $r=$script:capture.Stop($nativeMs);$script:capture=$null
-    $r.FirstNativeVisibleMs=$visibleMs;$r.AccessibleMarkerMs=$markerMs;$r.NativeResponseMs=$responseMs
+    $r.FirstNativeVisibleMs=$visibleMs;$r.ActualForegroundMs=$foregroundMs;$r.AccessibleMarkerMs=$markerMs;$r.NativeResponseMs=$responseMs
     $results.Cases.Add($r)
     $results|ConvertTo-Json -Depth 9|Set-Content -LiteralPath (Join-Path $out.FullName 'opening-animation.json') -Encoding UTF8
-    Write-Host (@{Stage=$r.Stage;FirstChangedMs=$r.MarkToFirstChangedMs;NearFinalMs=$r.MarkToFirstNearFinalMs;TransitionFrames=$r.TransitionalFrames;BlankChangedFrames=$r.BlankChangedFrames;CoherentOpeningFrames=$r.CoherentOpeningFrames;FirstNonblankContentMs=$r.FirstNonblankContentMs;MedianSampleMs=$r.MedianIntervalMs;Samples=$r.DiscriminatingPixels;NativeCallMs=$r.NativeCallMs;FirstNativeVisibleMs=$visibleMs;AccessibleMarkerMs=$markerMs;NativeResponseMs=$responseMs;LauncherPid=$r.LauncherPid;LauncherObservedMs=$r.LauncherObservedMs;LauncherCreatedMs=$r.LauncherCreatedMs}|ConvertTo-Json -Compress)
+    Write-Host (@{Stage=$r.Stage;FirstChangedMs=$r.MarkToFirstChangedMs;NearFinalMs=$r.MarkToFirstNearFinalMs;TransitionFrames=$r.TransitionalFrames;BlankChangedFrames=$r.BlankChangedFrames;CoherentOpeningFrames=$r.CoherentOpeningFrames;FirstNonblankContentMs=$r.FirstNonblankContentMs;MedianSampleMs=$r.MedianIntervalMs;Samples=$r.DiscriminatingPixels;StructureWitnesses=$r.StructureWitnesses;NativeCallMs=$r.NativeCallMs;FirstNativeVisibleMs=$visibleMs;ActualForegroundMs=$foregroundMs;AccessibleMarkerMs=$markerMs;NativeResponseMs=$responseMs;LauncherPid=$r.LauncherPid;LauncherObservedMs=$r.LauncherObservedMs;LauncherCreatedMs=$r.LauncherCreatedMs}|ConvertTo-Json -Compress)
 }
 function Window-Evidence([string]$stage,[IntPtr]$hwnd){
     $p=[OpenAnimationCapture]::Pid($hwnd);$b=[OpenAnimationCapture]::Bounds($hwnd)
@@ -413,6 +456,7 @@ function Verify-StableInput([string]$stage,[IntPtr]$h,[Diagnostics.Stopwatch]$fr
     $entry=[ordered]@{Stage=$stage;MsSinceLaunch=-1;ActualFileCopy=$false;Error=$null}
     try{
         $row=Wait-FileMarker $h;$rect=$row.Current.BoundingRectangle
+        $entry['RowBounds']=@($rect.Left,$rect.Top,$rect.Width,$rect.Height)
         [Windows.Forms.Clipboard]::SetText('opening-input-sentinel')
         [OpenAnimationCapture]::ClickAt($h,[int]($rect.Left+[math]::Min(50,$rect.Width/2)),[int]($rect.Top+$rect.Height/2))
         [Windows.Forms.SendKeys]::SendWait('^c')
@@ -421,7 +465,7 @@ function Verify-StableInput([string]$stage,[IntPtr]$h,[Diagnostics.Stopwatch]$fr
             if(@($list|Where-Object { [string]$_ -ieq (Join-Path $fixture.FullName 'OpenProof-00.txt') }).Count -eq 1){$true}
         } 'actual copied fixture file' 5
         $entry.ActualFileCopy=$true;$entry.MsSinceLaunch=$fromLaunch.Elapsed.TotalMilliseconds
-    }catch{$entry.Error=$_.Exception.Message}
+    }catch{$entry.Error=$_.Exception.Message;[OpenAnimationCapture]::SaveBackground((Join-Path $out.FullName "$stage-input-failed.png"),$desktop.Left,$desktop.Top,$desktop.Width,$desktop.Height)}
     $results.InputChecks.Add([pscustomobject]$entry);Write-Host ($entry|ConvertTo-Json -Compress)
 }
 function Park-Resident([string]$stage) {
@@ -461,11 +505,18 @@ function Start-ResidentReentry([string]$stage,[switch]$PhysicalShortcut){
     }
     $same=Wait-VisibleApp;$visibleMs=$capture.ElapsedSinceMark()
     if($same -ne $appWindow){throw 'Resident reopen changed actual HWND'}
+    $foregroundMs=-1
+    try{
+        $null=Wait-Until {[OpenAnimationCapture]::GetForegroundWindow() -eq $same} 'native restored foreground without forced harness focus' 3
+        $foregroundMs=$capture.ElapsedSinceMark()
+    }catch{Write-Host "Native restored foreground not observed: $stage"}
+    # Preserve the actual screenshots even if activation failed. The final
+    # assertion still requires foreground without a harness intervention.
     $responseMs=-1
     if([OpenAnimationCapture]::Responds($same)){$responseMs=$capture.ElapsedSinceMark()}
     if($launcher){$null=Wait-Until {$launcher.HasExited} 'secondary launcher exits' 12}
     $null=Wait-FileMarker $same;$markerMs=$capture.ElapsedSinceMark()
-    Complete-Capture $callMs $visibleMs $markerMs $responseMs
+    Complete-Capture $callMs $visibleMs $markerMs $responseMs $foregroundMs
     Window-Evidence $stage $same
     Verify-StableInput $stage $same $watch # Upper bound after deliberate visual settling; not first input-ready time.
 }
@@ -597,6 +648,7 @@ with sqlite3.connect(p) as db:
         $case=@($results.Cases|Where-Object {$_.Stage -eq $stage})
         if($case.Count -ne 1 -or $case[0].FirstNonblankContentMs -lt 0 -or $case[0].MarkToFirstNearFinalMs -lt 0 -or $case[0].NativeResponseMs -lt 0){throw "No real visible app content for $stage"}
         if($case[0].BlankChangedFrames -gt 0){throw "Captured solid-black opening client in $stage"}
+        if($stage -notlike 'bd-cold-*' -and $case[0].ActualForegroundMs -lt 0){throw "Native actual resident foreground was not verified: $stage"}
         $dimInterval=$case[0].MarkToFirstNearFinalMs-$case[0].FirstNonblankContentMs
         if($dimInterval -gt 750){throw "Opening stayed non-final beyond bounded ready/fade interval in $stage ($dimInterval ms)"}
         if($stage -like '*-on' -and $case[0].CoherentOpeningFrames -lt 1){throw "No real intermediate content color frame for animation-enabled $stage"}
@@ -630,14 +682,32 @@ with sqlite3.connect(p) as db:
     $results['PairedResidentComparison']=[ordered]@{OnFirstContentMs=$pairedOn.FirstNonblankContentMs;OffFirstContentMs=$warmOff.FirstNonblankContentMs;DifferenceMs=$difference;SamplingToleranceMs=$samplingTolerance;SettledFullOpacityMatch=$settledMatch}
     if($difference -gt $samplingTolerance){throw "Resident first usable content delayed beyond sample tolerance ($difference ms)"}
     if($settledMatch -lt 0.85){throw "Settled ON root differs materially from normal opaque OFF fixture (match=$settledMatch)"}
-    # Check the product's own ready-frame path, not just pixel movement from a
-    # window-manager geometry change. Diagnostic profile was opted in above.
+    # Compare to the exact failed predecessor on the same Windows Server
+    # 2025 / WARP / 96-DPI maximized fixture. The predecessor's old nonblank
+    # detector counted darkening desktop as content; spatial replay of its
+    # archived screenshots yielded these actual app-content timestamps.
+    # Keep three sampling intervals for actual runner jitter; report absolute
+    # values independently from the stronger same-session ON/OFF comparison.
+    $old=@{'bd-resident-on'=321.6;'bd-after-rapid-reopen-on'=316.7;'bd-physical-shortcut-on'=768.6;'bd-prewarm-repeat-reopen-on'=309.8;'bd-resident-off'=300.9}
+    $results['FailedPredecessorComparison']=@()
+    foreach($stage in $old.Keys){
+        $case=$results.Cases|Where-Object {$_.Stage -eq $stage}
+        $tol=[math]::Max(80.0,3*[math]::Max(37.1,$case.MedianIntervalMs))
+        $delta=$case.FirstNonblankContentMs-$old[$stage]
+        $results['FailedPredecessorComparison']+=@{Stage=$stage;OldActualContentMs=$old[$stage];NewActualContentMs=$case.FirstNonblankContentMs;DeltaMs=$delta;ToleranceMs=$tol}
+        if($delta -gt $tol){throw "Actual resident content onset slowed relative to failed predecessor: $stage ($delta ms)"}
+    }
+    # Check the product's own exact native fence/DWM readiness, not just pixel
+    # movement from a window-manager geometry change. Diagnostics opted in above.
     $runtime=Join-Path $profile 'logs\diagnostic.log'
     if(-not (Test-Path -LiteralPath $runtime)){throw 'Opening native diagnostic log missing.'}
     $runtimeLines=Get-Content -LiteralPath $runtime
     if(@($runtimeLines|Where-Object {$_ -match '\[OPENING\] cold compositor_motion=true'}).Count -lt 1 -or
        @($runtimeLines|Where-Object {$_ -match '\[OPENING\] resident compositor_motion=true'}).Count -lt 1 -or
-       @($runtimeLines|Where-Object {$_ -match '\[OPENING\] cold compositor_motion=false'}).Count -lt 1){throw 'Expected native cold/resident compositor commit and OS-disabled fallback logs not found.'}
+       @($runtimeLines|Where-Object {$_ -match '\[OPENING\] cold compositor_motion=false'}).Count -lt 1 -or
+       @($runtimeLines|Where-Object {$_ -match '\[OPENING\] resident compositor_motion=false completed=true uncloak=true'}).Count -lt 1 -or
+       @($runtimeLines|Where-Object {$_ -match '\[OPENING\] resident completion gpu_ready=true dwm_ready=true'}).Count -lt 5 -or
+       @($runtimeLines|Where-Object {$_ -match '\[OPENING\] resident ready gate deadline'}).Count -gt 0){throw 'Expected genuine native completed reveal, OS-disabled fallback, and no deadline fail-open on this supported fixture.'}
     Write-Host 'Actual opening content, native responsiveness, no solid black frames, physical shortcut, hidden resident login command, repeated same-HWND restore, OS animation off/on and original close verified.'
 } catch {
     $results.Error=$_.Exception.Message;throw
