@@ -1,0 +1,69 @@
+name: BD Explorer exact released artifact native menu and remote sidebar verification
+
+on:
+  push:
+    branches: [magi/20261231-menu-remote-artifact-proof]
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  native-shell-proof:
+    name: Verify both actual menus, mode, favorites and selected paths
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - &checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - &release
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18334511826'
+          path: tested-release
+          run-id: 52968609876
+          github-token: ${{ github.token }}
+      - &verify
+        name: Verify immutable executable from prior release run
+        run: |
+          $exe = Get-ChildItem -LiteralPath tested-release -Filter mtt-file-manager.exe -Recurse -File
+          if (@($exe).Count -ne 1 -or (Get-FileHash -LiteralPath $exe.FullName).Hash -ne '006EF295AF2558BA826E1C0F9F79978E7DD93D08340B5450FAF5CA21C4B4519E') { throw 'Exact prior release SHA mismatch' }
+          if ($exe.DirectoryName -ne (Resolve-Path tested-release).Path) { throw 'Unexpected artifact extraction layout' }
+          Write-Host "Original release 52968609876/18334511826 and exact SHA verified."
+      - name: Exercise styled and native routes, mode setting and registered Shell commands
+        run: |
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/native-shell-smoke.ps1 -Candidate tested-release -ExpectElevated -ExplorerTransfer
+          if ($LASTEXITCODE) { throw 'Actual Windows Shell menu test failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Native-Shell-Proof
+          path: native-shell-proof/
+          if-no-files-found: warn
+          retention-days: 7
+
+  sidebar-network-fill-proof:
+    name: Verify actual remote drive geometry, scroll, resize and navigation
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *release
+      - *verify
+      - name: Exercise disposable loopback drive tree as DRIVE_REMOTE
+        run: |
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/sidebar-network-fill-smoke.ps1 -Candidate tested-release -DisposableCi
+          if ($LASTEXITCODE) { throw 'Remote drive sidebar fill proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Remote-Sidebar-Fill-Proof
+          path: sidebar-network-fill-proof/
+          if-no-files-found: warn
+          retention-days: 7
