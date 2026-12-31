@@ -122,6 +122,10 @@ public static class ArgusDesktopProbe {
     }
     [DllImport("shell32.dll")] private static extern int Shell_NotifyIconGetRect(ref TrayIdentifier identifier,out R rect);
 
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] private static extern IntPtr GetPropW(IntPtr hwnd,string name);
+    public static bool InitialVisibilityHold(IntPtr hwnd) {
+        return GetPropW(hwnd,"MTT.FileManager.ResidentInitialVisibilityHold")!=IntPtr.Zero;
+    }
     public static int NativeHitTest(IntPtr hwnd,int x,int y) {
         IntPtr result;
         int packed=(x&0xffff)|((y&0xffff)<<16);
@@ -881,26 +885,34 @@ function Invoke-ExactMttTrayExit {
         }
         try {
             $menu=Wait-Until {
-                $h=[ArgusDesktopProbe]::FindWindow('MTT.FileManager.TrayPopup',$null)
-                if ($h -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::Pid($h) -eq $app.Id -and [ArgusDesktopProbe]::IsWindowVisible($h)) { $h }
+                # Native popup explicitly has title BD Explorer. A PowerShell
+                # null converted to an empty string cannot match a titled
+                # window. Also inspect the genuinely foreground root from this
+                # exact PID/class, never a Shell or unrelated popup.
+                $h=[ArgusDesktopProbe]::FindWindow('MTT.FileManager.TrayPopup','BD Explorer')
+                if ($h -eq [IntPtr]::Zero) { $h=[ArgusDesktopProbe]::GetAncestor([ArgusDesktopProbe]::GetForegroundWindow(),2) }
+                if ($h -ne [IntPtr]::Zero -and [ArgusDesktopProbe]::Pid($h) -eq $app.Id -and
+                    [ArgusDesktopProbe]::WindowClass($h) -ceq 'MTT.FileManager.TrayPopup' -and
+                    [ArgusDesktopProbe]::IsWindowVisible($h)) { $h }
             } 'actual tray instance menu for the verified MTT PID' 5
         } catch { $menu=[IntPtr]::Zero; Write-Warning "Actual verified product menu not yet visible: $($_.Exception.Message)" }
         if ($menu -ne [IntPtr]::Zero) { break }
     }
     if ($menu -eq [IntPtr]::Zero) { throw 'Could not reach actual tray menu from exact BD Explorer GUID and PID.' }
     Capture-ActualDesktop 'resident-tray-actual-product-popup'
-    # One disposable MTT instance: its row begins at the source layout's
-    # 52 logical pixel header, is 52 pixels high, and has a 36-pixel close
-    # area at the right. Confirm actual popup hit/ownership before clicking.
+    # Source popup/layout.rs: fixed two 24-logical-pixel footer rows.
+    # Click the actual bottom "Exit application" row (not an instance
+    # close glyph or a synthetic exit event). Capture the verified native
+    # popup first and require same-PID physical hit.
     $rect=Rect $menu
     $scale=[ArgusDesktopProbe]::GetDpiForWindow($menu)/96.0
-    $x=[int]($rect.Rt-18*$scale); $y=[int]($rect.T+78*$scale)
+    $x=[int]($rect.L+90*$scale); $y=[int]($rect.B-12*$scale)
     $at=[ArgusDesktopProbe]::At($x,$y)
     if ([ArgusDesktopProbe]::GetAncestor($at,2) -ne $menu -or [ArgusDesktopProbe]::Pid($at) -ne $app.Id) {
-        throw 'Refusing to click tray instance Exit outside the exact MTT menu.'
+        throw 'Refusing to click Exit application outside the exact MTT menu.'
     }
     [ArgusDesktopProbe]::Click($x,$y)
-    $null=Wait-Until { -not [ArgusDesktopProbe]::IsWindowVisible($menu) } 'tray instance close command consumed' 5
+    $null=Wait-Until { -not [ArgusDesktopProbe]::IsWindowVisible($menu) } 'actual Exit application menu command consumed' 5
 }
 $script:closeTimingFailures=@()
 $script:closeSampler=$null
@@ -1272,7 +1284,12 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
                 throw 'Logon startup exposed a window or stole keyboard focus.'
             }
             $hwnd=[ArgusDesktopProbe]::FindMttAny([uint32]$app.Id)
-            if ($hwnd -ne [IntPtr]::Zero) { $hidden=[ArgusDesktopProbe]::EmbeddedArgus($hwnd) }
+            if ($hwnd -ne [IntPtr]::Zero) {
+                if ([ArgusDesktopProbe]::IsWindowVisible($hwnd)) {
+                    throw 'Logon startup set the actual root HWND visible, even if visually cloaked.'
+                }
+                $hidden=[ArgusDesktopProbe]::EmbeddedArgus($hwnd)
+            }
             if ($hidden -ne [IntPtr]::Zero) { break }
             Start-Sleep -Milliseconds 25
         } while ($watch.Elapsed.TotalSeconds -lt 65)
@@ -1280,12 +1297,35 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
         $owned=Get-Process -Id ([ArgusDesktopProbe]::Pid($hidden));$ownedGuid=Get-OwnedArgusGuid $owned.Id
         if ([ArgusDesktopProbe]::IsWindowVisible($hwnd) -or [ArgusDesktopProbe]::IsWindowVisible($hidden) -or
             [ArgusDesktopProbe]::VisibleTopLevelCount([uint32]$owned.Id) -ne 0) { throw 'Prepared hidden logon app exposed its window.' }
+        if(-not [ArgusDesktopProbe]::InitialVisibilityHold($hwnd)) {
+            throw 'Prepared hidden installed startup lacks the exact native initial visibility hold.'
+        }
+        $preparedMs=$watch.ElapsedMilliseconds
+        # The real toolkit has already rendered its startup frame by this
+        # stage; sample another 1 s so a delayed first show cannot escape.
+        $settle=[Diagnostics.Stopwatch]::StartNew()
+        while($settle.ElapsedMilliseconds -lt 1000) {
+            $samples++
+            $fgPid=[ArgusDesktopProbe]::Pid([ArgusDesktopProbe]::GetForegroundWindow())
+            if($app.HasExited -or $owned.HasExited -or [ArgusDesktopProbe]::IsWindowVisible($hwnd) -or
+               [ArgusDesktopProbe]::IsWindowVisible($hidden) -or
+               [ArgusDesktopProbe]::VisibleMttUserTopLevelCount([uint32]$app.Id) -ne 0 -or
+               [ArgusDesktopProbe]::VisibleTopLevelCount([uint32]$owned.Id) -ne 0 -or
+               $fgPid -eq $app.Id -or $fgPid -eq $owned.Id -or
+               -not [ArgusDesktopProbe]::InitialVisibilityHold($hwnd)) {
+                throw 'Prepared hidden startup exposed/activated a surface or lost its hold before genuine restore.'
+            }
+            Start-Sleep -Milliseconds 25
+        }
         Assert-NoOwnedTray 'logon-hidden-prewarm' $ownedGuid
-        $telemetry.resident_proof+= [ordered]@{stage='real-installed-resident-startup-command'; mainPid=$app.Id; argusPid=$owned.Id; startupToPrepared_ms=$watch.ElapsedMilliseconds; samples=$samples; visibleOrForegroundSamples=0; sampling='observed at approximately 25 ms, not an actual Windows sign-out/sign-in'}
+        Capture-ActualDesktop '14a-real-hidden-logon-prewarm'
+        $telemetry.resident_proof+= [ordered]@{stage='real-installed-resident-startup-command'; mainPid=$app.Id; argusPid=$owned.Id; startupToPrepared_ms=$preparedMs; samples=$samples; visibleOrForegroundSamples=0; exactInitialVisibilityHold=$true; sampling='observed at approximately 25 ms through an extra 1 s prepared settle, not an actual Windows sign-out/sign-in'}
+        Write-Telemetry
         $reopenMs=Reopen-Resident $owned.Id
+        $null=Wait-Until { -not [ArgusDesktopProbe]::InitialVisibilityHold($hwnd) } 'genuine native application restore released exact initial visibility hold' 4
         Ensure-FullyOnscreenResident
         Capture '14-logon-resident-manual-reopen'
-        $telemetry.resident_proof+= [ordered]@{stage='logon-resident-reopen'; relaunchToVisible_ms=$reopenMs; sameMainAndArgus=$true; noDuplicate=$true}
+        $telemetry.resident_proof+= [ordered]@{stage='logon-resident-reopen'; relaunchToVisible_ms=$reopenMs; sameMainAndArgus=$true; noDuplicate=$true; initialVisibilityHoldRemoved=$true}
         Write-Telemetry
 
         if (Probe-Child) { throw 'Hidden startup should reopen the actual Explorer, not select a native Argus tab.' }
