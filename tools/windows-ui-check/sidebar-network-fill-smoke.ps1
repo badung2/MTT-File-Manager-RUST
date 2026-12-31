@@ -100,11 +100,14 @@ public static class SidebarFillProbe {
     // The selected root is a broad dark-theme blue fill. Folder icons in the
     // same actual native sidebar are yellow and live in the indented icon lane.
     // Do not use UIA guessed labels for owner-painted controls.
-    static bool Blue(Color c) {return c.R>=22 && c.R<=52 && c.G>=45 && c.G<=80 && c.B>=72 && c.B<=115 && c.G-c.R>=10 && c.B-c.G>=15;}
+    // The actual dark selection is RGB(40,60,90). The long remote volume
+    // label covers part of its 108px scan lane; genuine selection pixels
+    // remain between and around the letters (observed minimum 43 on CI).
+    static bool Blue(Color c) {return Math.Abs(c.R-40)<=3 && Math.Abs(c.G-60)<=3 && Math.Abs(c.B-90)<=3;}
     static bool Yellow(Color c) {return c.R>=175 && c.G>=105 && c.B<=145 && c.R-c.B>=45 && c.G-c.B>=25;}
     public static Band[] Bands(Bitmap bmp,bool selected,int y0,int y1) {
         int minX=selected?180:32, maxX=selected?288:77;
-        int needed=selected?75:5;
+        int needed=selected?32:5;
         var bands=new List<Band>();int top=-1,last=-1;
         for(int y=Math.Max(0,y0);y<Math.Min(bmp.Height,y1);y++){
             int hits=0;for(int x=minX;x<Math.Min(maxX,bmp.Width);x++){

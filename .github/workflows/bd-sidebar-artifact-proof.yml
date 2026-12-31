@@ -1,0 +1,45 @@
+name: BD Explorer remote sidebar actual artifact-only proof
+
+on:
+  push:
+    branches: [magi/20261231-sidebar-proof-only]
+    paths:
+      - 'tools/windows-ui-check/sidebar-network-fill-smoke.ps1'
+      - '.github/workflows/bd-sidebar-artifact-proof.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  remote-sidebar:
+    name: Verify existing release remote drive tree fill
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Windows-x64
+          run-id: '52947766260'
+          github-token: ${{ github.token }}
+          path: tested-release
+      - name: Verify exact release bytes and real mapped-drive geometry
+        shell: pwsh
+        run: |
+          $apps = @(Get-ChildItem -LiteralPath tested-release -Recurse -Filter mtt-file-manager.exe -File)
+          if ($apps.Count -ne 1 -or (Get-FileHash -LiteralPath $apps[0].FullName -Algorithm SHA256).Hash -ne '19626C1103575B4F28BFBD95C26D7B6DC7C2F84C152D424B9DE3B95B4926BDD5') {
+            throw 'Candidate executable does not match verified original release artifact.'
+          }
+          Write-Host 'Using existing release artifact 18323974509 from run 52947766260; no compilation.'
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/sidebar-network-fill-smoke.ps1 -Candidate tested-release -DisposableCi
+          if ($LASTEXITCODE) { throw 'Actual remote sidebar fill proof failed.' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Remote-Sidebar-Fill-Reproof
+          path: sidebar-network-fill-proof/
+          if-no-files-found: error
+          retention-days: 7
