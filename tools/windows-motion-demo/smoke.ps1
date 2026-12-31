@@ -16,6 +16,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 public static class DemoProof {
     [StructLayout(LayoutKind.Sequential)] public struct Rect {public int Left,Top,Right,Bottom;}
@@ -26,7 +27,33 @@ public static class DemoProof {
     [DllImport("user32.dll")] private static extern bool SystemParametersInfoW(uint a,uint p,ref AnimationInfo v,uint f);
     [DllImport("user32.dll")] private static extern bool SystemParametersInfoW(uint a,uint p,IntPtr v,uint f);
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
-    [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls,string title);
+    private delegate bool EnumProc(IntPtr hwnd,IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc callback,IntPtr data);
+    [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr root,EnumProc callback,IntPtr data);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)] private static extern int GetWindowTextW(IntPtr hwnd,StringBuilder text,int cap);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)] private static extern int GetClassNameW(IntPtr hwnd,StringBuilder text,int cap);
+    private static string Text(IntPtr hwnd,bool cls){
+        var s=new StringBuilder(1024);if(cls)GetClassNameW(hwnd,s,s.Capacity);else GetWindowTextW(hwnd,s,s.Capacity);return s.ToString();
+    }
+    public static IntPtr Find(uint pid,string cls){
+        IntPtr result=IntPtr.Zero;EnumWindows((hwnd,unused)=>{
+            if(Pid(hwnd)==pid&&Text(hwnd,true)==cls){result=hwnd;return false;}return true;
+        },IntPtr.Zero);return result;
+    }
+    public static string[] InspectOwned(uint pid,string output){
+        var lines=new List<string>();int index=0;
+        EnumWindows((hwnd,unused)=>{
+            if(Pid(hwnd)!=pid)return true;
+            lines.Add("HWND="+hwnd+" class="+Text(hwnd,true)+" visible="+IsWindowVisible(hwnd)+" caption="+Text(hwnd,false));
+            EnumChildWindows(hwnd,(child,unused2)=>{
+                if(Pid(child)==pid)lines.Add("  child class="+Text(child,true)+" caption="+Text(child,false));return true;
+            },IntPtr.Zero);
+            if(IsWindowVisible(hwnd)&&Cloak(hwnd)==0){
+                try{using(var b=Picture(Bounds(hwnd)))b.Save(Path.Combine(output,"owned-window-"+(++index)+".png"),ImageFormat.Png);}catch(Exception ex){lines.Add("  capture: "+ex.Message);}
+            }
+            return true;
+        },IntPtr.Zero);return lines.ToArray();
+    }
     [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h,int id);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr h,out Rect r);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr h,out uint p);
@@ -127,7 +154,7 @@ function Wait-For([scriptblock]$Condition,[string]$Failure,[int]$Milliseconds=80
 function Click-Root([IntPtr]$Root,[int]$X,[int]$Y,[DemoProof+Capture]$Capture) {
     [DemoProof]::Click($Root,$X,$Y,[Action]{$Capture.Mark()})
 }
-$records=@();$failure=$null;$p=$null;$backdrop=$null;$saved=[DemoProof]::Read()
+$records=@();$failure=$null;$p=$null;$backdrop=$null;$startupDiagnostics=@();$saved=[DemoProof]::Read()
 [DemoProof]::SetThreadDpiAwarenessContext([IntPtr](-4)) | Out-Null
 try {
     [DemoProof]::Apply([DemoProof]::Both($true))
@@ -139,9 +166,14 @@ try {
     $backdrop.Show();[Windows.Forms.Application]::DoEvents()
     $p=Start-Process -FilePath $Exe -PassThru
     $controller=[IntPtr]::Zero;$preview=[IntPtr]::Zero
-    Wait-For { $script:controller=[DemoProof]::FindWindowW('BDMotionDemoController',$null)
-        $script:preview=[DemoProof]::FindWindowW('BDMotionDemoPreview',$null)
-        $script:controller -ne [IntPtr]::Zero -and $script:preview -ne [IntPtr]::Zero -and [DemoProof]::Pid($script:controller) -eq $p.Id -and [DemoProof]::Pid($script:preview) -eq $p.Id -and [DemoProof]::IsWindowVisible($script:controller) } 'Exact demo windows unavailable.'
+    # Enumerate by our exact child PID/class. Passing a PowerShell null to
+    # FindWindowW's managed string can marshal an empty title instead.
+    Wait-For {
+        if($p.HasExited){throw "Demo process exited during initialization: $($p.ExitCode)"}
+        $script:controller=[DemoProof]::Find([uint32]$p.Id,'BDMotionDemoController')
+        $script:preview=[DemoProof]::Find([uint32]$p.Id,'BDMotionDemoPreview')
+        $script:controller -ne [IntPtr]::Zero -and $script:preview -ne [IntPtr]::Zero -and [DemoProof]::Pid($script:controller) -eq $p.Id -and [DemoProof]::Pid($script:preview) -eq $p.Id -and [DemoProof]::IsWindowVisible($script:controller)
+    } 'Exact demo windows unavailable.' 15000
     $r=[DemoProof]::Bounds($preview)
     if([DemoProof]::IsWindowVisible($preview)){throw 'Preview should begin hidden.'}
     foreach($mode in @(1001,1002,1003,1002)){
@@ -196,12 +228,19 @@ try {
     if(-not [DemoProof]::PostMessageW($controller,0x10,[IntPtr]::Zero,[IntPtr]::Zero)){throw 'Could not close own controller.'}
     if(-not $p.WaitForExit(5000)){throw 'Demo process did not exit.'}
     if($p.ExitCode -ne 0){throw "Demo exited $($p.ExitCode)"}
-}catch{$failure=$_.Exception.Message;Write-Error -Message $failure -ErrorAction Continue}
+}catch{
+    $failure=$_.Exception.Message
+    if($p -and -not $p.HasExited){
+        $startupDiagnostics=@([DemoProof]::InspectOwned([uint32]$p.Id,$OutputDirectory))
+        $startupDiagnostics | ForEach-Object {Write-Host $_}
+    }
+    Write-Error -Message $failure -ErrorAction Continue
+}
 finally {
     if($p -and -not $p.HasExited){$p.Kill();$p.WaitForExit()}
     if($backdrop){$backdrop.Close();$backdrop.Dispose()}
     [DemoProof]::Apply($saved)
     $restored=[DemoProof]::Read()
-    [ordered]@{Sha256=(Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash;Stages=$records;Failure=$failure;MotionRestored=($restored.Client -eq $saved.Client -and $restored.Minimize -eq $saved.Minimize);ProcessExited=($p -and $p.HasExited)} | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'result.json') -Encoding UTF8
+    [ordered]@{Sha256=(Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash;Stages=$records;Failure=$failure;OwnedWindowDiagnostics=$startupDiagnostics;MotionRestored=($restored.Client -eq $saved.Client -and $restored.Minimize -eq $saved.Minimize);ProcessExited=($p -and $p.HasExited)} | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'result.json') -Encoding UTF8
 }
 if($failure){throw $failure}
