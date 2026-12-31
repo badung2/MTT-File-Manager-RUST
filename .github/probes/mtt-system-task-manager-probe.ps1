@@ -24,11 +24,13 @@ using System;
 using System.Runtime.InteropServices;
 public static class ProbeInput {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string name);
-    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern bool SetPhysicalCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
     public static void Click(int x, int y, bool right) {
-        SetCursorPos(x, y);
+        SetPhysicalCursorPos(x, y);
+        System.Threading.Thread.Sleep(80);
         mouse_event(right ? 8u : 2u, 0, 0, 0, UIntPtr.Zero);
         mouse_event(right ? 16u : 4u, 0, 0, 0, UIntPtr.Zero);
     }
@@ -68,6 +70,7 @@ function Close-NativeTaskManager {
 function Invoke-TaskbarItem {
     $handle = [ProbeInput]::FindWindow('Shell_TrayWnd', $null)
     if ($handle -eq [IntPtr]::Zero) { return $false }
+    [void][ProbeInput]::SetThreadDpiAwarenessContext([IntPtr](-4))
     $bar = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
     $bounds = $bar.Current.BoundingRectangle
     if ($bounds.Width -lt 400 -or $bounds.Height -lt 20) { return $false }
@@ -86,7 +89,10 @@ function Invoke-TaskbarItem {
             if ($null -eq $item -or $item.Current.IsOffscreen) { continue }
             $position = $item.Current.BoundingRectangle
             if ($position.Width -lt 1 -or $position.Height -lt 1) { continue }
-            [ProbeInput]::Click([int]($position.Left + $position.Width / 2), [int]($position.Top + $position.Height / 2), $false)
+            $point = $item.GetClickablePoint()
+            $elementAtPoint = [System.Windows.Automation.AutomationElement]::FromPoint($point)
+            if ($elementAtPoint.Current.Name -ne 'Task Manager') { continue }
+            [ProbeInput]::Click([int]$point.X, [int]$point.Y, $false)
             return $true
         }
         [ProbeInput]::Press(0x1B)
