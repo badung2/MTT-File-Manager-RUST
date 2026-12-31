@@ -1,0 +1,66 @@
+name: BD Explorer native opening diagnostic on existing artifact
+on:
+  push:
+    branches: [magi/20261231-native-opening-diagnostic]
+    paths:
+      - 'tools/windows-ui-check/opening-native-diagnostic.ps1'
+      - '.github/workflows/bd-native-opening-diagnostic.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native-opening:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Windows-x64
+          run-id: '52947766260'
+          github-token: ${{ github.token }}
+          path: tested-release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Setup-x64-close-candidate
+          run-id: '52947766260'
+          github-token: ${{ github.token }}
+          path: tested-setup
+      - name: Install exact preserved release and sample native desktop transitions
+        shell: pwsh
+        run: |
+          $root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'MTT File Manager'
+          if ((Test-Path -LiteralPath $root) -or (Get-CimInstance Win32_Service -Filter "Name='MTTFileManagerSearch'") -or (Test-Path 'C:\ProgramData\MTT-File-Manager')) { throw 'Expected fresh disposable Windows Actions VM.' }
+          $apps = @(Get-ChildItem -LiteralPath tested-release -Recurse -Filter mtt-file-manager.exe -File)
+          $setup = @(Get-ChildItem -LiteralPath tested-setup -Recurse -Filter 'BD-Explorer-Setup-x64.exe' -File)
+          $expected='19626C1103575B4F28BFBD95C26D7B6DC7C2F84C152D424B9DE3B95B4926BDD5'
+          if ($setup.Count -ne 1 -or $apps.Count -ne 1 -or (Get-FileHash -LiteralPath $apps[0].FullName).Hash -ne $expected) { throw 'Wrong exact prior release artifacts.' }
+          $output = New-Item -ItemType Directory -Path opening-animation-proof -Force
+          function Run-Setup($path,$label) {
+            $p=Start-Process -FilePath $path -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',('/LOG="{0}"' -f (Join-Path $output.FullName ($label+'.log')))) -PassThru
+            if(-not $p.WaitForExit(240000)){throw "$label timed out."}
+            if($p.ExitCode -ne 0){throw "$label exited $($p.ExitCode)."}
+          }
+          try {
+            Run-Setup $setup[0].FullName 'install'
+            if((Get-FileHash -LiteralPath (Join-Path $root 'mtt-file-manager.exe')).Hash -ne $expected){throw 'Installed app differs from exact release.'}
+            Write-Host 'Using exact prior release and setup, no Cargo or rebuild.'
+            powershell.exe -NoProfile -Sta -File tools/windows-ui-check/opening-native-diagnostic.ps1 -Candidate $root -DisposableCi
+            if($LASTEXITCODE){throw 'Native display diagnostic failed.'}
+          } finally {
+            if(Test-Path -LiteralPath $root){
+              $uninstaller=@(Get-ChildItem -LiteralPath $root -Filter 'unins*.exe' -File)
+              if($uninstaller.Count -ne 1){throw 'Expected exactly one disposable uninstaller.'}
+              Run-Setup $uninstaller[0].FullName 'uninstall'
+              if((Test-Path (Join-Path $root 'mtt-file-manager.exe')) -or (Get-CimInstance Win32_Service -Filter "Name='MTTFileManagerSearch'")){throw 'Disposable app cleanup incomplete.'}
+            }
+          }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Native-Opening-Diagnostic
+          path: opening-animation-proof/
+          if-no-files-found: warn
+          retention-days: 7
