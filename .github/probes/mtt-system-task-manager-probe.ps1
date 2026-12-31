@@ -1,10 +1,16 @@
 # Exercise only a throw-away GitHub-hosted runner. Do not run on a workstation.
 # This probe does not install a launcher or redirect Task Manager to another process.
 $ErrorActionPreference = 'Stop'
-if ($env:GITHUB_ACTIONS -ne 'true' -or $env.RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-    $env:GITHUB_REPOSITORY -cne 'badung2/MTT-File-Manager-RUST' -or
-    $env:GITHUB_REF -cne 'refs/heads/magi/20261231-taskmgr-toggle' -or
-    $env:RUNNER_ARCH -ne 'X64') {
+$hosted = $env:RUNNER_ENVIRONMENT -eq 'github-hosted' -or (
+    [string]::IsNullOrEmpty($env:RUNNER_ENVIRONMENT) -and $env:ImageOS -like 'win25*' -and
+    -not [string]::IsNullOrEmpty($env:ImageVersion)
+)
+Write-Output ('Hosted image: {0}; runner environment: {1}; arch: {2}; repo: {3}; ref: {4}' -f
+    $env:ImageOS, $env:RUNNER_ENVIRONMENT, $env:RUNNER_ARCH, $env:GITHUB_REPOSITORY, $env:GITHUB_REF)
+if ($env:GITHUB_ACTIONS -ne 'true' -or -not $hosted -or
+    $env:GITHUB_REPOSITORY -ne 'badung2/MTT-File-Manager-RUST' -or
+    $env:GITHUB_REF -ne 'refs/heads/magi/20261231-taskmgr-toggle' -or
+    -not [Environment]::Is64BitProcess -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
     throw 'This probe is restricted to the disposable hosted Windows x64 review job.'
 }
 $who = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
