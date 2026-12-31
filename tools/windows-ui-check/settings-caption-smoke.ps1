@@ -235,8 +235,10 @@ with sqlite3.connect(uri,uri=True) as db:
             $filter=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$Name)
             foreach ($element in $root.FindAll([Windows.Automation.TreeScope]::Descendants,$filter)) {
                 $b=$element.Current.BoundingRectangle
-                if ($element.Current.IsOffscreen -or $b.IsEmpty -or -not $element.Current.IsEnabled) { continue }
-                if ($Button -and $element.Current.ControlType -ne [Windows.Automation.ControlType]::Button) { continue }
+                if ($element.Current.IsOffscreen -or $b.IsEmpty) { continue }
+                # A visible label in a disabled single-GPU row is still valid
+                # page evidence. Only a navigation button must be enabled.
+                if ($Button -and ($element.Current.ControlType -ne [Windows.Automation.ControlType]::Button -or -not $element.Current.IsEnabled)) { continue }
                 return $element
             }
             return $null
@@ -284,7 +286,7 @@ with sqlite3.connect(uri,uri=True) as db:
         # Inspect the bottom of the Graphics page too; absence on the first
         # visible viewport alone would not prove that a control was removed.
         $client=[MttSettingsCaptionProbe]::ClientBounds($hwnd)
-        $scrollX=[int]($client.Left+$g.x+$g.width-28)
+        $scrollX=[int]($client.Left+$g.x+300)
         $scrollY=[int]($client.Top+$g.y+$g.height*.65)
         for ($j=0;$j -lt 3;$j++) {
             [MttSettingsCaptionProbe]::Wheel($hwnd,$scrollX,$scrollY,-120)

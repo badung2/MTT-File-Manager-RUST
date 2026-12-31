@@ -1,0 +1,137 @@
+name: Complete preserved BD Explorer lifecycle and desktop diagnostics
+on:
+  push:
+    branches: [magi/20261231-bd-final-diagnostics]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  argus-lifecycle:
+    name: Verify exact preserved setup and settled Argus input
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - &checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - &current
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Windows-x64
+          run-id: 52885565916
+          github-token: ${{ github.token }}
+          path: tested-release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Setup-x64-unapproved-proof
+          run-id: 52893602973
+          github-token: ${{ github.token }}
+          path: installer-output
+      - name: Verify unchanged executable and setup SHA-256 and actual lifecycle
+        run: |
+          if ((Get-FileHash -LiteralPath tested-release/mtt-file-manager.exe -Algorithm SHA256).Hash -ne '4CEEBF729B2D71B5CBB4ADFB95247F779550AC13A3109E26A0C6C4162DFC0380') { throw 'Candidate application hash changed' }
+          if ((Get-FileHash -LiteralPath tested-release/mtt-search-service.exe -Algorithm SHA256).Hash -ne '5F44EE5B2DBDDDE1B40973A251ED221C863170BCEF0A39DEB15FF45A51315D06') { throw 'Candidate service hash changed' }
+          $setup=(Resolve-Path installer-output/BD-Explorer-Setup-x64.exe).Path
+          if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne 'E234DAD0EE4D43C7BDF60C6E459BF6C8443E1FF4A7B781EEEBE5B1E12D03775F') { throw 'Preserved setup hash changed' }
+          Write-Host 'Same original release binaries and preserved setup; no compilation or repackaging.'
+          powershell.exe -NoProfile -Sta -File installer/tests/smoke-installed.ps1 -Installer $setup -ReleaseDirectory tested-release -DisposableCi
+          if ($LASTEXITCODE) { throw 'Installation or Argus lifecycle proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Argus-Exact-Setup-Proof
+          path: |
+            ${{ runner.temp }}/mtt-argus-actual-shots/
+            ${{ runner.temp }}/mtt-installer-*/
+          if-no-files-found: warn
+          retention-days: 7
+
+  response-diagnostic:
+    name: Desktop input diagnostic - ${{ matrix.label }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: current-default
+            run: 52885565916
+            artifact: BD-Explorer-Windows-x64
+            presentation: default
+            wheelOnly: 'yes'
+            searchMiB: 0
+          - label: prior-default
+            run: 52797541605
+            artifact: MTT-File-Manager-KR-windows-x64
+            presentation: default
+            wheelOnly: 'yes'
+            searchMiB: 0
+          - label: current-opaque-hwnd
+            run: 52885565916
+            artifact: BD-Explorer-Windows-x64
+            presentation: opaque-hwnd
+            wheelOnly: 'yes'
+            searchMiB: 0
+          - label: current-force-present
+            run: 52885565916
+            artifact: BD-Explorer-Windows-x64
+            presentation: force-present
+            wheelOnly: 'yes'
+            searchMiB: 0
+          - label: current-full
+            run: 52885565916
+            artifact: BD-Explorer-Windows-x64
+            presentation: default
+            wheelOnly: 'no'
+            searchMiB: 500
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: ${{ matrix.artifact }}
+          run-id: ${{ matrix.run }}
+          github-token: ${{ github.token }}
+          path: tested-release
+      - name: Real settled input with measured filename/stroke changes and frame timing
+        run: |
+          $sha=(Get-FileHash -LiteralPath tested-release/mtt-file-manager.exe -Algorithm SHA256).Hash
+          Write-Host "Measured binary SHA-256 $sha"
+          if ('${{ matrix.label }}' -ne 'prior-default' -and $sha -ne '4CEEBF729B2D71B5CBB4ADFB95247F779550AC13A3109E26A0C6C4162DFC0380') { throw 'Candidate hash changed' }
+          $arguments=@('-STA','-NoProfile','-File','tools/windows-ui-check/response-smoke.ps1','-Candidate','tested-release','-SearchMiB','${{ matrix.searchMiB }}','-Trials','3','-FrameTrace','-Presentation','${{ matrix.presentation }}')
+          if ('${{ matrix.wheelOnly }}' -eq 'yes') { $arguments += '-WheelOnly' }
+          & pwsh @arguments
+          if ($LASTEXITCODE) { throw 'No complete response evidence; inspect the diagnostic artifacts' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Response-Diagnostic-${{ matrix.label }}
+          path: response-proof/
+          if-no-files-found: warn
+          retention-days: 7
+
+  settings-pages:
+    name: Distinct settings pages and simplified graphics - ${{ matrix.theme }}
+    runs-on: windows-2025
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        theme: [light, dark]
+    steps:
+      - *checkout
+      - *current
+      - run: |
+          if ((Get-FileHash -LiteralPath tested-release/mtt-file-manager.exe -Algorithm SHA256).Hash -ne '4CEEBF729B2D71B5CBB4ADFB95247F779550AC13A3109E26A0C6C4162DFC0380') { throw 'Candidate SHA mismatch' }
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/settings-caption-smoke.ps1 -ReleaseDirectory tested-release -VerifyPagesOnly -OutputDirectory "$env:GITHUB_WORKSPACE/settings-pages-proof" -VerificationTheme ${{ matrix.theme }}
+          if ($LASTEXITCODE) { throw 'Distinct settings proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Settings-Pages-Final-${{ matrix.theme }}
+          path: settings-pages-proof/
+          if-no-files-found: warn
+          retention-days: 7

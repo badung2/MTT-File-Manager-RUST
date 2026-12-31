@@ -4,6 +4,9 @@ param(
     [Parameter(Mandatory=$true)][string]$Candidate,
     [ValidateRange(1,12)][int]$Trials=5,
     [ValidateRange(0,600)][int]$SearchMiB=300,
+    [switch]$WheelOnly,
+    [switch]$FrameTrace,
+    [ValidateSet('default','opaque-hwnd','force-present')][string]$Presentation='default',
     [string]$OutputDirectory=(Join-Path $env:GITHUB_WORKSPACE 'response-proof')
 )
 $ErrorActionPreference='Stop'
@@ -124,12 +127,38 @@ public static class MttResponseProbe {
             writer.Write(pixels);
         }
     }
-    public sealed class Sample { public double BeginMs,EndMs; public int ChangedPixels; }
+    private static int InkChanged(byte[] a,byte[] b) {
+        int count=0;
+        for(int i=0;i<a.Length;i+=4) {
+            int sa=a[i]+a[i+1]+a[i+2], sb=b[i]+b[i+1]+b[i+2];
+            // Compare dark filename glyphs, ignoring differences in light hover/selection fill.
+            if(Math.Min(sa,sb)<420 && Math.Abs(sa-sb)>90) count++;
+        }
+        return count;
+    }
+    private static bool MarqueeEdge(byte[] a,byte[] b,int w,int h,int ex,int ey) {
+        // The selection preview can paint whole rows. Require a blue stroke at
+        // the actual mouse endpoint, not only a changed row-fill color.
+        for(int x=Math.Max(0,ex-4);x<Math.Min(w,ex+5);x++) {
+            int n=0; for(int y=0;y<Math.Min(h,ey-3);y++) { int i=(y*w+x)*4;
+                if((b[i]-b[i+2])-(a[i]-a[i+2])>=34) n++; }
+            if(n>=10) return true;
+        }
+        for(int y=Math.Max(0,ey-4);y<Math.Min(h,ey+5);y++) {
+            int n=0; for(int x=0;x<Math.Min(w,ex-3);x++) { int i=(y*w+x)*4;
+                if((b[i]-b[i+2])-(a[i]-a[i+2])>=34) n++; }
+            if(n>=10) return true;
+        }
+        return false;
+    }
+    public sealed class Sample { public double BeginMs,EndMs; public int ChangedPixels,InkChangedPixels; public bool EndpointEdge; }
     public sealed class Measurement {
         public string Kind,Status,ResetMode;
         public int InputX,InputY,DestinationX,DestinationY,RegionX,RegionY,RegionWidth,RegionHeight,Threshold,BaselineChangedPixels,WheelDelta;
-        public double InputCallMs,LowerBoundMs,UpperBoundMs,RestoreChangedPixels;
+        public double InputCallMs,LowerBoundMs,UpperBoundMs,RestoreChangedPixels,ResetUpperBoundMs;
+        public bool ResetObserved;
         public List<Sample> Samples=new List<Sample>();
+        public List<Sample> ResetSamples=new List<Sample>();
     }
     public static Measurement Measure(IntPtr hwnd,string kind,int x,int y,int endX,int endY,int sx,int sy,int w,int h,int wheelDelta,string evidencePrefix,bool cancelDrag) {
         bool drag=kind=="marquee" || kind=="marquee-update";
@@ -137,13 +166,29 @@ public static class MttResponseProbe {
         var m=new Measurement{Kind=kind,Status="timeout",ResetMode=drag?(cancelDrag?"escape+release":"release"):"reverse-wheel",InputX=x,InputY=y,DestinationX=endX,DestinationY=endY,RegionX=sx,RegionY=sy,RegionWidth=w,RegionHeight=h,WheelDelta=wheelDelta,Threshold=drag?Math.Max(28,w*h/8):Math.Max(120,w*h/500)};
         CheckPoint(hwnd,x,y); CheckPoint(hwnd,sx,sy); CheckPoint(hwnd,sx+w-1,sy+h-1);
         if(GetAsyncKeyState(1)<0 || GetAsyncKeyState(0x10)<0 || GetAsyncKeyState(0x11)<0 || GetAsyncKeyState(0x12)<0) throw new InvalidOperationException("Mouse or modifier already held");
-        Move(hwnd,x,y); Thread.Sleep(75);
+        Move(hwnd,x,y); Thread.Sleep(350);
         bool pressed=false;
         try {
-            if(drag) { mouse_event(2,0,0,0,UIntPtr.Zero); pressed=true; Thread.Sleep(65); }
-            if(update) { Move(hwnd,endX-48,endY-48); Thread.Sleep(120); }
+            if(drag) {
+                mouse_event(2,0,0,0,UIntPtr.Zero); pressed=true; Thread.Sleep(160);
+                if(GetAsyncKeyState(1)>=0) throw new InvalidOperationException("Marquee press not held");
+            }
+            if(update) {
+                int ix=endX-48,iy=endY-48;
+                using(var initial=new ScreenRegion(ix-26,iy-26,36,36)) {
+                    byte[] initialBefore=initial.Capture(); Move(hwnd,ix,iy);
+                    var initialWatch=Stopwatch.StartNew(); bool seen=false;
+                    while(initialWatch.ElapsedMilliseconds<2500) {
+                        var f=initial.Capture();
+                        if(Changed(initialBefore,f,true)>=80 && MarqueeEdge(initialBefore,f,36,36,26,26)) { seen=true;break; }
+                        Thread.Sleep(8);
+                    }
+                    if(!seen) { m.Status="inconclusive-initial-marquee-not-visible"; return m; }
+                }
+                Thread.Sleep(120);
+            }
             using(var c=new ScreenRegion(sx,sy,w,h)) {
-                var before=c.Capture(); Thread.Sleep(35);
+                var before=c.Capture(); Thread.Sleep(140);
                 var second=c.Capture(); m.BaselineChangedPixels=Changed(before,second,drag);
                 if(m.BaselineChangedPixels>=m.Threshold) { m.Status="unstable-before-input"; return m; }
                 before=second;
@@ -154,13 +199,14 @@ public static class MttResponseProbe {
                 else mouse_event(0x0800,0,0,wheelDelta,UIntPtr.Zero);
                 m.InputCallMs=sw.Elapsed.TotalMilliseconds;
                 double lower=0;
-                while(sw.ElapsedMilliseconds<1250) {
+                while(sw.ElapsedMilliseconds<2500) {
                     if(GetForegroundWindow()!=hwnd) throw new InvalidOperationException("Foreground changed during sample");
                     double begin=sw.Elapsed.TotalMilliseconds;
                     var frame=c.Capture(); double end=sw.Elapsed.TotalMilliseconds;
-                    int changed=Changed(before,frame,drag);
-                    m.Samples.Add(new Sample{BeginMs=begin,EndMs=end,ChangedPixels=changed});
-                    if(changed>=m.Threshold) {
+                    int changed=Changed(before,frame,drag),ink=InkChanged(before,frame);
+                    bool edge=drag && MarqueeEdge(before,frame,w,h,endX-sx,endY-sy);
+                    m.Samples.Add(new Sample{BeginMs=begin,EndMs=end,ChangedPixels=changed,InkChangedPixels=ink,EndpointEdge=edge});
+                    if(changed>=m.Threshold && (drag?edge:ink>=25)) {
                         m.Status="observed";m.LowerBoundMs=lower;m.UpperBoundMs=end;
                         // Save the exact measured baseline and first positive pixels,
                         // after recording the timestamp; disk I/O is not timed.
@@ -179,13 +225,32 @@ public static class MttResponseProbe {
                         keybd_event(0x1b,0,2,UIntPtr.Zero);
                     }
                     mouse_event(4,0,0,0,UIntPtr.Zero); pressed=false; Thread.Sleep(200);
-                    m.RestoreChangedPixels=Changed(before,c.Capture(),true);
-                } else {
-                    // Return to the original wheel position; restoration is logged,
-                    // not assumed to be pixel-perfect on a scrolling search result.
+                    if(cancelDrag) {
+                        var reset=Stopwatch.StartNew(); int stable=0;
+                        while(reset.ElapsedMilliseconds<2500) {
+                            var f=c.Capture(); m.RestoreChangedPixels=Changed(before,f,true);
+                            if(m.RestoreChangedPixels<m.Threshold) stable++; else stable=0;
+                            if(stable>=3) {m.ResetObserved=true;m.ResetUpperBoundMs=reset.Elapsed.TotalMilliseconds;break;}
+                            Thread.Sleep(30);
+                        }
+                    }
+                } else if(m.Status=="observed") {
+                    // Do not send another input until the previous down event was
+                    // visually observed. Confirm reverse direction with the original
+                    // dark filename glyphs in consecutive real desktop captures.
                     if(GetForegroundWindow()!=hwnd) throw new InvalidOperationException("Wheel reset target lost focus");
-                    Thread.Sleep(170); mouse_event(0x0800,0,0,-wheelDelta,UIntPtr.Zero); Thread.Sleep(220);
-                    m.RestoreChangedPixels=Changed(before,c.Capture(),false);
+                    Thread.Sleep(280);
+                    var reset=Stopwatch.StartNew();mouse_event(0x0800,0,0,-wheelDelta,UIntPtr.Zero);
+                    int stable=0;
+                    while(reset.ElapsedMilliseconds<3500) {
+                        if(GetForegroundWindow()!=hwnd) throw new InvalidOperationException("Wheel reset lost focus");
+                        double begin=reset.Elapsed.TotalMilliseconds;var f=c.Capture();double end=reset.Elapsed.TotalMilliseconds;
+                        int changed=Changed(before,f,false),ink=InkChanged(before,f);
+                        m.RestoreChangedPixels=changed;m.ResetSamples.Add(new Sample{BeginMs=begin,EndMs=end,ChangedPixels=changed,InkChangedPixels=ink});
+                        if(ink<=16) stable++; else stable=0;
+                        if(stable>=3) {m.ResetObserved=true;m.ResetUpperBoundMs=end;WriteBmp(evidencePrefix+"-restored.bmp",f,w,h);break;}
+                        Thread.Sleep(30);
+                    }
                 }
             }
         } finally { if(pressed) mouse_event(4,0,0,0,UIntPtr.Zero); }
@@ -197,8 +262,13 @@ $null=[MttResponseProbe]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $out=New-Item -ItemType Directory -Path $OutputDirectory -Force
 trap {
     ($_ | Out-String) + "`n" + $_.ScriptStackTrace | Set-Content -Encoding UTF8 (Join-Path $out.FullName 'fatal-error.txt')
-    break
+    exit 1
 }
+if($FrameTrace){$env:MTT_TRACE_FRAME_GAPS='1'}
+if($Presentation -eq 'opaque-hwnd'){$env:MTT_DX12_SWAPCHAIN='hwnd';$env:MTT_MAIN_TRANSPARENT='0'}
+if($Presentation -eq 'force-present'){$env:MTT_WGPU_PRESENT_UNCHANGED='1'}
+if($WheelOnly){$SearchMiB=0}
+$env:BD_TRACE_ENABLED=if($FrameTrace){'true'}else{'false'}
 $fixture=New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('MTT-Response-'+[Guid]::NewGuid().ToString('N')))
 $dragPath=Join-Path $fixture.FullName 'Drag'
 $wheelPath=Join-Path $fixture.FullName 'Wheel'
@@ -237,6 +307,7 @@ with sqlite3.connect(p) as db:
       ('language','en'),('theme_mode','light'),('view_mode','list'),('interface_scale','1'),
       ('list_stripes_enabled','false'),('show_preview_panel','false'),('hover_preview','false'),
       ('dual_panel_enabled','false'),('minimize_to_tray','false'),('window_is_maximized','false'),
+      ('startup_location','computer'),('diagnostic_mode',os.environ['BD_TRACE_ENABLED']),
       ('window_width','1100'),('window_height','700'),('scroll_interpolation','true')])
     def cols(names):
         return {'columns':[{'id':name,'visible':True,'width':210.0 if name=='Name' else 90.0} for name in names]}
@@ -266,9 +337,19 @@ function Wait-Name([IntPtr]$h,[string]$label,[int]$seconds=20){
     throw "Expected visible element '$label'"
 }
 function Wait-Focus([IntPtr]$h) {
-    $null=[MttResponseProbe]::ShowWindowAsync($h,3); Start-Sleep -Milliseconds 700
-    $r=Bounds $h
-    if($r.Width -lt 920 -or $r.Height -lt 620){throw "Unexpected desktop size: $r"}
+    # The app applies its persisted geometry during startup. Reassert maximize
+    # after that and wait for the real working-area-sized client, not an early
+    # 920x616 restored-window rectangle.
+    for($attempt=0;$attempt -lt 12;$attempt++) {
+        $null=[MttResponseProbe]::ShowWindowAsync($h,3)
+        Start-Sleep -Milliseconds 500
+        $r=Bounds $h;$screen=[Windows.Forms.Screen]::FromHandle($h).WorkingArea
+        if($r.Width -ge $screen.Width-12 -and $r.Height -ge $screen.Height-12){
+            Start-Sleep -Milliseconds 250;$r2=Bounds $h
+            if($r -eq $r2){break}
+        }
+    }
+    if($r.Width -lt $screen.Width-12 -or $r.Height -lt $screen.Height-12){throw "Could not maximize to equivalent working area: $r / $screen"}
     if(-not [MttResponseProbe]::FocusByClick($h,($r.Left+[int]($r.Width*.77)),($r.Top+[int]($r.Height*.78)))) {throw 'Verified target could not be focused'}
     Start-Sleep -Milliseconds 350
 }
@@ -351,16 +432,20 @@ function Record($app,$phase,$trial,$m,$before,$after,$dpi){
     $status=$m.Status
     # A change that does not reverse after returning the wheel or releasing
     # the marquee in a blank ROI can also be unrelated background activity.
-    if($status -eq 'observed' -and $m.ResetMode -ne 'release' -and $m.RestoreChangedPixels -ge $m.Threshold){$status='inconclusive-reset-difference'}
+    if($status -eq 'observed' -and $m.ResetMode -ne 'release' -and -not $m.ResetObserved){$status='inconclusive-reset-not-observed'}
     if($phase -eq 'content-search' -and (-not $before -or -not $after)){$status='inconclusive-search-not-confirmed'}
     $o=[pscustomobject]@{App=$app;Phase=$phase;Trial=$trial;Status=$status;Dpi=$dpi;SearchBefore=$before;SearchAfter=$after;Measurement=$m}
     $rows.Add($o)
-    Write-Host ("{0} {1} {2} {3}: {4}; interval {5:F1}–{6:F1} ms" -f $app,$phase,$m.Kind,$trial,$status,$m.LowerBoundMs,$m.UpperBoundMs)
+    Write-Host ("{0} {1} {2} {3}: {4}; interval {5:F1}–{6:F1} ms; restored={7} in {8:F1}ms" -f $app,$phase,$m.Kind,$trial,$status,$m.LowerBoundMs,$m.UpperBoundMs,$m.ResetObserved,$m.ResetUpperBoundMs)
 }
 function Measure-Case([IntPtr]$h,[string]$app,[string]$phase,[string[]]$kinds,[int]$count){
     $dpi=[MttResponseProbe]::GetDpiForWindow($h)
     if($dpi -ne 96){throw "Expected shared 96 DPI, got $dpi"}
     $r=Bounds $h
+    if($phase -like 'idle-*') { Start-Sleep -Seconds 4 }
+    # Move off the rows before evaluating blank geometry; hover can tint them.
+    [MttResponseProbe]::Move($h,($r.Left+[int]($r.Width*.60)),($r.Top+48))
+    Start-Sleep -Milliseconds 500
     # Anchor the wheel capture on the actual first file's accessible row when
     # exposed. Capture only name-column pixels, not progress/footer controls.
     $first=Find-Name $h 'Item-0000.txt';if(-not $first){$first=Find-Name $h 'Item-0000'}
@@ -372,8 +457,9 @@ function Measure-Case([IntPtr]$h,[string]$app,[string]$phase,[string[]]$kinds,[i
     # Find a verified blank rectangle away from row labels and scrollbars.
     $drag=$null
     if($kinds -contains 'marquee' -or $kinds -contains 'marquee-update'){
+        $columns=if($app -eq 'MTT'){@(.55,.60,.48,.70,.80)}else{@(.80,.78,.75,.70,.59,.45)}
         foreach($dy in @(.49,.58,.68,.37)){
-            foreach($dx in @(.70,.59,.45)){
+            foreach($dx in $columns){
                 $x=[int]($r.Left+$r.Width*$dx);$y=[int]($r.Top+$r.Height*$dy)
                 if($x+140 -ge $r.Right-36 -or $y+108 -ge $r.Bottom-38){continue}
                 if([MttResponseProbe]::IsBlankLight($h,$x+4,$y+4,132,100)){$drag=@($x,$y);break}
@@ -383,8 +469,10 @@ function Measure-Case([IntPtr]$h,[string]$app,[string]$phase,[string[]]$kinds,[i
         if(-not $drag){$errors.Add("$app $phase marquee: no verified blank interior; inconclusive")}
     }
     Shot $h ("$app-$phase-$($kinds[0])-before")
+    $blocked=@{}
     for($i=0;$i -lt $count;$i++){
         foreach($kind in $kinds){
+            if($blocked.ContainsKey($kind)){continue}
             $before=$null;$after=$null
             if($phase -eq 'content-search'){$before=Progress $h $app;if(-not $before){$errors.Add("$app content-search ended before $kind trial $i");continue}}
             try {
@@ -395,20 +483,25 @@ function Measure-Case([IntPtr]$h,[string]$app,[string]$phase,[string[]]$kinds,[i
                     $x=[int]$drag[0];$y=[int]$drag[1]
                     # A small interior near the final endpoint is blank before the
                     # move, including when extending a pre-existing marquee.
-                    $m=[MttResponseProbe]::Measure($h,$kind,$x,$y,($x+140),($y+108),($x+100),($y+70),30,24,0,$evidence,($phase -ne 'content-search'))
+                    $m=[MttResponseProbe]::Measure($h,$kind,$x,$y,($x+140),($y+108),($x+100),($y+70),52,52,0,$evidence,($phase -ne 'content-search'))
                 }else{continue}
                 if($phase -eq 'content-search'){$after=Progress $h $app}
                 Record $app $phase $i $m $before $after $dpi
+                if($phase -like 'idle-*' -and -not $m.ResetObserved){
+                    $blocked[$kind]=$true
+                    $errors.Add("$app $phase $kind reset not proven; further trials stopped to avoid attributing queued input to new motion")
+                }
             }catch{$errors.Add("$app $phase $kind trial ${i}: "+$_.Exception.Message)}
         }
     }
     Shot $h ("$app-$phase-$($kinds[0])-after")
 }
 $os=Get-CimInstance Win32_OperatingSystem
-$meta=[ordered]@{OS=$os.Caption;Build=$os.BuildNumber;CandidateSHA256=(Get-FileHash -LiteralPath $exe).Hash;ProfileLegacyScrollInterpolation=$true;SearchFixtureMiB=$SearchMiB;Trials=$Trials;Screen=[Windows.Forms.Screen]::PrimaryScreen.Bounds.ToString()}
+$meta=[ordered]@{OS=$os.Caption;Build=$os.BuildNumber;CandidateSHA256=(Get-FileHash -LiteralPath $exe).Hash;ProfileLegacyScrollInterpolation=$true;SearchFixtureMiB=$SearchMiB;Trials=$Trials;Presentation=$Presentation;FrameTrace=[bool]$FrameTrace;GPU=@(Get-CimInstance Win32_VideoController | Select-Object -Property @('Name','DriverVersion','AdapterRAM'));Screen=[Windows.Forms.Screen]::PrimaryScreen.Bounds.ToString()}
 foreach($app in @('MTT','Explorer')){
     foreach($spec in @(@{Phase='idle-drag';Path=$dragPath;Kinds=@('marquee','marquee-update');Count=$Trials},@{Phase='idle-wheel';Path=$wheelPath;Kinds=@('wheel');Count=$Trials},@{Phase='content-search';Path=$searchPath;Kinds=@('wheel');Count=1},@{Phase='content-search';Path=$searchPath;Kinds=@('marquee');Count=1},@{Phase='content-search';Path=$searchPath;Kinds=@('marquee-update');Count=1})){
         if($spec.Phase -eq 'content-search' -and $SearchMiB -eq 0){continue}
+        if($WheelOnly -and $spec.Phase -ne 'idle-wheel'){continue}
         $instance=$null
         try {
             $instance=if($app -eq 'MTT'){Open-Mtt $spec.Path}else{Open-Explorer $spec.Path}
@@ -434,6 +527,11 @@ foreach($app in @('MTT','Explorer')){
         }
     }
 }
+if($FrameTrace){
+    $diagnosticLog=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MTT-File-Manager\logs\diagnostic.log'
+    if(Test-Path -LiteralPath $diagnosticLog){Copy-Item -LiteralPath $diagnosticLog -Destination (Join-Path $out.FullName 'app-diagnostic.log')}
+    else{$errors.Add('Requested app diagnostic log not found')}
+}
 $result=[ordered]@{Metadata=$meta;Trials=$rows;Inconclusive=$errors;Method='Real Win32 cursor/mouse input; desktop GDI BitBlt samples. Bounds are observation intervals, not exact physical display latency. Explorer and MTT use synthetic details views and same DPI; wheel delta is identical but scroll distance may differ.'}
 $result | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 (Join-Path $out.FullName 'latency.json')
 foreach($g in ($rows | Where-Object Status -eq 'observed' | Group-Object -Property { "$($_.App)/$($_.Phase)/$($_.Measurement.Kind)" })){
@@ -446,7 +544,8 @@ foreach($e in $errors){Write-Warning $e}
 # inaccessible desktop. Concurrent-search measurements remain explicitly
 # inconclusive when search completed too quickly to prove overlap.
 foreach($app in @('MTT','Explorer')){
-    foreach($kind in @('wheel','marquee','marquee-update')){
+    $required=if($WheelOnly){@('wheel')}else{@('wheel','marquee','marquee-update')}
+    foreach($kind in $required){
         if(-not ($rows | Where-Object {$_.App -eq $app -and $_.Phase -like 'idle-*' -and $_.Status -eq 'observed' -and $_.Measurement.Kind -eq $kind})){
             throw "No verified $app idle $kind sample. Inspect latency.json before claiming success."
         }
