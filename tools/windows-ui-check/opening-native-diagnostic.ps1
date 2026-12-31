@@ -33,6 +33,8 @@ public sealed class OpenAnimationCapture {
         public string Stage;
         public double MarkToFirstChangedMs=-1,MarkToFirstNearFinalMs=-1;
         public double NativeCallMs;
+        public int LauncherPid;
+        public double LauncherObservedMs=-1,LauncherCreatedMs=-1;
         public double FirstNativeVisibleMs=-1, AccessibleMarkerMs=-1;
         public double MedianIntervalMs;
         public int DiscriminatingPixels;
@@ -69,7 +71,6 @@ public sealed class OpenAnimationCapture {
     [DllImport("user32.dll",EntryPoint="GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr(IntPtr hwnd,int index);
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd,uint msg,IntPtr wp,IntPtr lp);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd,int attr,out int value,int bytes);
-    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd,int attr,ref int value,int bytes);
     [DllImport("dwmapi.dll")] static extern int DwmIsCompositionEnabled(out int enabled);
     delegate bool EnumProc(IntPtr hwnd,IntPtr data);
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback,IntPtr data);
@@ -92,7 +93,6 @@ public sealed class OpenAnimationCapture {
     }
     public static bool DwmEnabled(){int v;return DwmIsCompositionEnabled(out v)==0&&v!=0;}
     public static int Cloak(IntPtr hwnd){int v;return DwmGetWindowAttribute(hwnd,14,out v,4)==0?v:-1;}
-    public static void SetCloak(IntPtr hwnd,bool cloak){int v=cloak?1:0;if(DwmSetWindowAttribute(hwnd,13,ref v,4)!=0)throw new InvalidOperationException("Set DWM cloak failed.");}
     public static bool NoRedirection(IntPtr hwnd){return (GetWindowLongPtr(hwnd,-20).ToInt64()&0x00200000L)!=0;}
     public static Rect Bounds(IntPtr hwnd){Rect r;if(!GetWindowRect(hwnd,out r))throw new InvalidOperationException("Window geometry unavailable");return r;}
     public static uint Pid(IntPtr hwnd){uint p;GetWindowThreadProcessId(hwnd,out p);return p;}
@@ -127,12 +127,35 @@ public sealed class OpenAnimationCapture {
         if(GetAncestor(WindowFromPoint(new Point{X=x,Y=y}),2)!=hwnd)throw new InvalidOperationException("File row point covered.");
         SetCursorPos(x,y);Thread.Sleep(80);mouse_event(2,0,0,0,UIntPtr.Zero);Thread.Sleep(60);mouse_event(4,0,0,0,UIntPtr.Zero);
     }
-    public static void ClickCaptionX(IntPtr hwnd){
+    public static void ClickCaptionX(IntPtr hwnd,OpenAnimationCapture capture){
         Focus(hwnd);Rect r;Point p=new Point();
         if(!GetClientRect(hwnd,out r)||!ClientToScreen(hwnd,ref p))throw new InvalidOperationException("No client rectangle");
         int x=p.X+r.Right-23,y=p.Y+17;
         if(GetAncestor(WindowFromPoint(new Point{X=x,Y=y}),2)!=hwnd)throw new InvalidOperationException("Caption point covered.");
-        SetCursorPos(x,y);Thread.Sleep(100);mouse_event(2,0,0,0,UIntPtr.Zero);Thread.Sleep(70);mouse_event(4,0,0,0,UIntPtr.Zero);
+        SetCursorPos(x,y);Thread.Sleep(100);mouse_event(2,0,0,0,UIntPtr.Zero);Thread.Sleep(70);capture.Mark();mouse_event(4,0,0,0,UIntPtr.Zero);
+    }
+    public static void DoubleClickShortcut(IntPtr hwnd,int x,int y,OpenAnimationCapture capture){
+        Focus(hwnd);
+        if(GetAncestor(WindowFromPoint(new Point{X=x,Y=y}),2)!=hwnd)throw new InvalidOperationException("Shortcut point covered.");
+        SetCursorPos(x,y);Thread.Sleep(80);capture.Mark();
+        mouse_event(2,0,0,0,UIntPtr.Zero);Thread.Sleep(35);mouse_event(4,0,0,0,UIntPtr.Zero);
+        Thread.Sleep(65);mouse_event(2,0,0,0,UIntPtr.Zero);Thread.Sleep(35);mouse_event(4,0,0,0,UIntPtr.Zero);
+    }
+    public static void SaveBackground(string path,int left,int top,int width,int height){
+        using(var b=new Bitmap(width,height,System.Drawing.Imaging.PixelFormat.Format32bppArgb)){
+            using(var g=Graphics.FromImage(b))g.CopyFromScreen(left,top,0,0,b.Size);
+            b.Save(path);
+        }
+    }
+    public static double BackgroundMatch(string path,int left,int top,int width,int height){
+        using(var a=new Bitmap(path))using(var b=new Bitmap(width,height,System.Drawing.Imaging.PixelFormat.Format32bppArgb)){
+            using(var g=Graphics.FromImage(b))g.CopyFromScreen(left,top,0,0,b.Size);
+            int count=0,match=0;
+            for(int y=24;y<height-60;y+=20)for(int x=24;x<width-24;x+=20){
+                count++;if(Dist(a.GetPixel(x,y).ToArgb(),b.GetPixel(x,y).ToArgb())<=50)match++;
+            }
+            return (double)match/count;
+        }
     }
     readonly int width,height,left,top;
     readonly string destination,stage;
@@ -146,6 +169,24 @@ public sealed class OpenAnimationCapture {
     Exception error;
     volatile bool running=true;
     double markMs;
+    DateTime markUtc;
+    volatile bool marked;
+    int excludedPid=-1, launcherPid;
+    double launcherObservedMs=-1,launcherCreatedMs=-1;
+    public void ObserveLauncher(int excludedPid){this.excludedPid=excludedPid;}
+    private void TryObserveLauncher(double t){
+        if(!marked||excludedPid<0||launcherPid!=0)return;
+        foreach(var p in Process.GetProcessesByName("mtt-file-manager"))using(p){
+            if(p.Id==excludedPid)continue;
+            try{
+                double created=(p.StartTime.ToUniversalTime()-markUtc).TotalMilliseconds;
+                // Exclude stale unrelated same-image helpers, and process IDs
+                // that ended before this physical shortcut invocation.
+                if(created < -10)continue;
+                launcherPid=p.Id;launcherObservedMs=t-markMs;launcherCreatedMs=created;break;
+            }catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}
+        }
+    }
     int saved=0;
     public OpenAnimationCapture(string destination,string stage,int left,int top,int width,int height){
         this.destination=destination;this.stage=stage;this.left=left;this.top=top;this.width=width;this.height=height;
@@ -180,7 +221,7 @@ public sealed class OpenAnimationCapture {
                     var pix=Read(b);frames.Add(new Frame{Ms=t,Pixels=pix});
                     // Save the first actual desktop frames with a substantial
                     // change, not synthetic screenshots or reconstructed frames.
-                    if(saved<16){
+                    if(marked&&saved<16){
                         int changes=0;for(int i=0;i<pix.Length;i++)if(Dist(pix[i],original[i])>60)changes++;
                         if(changes>Math.Max(8,pix.Length/30)){
                             // Encode after capture; do not slow compositor sampling.
@@ -188,11 +229,14 @@ public sealed class OpenAnimationCapture {
                         }
                     }
                 }
+                try{TryObserveLauncher(t);}catch(System.ComponentModel.Win32Exception){}catch(InvalidOperationException){}
                 Thread.Sleep(4);
             }
         }catch(Exception e){error=e;running=false;}
     }
-    public void Mark(){markMs=watch.Elapsed.TotalMilliseconds;}
+    public void Mark(){markUtc=DateTime.UtcNow;markMs=watch.Elapsed.TotalMilliseconds;marked=true;}
+    public double ElapsedSinceMark(){return watch.Elapsed.TotalMilliseconds-markMs;}
+    public double CreatedSinceMark(DateTime created){return (created.ToUniversalTime()-markUtc).TotalMilliseconds;}
     public Result Stop(double nativeMs){
         running=false;if(!worker.Join(5000))throw new InvalidOperationException("Desktop sampler did not stop.");
         if(error!=null)throw new InvalidOperationException("Desktop sampler failed.",error);
@@ -205,7 +249,7 @@ public sealed class OpenAnimationCapture {
         var mask=new List<int>();for(int i=0;i<original.Length;i++)if(Dist(original[i],final[i])>80)mask.Add(i);
         if(mask.Count<30)throw new InvalidOperationException("Before/after display distinguishable at fewer than 30 sample points.");
         var observations=new List<Sample>();var gaps=new List<double>();
-        var result=new Result{Stage=stage,NativeCallMs=nativeMs,DiscriminatingPixels=mask.Count};
+        var result=new Result{Stage=stage,NativeCallMs=nativeMs,DiscriminatingPixels=mask.Count,LauncherPid=launcherPid,LauncherObservedMs=launcherObservedMs,LauncherCreatedMs=launcherCreatedMs};
         double previous=-1;
         foreach(var f in frames){
             double elapsed=f.Ms-markMs;if(elapsed<0)continue;
@@ -241,10 +285,39 @@ $profile=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MTT-F
 $state=Join-Path $profile 'state\app_state.db'
 if(Test-Path -LiteralPath $state){throw 'Expected new disposable profile.'}
 $original=[OpenAnimationCapture]::ReadSettings()
-$results=[ordered]@{CandidateSHA256=$hash;OS=(Get-CimInstance Win32_OperatingSystem).Caption;Desktop=$desktop.ToString();OriginalSettings=$original;SettingsRestored=$false;Cases=[Collections.Generic.List[object]]::new();InputChecks=[Collections.Generic.List[object]]::new();Windows=[Collections.Generic.List[object]]::new();Error=$null}
+$results=[ordered]@{CandidateSHA256=$hash;OS=(Get-CimInstance Win32_OperatingSystem).Caption;Desktop=$desktop.ToString();OriginalSettings=$original;SettingsRestored=$false;Cases=[Collections.Generic.List[object]]::new();InputChecks=[Collections.Generic.List[object]]::new();Windows=[Collections.Generic.List[object]]::new();Invocation=[Collections.Generic.List[object]]::new();Hide=[Collections.Generic.List[object]]::new();Error=$null}
 $fixture=New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('BDOpenFixture-'+[Guid]::NewGuid().ToString('N').Substring(0,8)))
 foreach($i in 0..7){[IO.File]::WriteAllText((Join-Path $fixture.FullName ('OpenProof-{0:D2}.txt' -f $i)),'Synthetic proof.')}
+# Copy the actual installed shortcut into the disposable fixture to exercise
+# Explorer's real double-click Shell launch, without changing the OS taskbar.
+$shortcut=@(Get-ChildItem -LiteralPath ([Environment]::GetFolderPath('CommonPrograms')) -Recurse -File -Filter 'BD Explorer.lnk')
+if($shortcut.Count -ne 1){throw 'Expected a unique actual installed BD Explorer shortcut.'}
+$shell=New-Object -ComObject WScript.Shell
+$link=$shell.CreateShortcut($shortcut[0].FullName)
+if($link.TargetPath -ine $exe -or $link.Arguments){throw 'Installed shortcut target does not match exact candidate.'}
+$copiedLink=Join-Path $fixture.FullName 'BD-Open-Shortcut.lnk'
+Copy-Item -LiteralPath $shortcut[0].FullName -Destination $copiedLink
+if((Get-FileHash -LiteralPath $copiedLink -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $shortcut[0].FullName -Algorithm SHA256).Hash){throw 'Installed shortcut byte copy failed.'}
+$results['Shortcut']=[ordered]@{TargetVerified=$true;CopySha256=(Get-FileHash $copiedLink).Hash;Arguments=$link.Arguments;PhysicalClick=$false}
 $explorer=[IntPtr]::Zero;$appWindow=[IntPtr]::Zero;$app=$null;$capture=$null
+$background=Join-Path $out.FullName 'desktop-reference.png'
+function Save-Background([string]$name){
+    $script:background=Join-Path $out.FullName $name
+    [OpenAnimationCapture]::SaveBackground($script:background,$desktop.Left,$desktop.Top,$desktop.Width,$desktop.Height)
+}
+function Wait-Background([string]$stage){
+    $clock=[Diagnostics.Stopwatch]::StartNew();$stable=0;$min=1.0
+    do{
+        $match=[OpenAnimationCapture]::BackgroundMatch($script:background,$desktop.Left,$desktop.Top,$desktop.Width,$desktop.Height)
+        # Taskbar and focus/selection colors can legitimately change. Require
+        # the desktop instead of the app at >=90% of spatial samples for six
+        # consecutive captures (~600 ms), not just IsWindowVisible=false.
+        if($match -ge 0.90){$stable++;$min=[math]::Min($min,$match)}else{$stable=0;$min=1.0}
+        if($stable -ge 6){return [pscustomobject]@{StableMatch=$min;Ms=$clock.Elapsed.TotalMilliseconds}}
+        Start-Sleep -Milliseconds 100
+    }while($clock.Elapsed.TotalSeconds -lt 12)
+    throw "Visual desktop baseline not stable: $stage (last match $match)"
+}
 function Wait-Until([scriptblock]$condition,[string]$stage,[int]$seconds=30){
     $until=[DateTime]::UtcNow.AddSeconds($seconds)
     do{$r=&$condition;if($r){return $r};Start-Sleep -Milliseconds 100}while([DateTime]::UtcNow -lt $until)
@@ -259,7 +332,8 @@ function Complete-Capture([double]$nativeMs,[double]$visibleMs=-1,[double]$marke
     $r=$script:capture.Stop($nativeMs);$script:capture=$null
     $r.FirstNativeVisibleMs=$visibleMs;$r.AccessibleMarkerMs=$markerMs
     $results.Cases.Add($r)
-    Write-Host (@{Stage=$r.Stage;FirstChangedMs=$r.MarkToFirstChangedMs;NearFinalMs=$r.MarkToFirstNearFinalMs;TransitionFrames=$r.TransitionalFrames;MedianSampleMs=$r.MedianIntervalMs;Samples=$r.DiscriminatingPixels;NativeCallMs=$r.NativeCallMs;FirstNativeVisibleMs=$visibleMs;AccessibleMarkerMs=$markerMs}|ConvertTo-Json -Compress)
+    $results|ConvertTo-Json -Depth 9|Set-Content -LiteralPath (Join-Path $out.FullName 'opening-animation.json') -Encoding UTF8
+    Write-Host (@{Stage=$r.Stage;FirstChangedMs=$r.MarkToFirstChangedMs;NearFinalMs=$r.MarkToFirstNearFinalMs;TransitionFrames=$r.TransitionalFrames;MedianSampleMs=$r.MedianIntervalMs;Samples=$r.DiscriminatingPixels;NativeCallMs=$r.NativeCallMs;FirstNativeVisibleMs=$visibleMs;AccessibleMarkerMs=$markerMs;LauncherPid=$r.LauncherPid;LauncherObservedMs=$r.LauncherObservedMs;LauncherCreatedMs=$r.LauncherCreatedMs}|ConvertTo-Json -Compress)
 }
 function Window-Evidence([string]$stage,[IntPtr]$hwnd){
     $p=[OpenAnimationCapture]::Pid($hwnd);$b=[OpenAnimationCapture]::Bounds($hwnd)
@@ -296,23 +370,48 @@ function Verify-StableInput([string]$stage,[IntPtr]$h,[Diagnostics.Stopwatch]$fr
     }catch{$entry.Error=$_.Exception.Message}
     $results.InputChecks.Add([pscustomobject]$entry);Write-Host ($entry|ConvertTo-Json -Compress)
 }
-function Park-Resident {
-    [OpenAnimationCapture]::ClickCaptionX($appWindow)
-    $null=Wait-Until {if($app.HasExited){throw 'Resident unexpectedly exited'}; -not [OpenAnimationCapture]::IsWindowVisible($appWindow)} 'actual X close-to-resident tray' 12
-    Start-Sleep -Milliseconds 250
-}
-function Start-ResidentReentry([string]$stage){
+function Park-Resident([string]$stage) {
     New-Capture $stage
-    $capture.Mark();$watch=[Diagnostics.Stopwatch]::StartNew()
-    $launcher=Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) -PassThru
-    $callMs=$watch.Elapsed.TotalMilliseconds
-    $same=Wait-VisibleApp;$visibleMs=$watch.Elapsed.TotalMilliseconds
+    [OpenAnimationCapture]::ClickCaptionX($appWindow,$capture)
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $null=Wait-Until {if($app.HasExited){throw 'Resident unexpectedly exited'}; -not [OpenAnimationCapture]::IsWindowVisible($appWindow)} 'actual X close-to-resident tray' 12
+    $hiddenMs=$clock.Elapsed.TotalMilliseconds
+    $desktopStable=Wait-Background $stage
+    $results.Hide.Add([pscustomobject]@{Stage=$stage;ApproxRawHiddenMs=$hiddenMs;ThenDesktopStableMs=$desktopStable.Ms;StableBackgroundMatch=$desktopStable.StableMatch})
+    Complete-Capture 0 $hiddenMs
+}
+function Start-ResidentReentry([string]$stage,[switch]$PhysicalShortcut){
+    $null=Wait-Background $stage
+    New-Capture $stage
+    $launcher=$null
+    if($PhysicalShortcut){
+        $root=[Windows.Automation.AutomationElement]::FromHandle($explorer)
+        $cond=[Windows.Automation.OrCondition]::new([Windows.Automation.Condition[]]@(
+            [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'BD-Open-Shortcut'),
+            [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'BD-Open-Shortcut.lnk')))
+        $row=$root.FindFirst([Windows.Automation.TreeScope]::Descendants,$cond)
+        if(-not $row -or $row.Current.IsOffscreen -or $row.Current.BoundingRectangle.IsEmpty){throw 'Verified installed shortcut row inaccessible in native Explorer.'}
+        $r=$row.Current.BoundingRectangle
+        $capture.ObserveLauncher($app.Id)
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        [OpenAnimationCapture]::DoubleClickShortcut($explorer,[int]($r.Left+[math]::Min(50,$r.Width/2)),[int]($r.Top+$r.Height/2),$capture)
+        $results.Shortcut.PhysicalClick=$true
+        $callMs=-1 # Mark time is first physical mouse-down; not PS dispatch time.
+    }else{
+        $capture.ObserveLauncher($app.Id)
+        $capture.Mark();$watch=[Diagnostics.Stopwatch]::StartNew()
+        $launcher=Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) -PassThru
+        $callMs=$watch.Elapsed.TotalMilliseconds
+        $createdMs=-1;try{$createdMs=$capture.CreatedSinceMark($launcher.StartTime)}catch{}
+        $results.Invocation.Add([pscustomobject]@{Stage=$stage;LauncherPid=$launcher.Id;StartProcessReturnMs=$callMs;LauncherCreatedMs=$createdMs})
+    }
+    $same=Wait-VisibleApp;$visibleMs=$capture.ElapsedSinceMark()
     if($same -ne $appWindow){throw 'Resident reopen changed actual HWND'}
-    $null=Wait-Until {$launcher.HasExited} 'secondary launcher exits' 12
-    $null=Wait-FileMarker $same;$markerMs=$watch.Elapsed.TotalMilliseconds
+    if($launcher){$null=Wait-Until {$launcher.HasExited} 'secondary launcher exits' 12}
+    $null=Wait-FileMarker $same;$markerMs=$capture.ElapsedSinceMark()
     Complete-Capture $callMs $visibleMs $markerMs
     Window-Evidence $stage $same
-    Verify-StableInput $stage $same $watch
+    Verify-StableInput $stage $same $watch # Upper bound after deliberate visual settling; not first input-ready time.
 }
 function Native-Show([string]$stage,[IntPtr]$hwnd,[int]$show){
     New-Capture $stage;$capture.Mark();$watch=[Diagnostics.Stopwatch]::StartNew()
@@ -335,6 +434,8 @@ try {
     $null=[OpenAnimationCapture]::ShowWindow($explorer,0);Start-Sleep -Milliseconds 500
     Native-Show 'explorer-show-on' $explorer 5
     $null=[OpenAnimationCapture]::ShowWindow($explorer,0)
+    Start-Sleep -Milliseconds 1400
+    Save-Background 'desktop-reference.png'
 
     $env:BD_OPEN_STATE=$state
     $env:BD_OPEN_FIXTURE=$fixture.FullName
@@ -356,24 +457,21 @@ with sqlite3.connect(p) as db:
     $null=Wait-FileMarker $appWindow;$markerMs=$watch.Elapsed.TotalMilliseconds
     Complete-Capture $callMs $visibleMs $markerMs;Window-Evidence 'bd-cold-on' $appWindow
     Verify-StableInput 'bd-cold-on' $appWindow $watch
-    Park-Resident;Start-ResidentReentry 'bd-resident-on'
-    # Candidate native sequence, exercised against the same real rendered HWND.
-    # Cloak first, show at final geometry, hide while cloaked, only then uncloak
-    # and ShowWindow. No artificial window transform, delay or compositor reset.
-    Park-Resident
-    [OpenAnimationCapture]::SetCloak($appWindow,$true)
-    $null=[OpenAnimationCapture]::ShowWindow($appWindow,5)
-    Start-Sleep -Milliseconds 250
-    if([OpenAnimationCapture]::Cloak($appWindow) -le 0){throw 'Expected actual cloaked native window.'}
-    $null=[OpenAnimationCapture]::ShowWindow($appWindow,0)
-    [OpenAnimationCapture]::SetCloak($appWindow,$false)
-    Start-Sleep -Milliseconds 250
+    Park-Resident 'bd-hide-on-first';Start-ResidentReentry 'bd-resident-on'
+    Park-Resident 'bd-hide-on-before-native'
+    # Same real rendered HWND, direct native ShowWindow comparison. Do not
+    # attempt cross-process DWMWA_CLOAK or style mutation. The diagnostic
+    # measures the existing surface, not a synthetic copy of the app.
     Native-Show 'bd-native-show-on' $appWindow 5
     $null=Wait-FileMarker $appWindow
-
+    Park-Resident 'bd-hide-on-before-shortcut'
+    $null=[OpenAnimationCapture]::ShowWindow($explorer,5)
+    [OpenAnimationCapture]::Focus($explorer);Start-Sleep -Milliseconds 1000
+    Save-Background 'explorer-reference.png'
+    Start-ResidentReentry 'bd-physical-shortcut-on' -PhysicalShortcut
+    Park-Resident 'bd-hide-on-after-shortcut'
     # Actual installed login command (no simulated sign-out/sign-in). Verify
     # the exact held root HWND and a prepared hidden real Argus child.
-    Park-Resident
     Stop-Process -Id $app.Id -Force; $null=$app.WaitForExit(10000)
     $appWindow=[IntPtr]::Zero;Start-Sleep -Milliseconds 500
     $app=Start-Process -FilePath $exe -ArgumentList '--resident-startup' -WorkingDirectory (Split-Path $exe) -PassThru
@@ -399,21 +497,15 @@ with sqlite3.connect(p) as db:
     Window-Evidence 'bd-hidden-prewarm' $appWindow
     Start-ResidentReentry 'bd-prewarm-first-reopen-on'
     if([OpenAnimationCapture]::Hold($appWindow)){throw 'Native first reopen did not release exact visibility hold.'}
-    Park-Resident;Start-ResidentReentry 'bd-prewarm-repeat-reopen-on'
+    Park-Resident 'bd-hidden-prewarm-first-hide';Start-ResidentReentry 'bd-prewarm-repeat-reopen-on'
 
     [OpenAnimationCapture]::ApplySettings([OpenAnimationCapture]::Both($false))
     $results['DisabledSettings']=[OpenAnimationCapture]::ReadSettings()
-    Park-Resident;Start-ResidentReentry 'bd-resident-off'
-    Park-Resident
-    [OpenAnimationCapture]::SetCloak($appWindow,$true)
-    $null=[OpenAnimationCapture]::ShowWindow($appWindow,5)
-    Start-Sleep -Milliseconds 250
-    $null=[OpenAnimationCapture]::ShowWindow($appWindow,0)
-    [OpenAnimationCapture]::SetCloak($appWindow,$false)
-    Start-Sleep -Milliseconds 250
+    Park-Resident 'bd-hide-off-first';Start-ResidentReentry 'bd-resident-off'
+    Park-Resident 'bd-hide-off-before-native'
     Native-Show 'bd-native-show-off' $appWindow 5
     $null=Wait-FileMarker $appWindow
-    Park-Resident
+    Park-Resident 'bd-hide-off-before-cold'
     Stop-Process -Id $app.Id -Force; $null=$app.WaitForExit(10000)
     $appWindow=[IntPtr]::Zero;Start-Sleep -Milliseconds 500
     New-Capture 'bd-cold-off';$capture.Mark();$watch=[Diagnostics.Stopwatch]::StartNew()
@@ -422,7 +514,7 @@ with sqlite3.connect(p) as db:
     $null=Wait-FileMarker $appWindow;$markerMs=$watch.Elapsed.TotalMilliseconds
     Complete-Capture $callMs $visibleMs $markerMs;Window-Evidence 'bd-cold-off' $appWindow
     Verify-StableInput 'bd-cold-off' $appWindow $watch
-    Park-Resident
+    Park-Resident 'bd-hide-off-final'
     $null=[OpenAnimationCapture]::ShowWindow($explorer,6);Start-Sleep -Milliseconds 500
     Native-Show 'explorer-restore-off' $explorer 9
     Write-Host 'Actual display diagnostic completed. Analyze captured frames rather than inferring animation from window visibility.'
@@ -431,7 +523,6 @@ with sqlite3.connect(p) as db:
 } finally {
     if($capture){try{$capture.Cancel()}catch{}}
     try{
-        if($appWindow -ne [IntPtr]::Zero -and -not $app.HasExited){[OpenAnimationCapture]::SetCloak($appWindow,$false)}
         if($app -and -not $app.HasExited){Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue}
         if($explorer -ne [IntPtr]::Zero){$null=[OpenAnimationCapture]::PostMessageW($explorer,0x10,[IntPtr]::Zero,[IntPtr]::Zero)}
     } finally {
