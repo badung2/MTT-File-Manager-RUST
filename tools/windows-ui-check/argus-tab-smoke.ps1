@@ -219,8 +219,16 @@ public static class ArgusDesktopProbe {
         if(!fast) { Click(x,y); return 0; }
         // A real early click still settles the cursor and holds the mouse
         // long enough for the UI frame to observe it. Report the real release.
-        SetCursorPos(x,y);
+        // WindowFromPoint alone can return a HWND for coordinates outside
+        // the physical desktop. SetCursorPos clamps there. Verify actual
+        // cursor placement and actual hit before sending the physical X.
+        if(!SetCursorPos(x,y)) throw new InvalidOperationException("Could not position physical cursor on X.");
         System.Threading.Thread.Sleep(100);
+        P actual;
+        if(!GetCursorPos(out actual) || actual.X!=x || actual.Y!=y ||
+           GetAncestor(At(actual.X,actual.Y),2)!=hwnd || Pid(At(actual.X,actual.Y))!=Pid(hwnd))
+            throw new InvalidOperationException("Physical X cursor clamped or hit changed: requested "+x+","+y+"; actual "+actual.X+","+actual.Y);
+        Console.WriteLine("Verified physical X cursor at "+actual.X+","+actual.Y+" on exact HWND "+hwnd.ToInt64());
         mouse_event(2,0,0,0,UIntPtr.Zero);
         System.Threading.Thread.Sleep(100);
         long release=Stopwatch.GetTimestamp();
@@ -270,6 +278,7 @@ public static class ArgusDesktopProbe {
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(P p);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out P point);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags,uint dx,uint dy,int data,UIntPtr extra);
     public static IntPtr At(int x,int y) { return WindowFromPoint(new P { X=x,Y=y }); }
     public static void Click(int x,int y) {
@@ -971,6 +980,57 @@ function Observe-Close([string]$Path,[long]$ReleaseTicks,[IntPtr]$OwnedWindow,[u
         else { throw "$Path visual close exceeded the 500 ms bound ($hideMs ms)." }
     }
 }
+function Ensure-FullyOnscreenResident {
+    # The runner desktop is only 1024x768. A normal initial/reopened app
+    # can extend beyond its right/bottom edge, making physical X impossible.
+    # Move/resize only this verified visible test window, not user settings
+    # or the app's behavior. Do not touch hidden startup before its proof.
+    if ($app.HasExited -or [ArgusDesktopProbe]::Pid($hwnd) -ne $app.Id -or
+        -not [ArgusDesktopProbe]::IsWindowVisible($hwnd)) { throw 'Refusing to place an unverified or hidden test HWND.' }
+    $wa=[Windows.Forms.Screen]::FromHandle($hwnd).WorkingArea
+    $r=Rect $hwnd
+    if ($r.L -lt $wa.Left -or $r.T -lt $wa.Top -or $r.Rt -gt $wa.Right -or $r.B -gt $wa.Bottom) {
+        $width=[Math]::Min(900,$wa.Width-40);$height=[Math]::Min(620,$wa.Height-40)
+        if (-not [ArgusDesktopProbe]::SetWindowPos($hwnd,[IntPtr]::Zero,$wa.Left+20,$wa.Top+20,$width,$height,0x0014)) {
+            throw 'Could not place verified visible MTT wholly inside disposable desktop.'
+        }
+    }
+    $null=Wait-Until {
+        $bounds=Rect $hwnd
+        if($bounds.L -ge $wa.Left -and $bounds.T -ge $wa.Top -and
+           $bounds.Rt -le $wa.Right -and $bounds.B -le $wa.Bottom -and [ArgusDesktopProbe]::Responds($hwnd)) { $true }
+    } 'verified visible test HWND inside monitor work area' 5
+    Ensure-Foreground
+    Start-Sleep -Milliseconds 700
+    $r=Rect $hwnd
+    Write-Host "Actual visible test bounds $($r.L),$($r.T),$($r.Rt),$($r.B), desktop work area $($wa.Left),$($wa.Top),$($wa.Right),$($wa.Bottom)"
+}
+function Capture-ActualDesktop([string]$Name) {
+    $screen=[Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $bm=[Drawing.Bitmap]::new($screen.Width,$screen.Height)
+    try {
+        $graphics=[Drawing.Graphics]::FromImage($bm)
+        try { $graphics.CopyFromScreen($screen.Left,$screen.Top,0,0,$bm.Size) } finally { $graphics.Dispose() }
+        $bm.Save((Join-Path $shots "$Name.png"),[Drawing.Imaging.ImageFormat]::Png)
+    } finally { $bm.Dispose() }
+}
+function Find-NativeConflictSkip {
+    try {
+        $dialog=[ArgusDesktopProbe]::FindWindow($null,'Replace or Skip Files')
+        if ($dialog -eq [IntPtr]::Zero -or [ArgusDesktopProbe]::Pid($dialog) -ne $app.Id -or
+            -not [ArgusDesktopProbe]::IsWindowVisible($dialog)) { return }
+        $root=[Windows.Automation.AutomationElement]::FromHandle($dialog)
+        $cond=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'Skip this file')
+        foreach ($e in $root.FindAll([Windows.Automation.TreeScope]::Descendants,$cond)) {
+            if ($e.Current.ProcessId -eq $app.Id -and $e.Current.IsEnabled -and -not $e.Current.IsOffscreen) {
+                $rect=$e.Current.BoundingRectangle
+                if ($rect.Width -gt 2 -and $rect.Height -gt 2) {
+                    return [pscustomobject]@{Dialog=$dialog;Element=$e;Rect=$rect}
+                }
+            }
+        }
+    } catch {}
+}
 function Assert-ResidentHide([long]$ReleaseTicks,[IntPtr]$Child,[uint32]$ChildPid) {
     $timer=[Diagnostics.Stopwatch]::StartNew()
     do {
@@ -1063,7 +1123,7 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
         $hwnd=Wait-Until { [ArgusDesktopProbe]::FindMtt([uint32]$app.Id) } 'default resident visible startup' 55
         $hidden=Wait-Until { [ArgusDesktopProbe]::EmbeddedArgus($hwnd) } 'default resident prepared Argus' 20
         $owned=Get-Process -Id ([ArgusDesktopProbe]::Pid($hidden));$ownedGuid=Get-OwnedArgusGuid $owned.Id
-        Ensure-Foreground
+        Ensure-FullyOnscreenResident
         Open-Argus
         $child=Wait-Until { Probe-Child } 'default resident real visible Argus tab' 12
         if ([ArgusDesktopProbe]::Pid($child) -ne $owned.Id) { throw 'Default resident tab started another Argus.' }
@@ -1078,12 +1138,18 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
         $reopenMs=Reopen-Resident $sameChild
         $visible=Wait-Until { Probe-Child } 'same prepared Argus tab visible after resident reopen' 10
         if ([ArgusDesktopProbe]::Pid($visible) -ne $sameChild) { throw 'Resident reopen did not preserve the selected Task Manager.' }
-        Ensure-Foreground
+        Ensure-FullyOnscreenResident
         Capture '13-default-resident-same-process-reopen'
         $telemetry.resident_proof+= [ordered]@{stage='missing-preference-default-on'; mainPid=$sameMain; argusPid=$sameChild; mouseReleaseToHide_ms=$hiddenMs; relaunchToVisible_ms=$reopenMs; sameMainAndArgus=$true; noDuplicate=$true}
         Write-Telemetry
+        Start-CloseSampler $visible $sameChild
         $release=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
-        $null=Assert-ResidentHide $release $visible $sameChild
+        try {
+            $secondHiddenMs=Assert-ResidentHide $release $visible $sameChild
+        } finally { Report-CloseSampler 'resident-second-X-after-same-instance-reopen' $release }
+        Assert-NoOwnedTray 'resident-second-hidden-X' $ownedGuid
+        $telemetry.resident_proof+= [ordered]@{stage='second-physical-X-after-reopen';mouseReleaseToHide_ms=$secondHiddenMs;mainPid=$sameMain;argusPid=$sameChild}
+        Write-Telemetry
         Invoke-ExactMttTrayExit
         if (-not $app.WaitForExit(12000) -or -not $owned.WaitForExit(10000)) { throw 'Explicit resident tray Exit did not terminate main and owned Argus.' }
         Verify-TrayWithControl 'resident-explicit-tray-exit' $ownedGuid $externalFixture.Guid
@@ -1114,7 +1180,7 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
         Assert-NoOwnedTray 'logon-hidden-prewarm' $ownedGuid
         $telemetry.resident_proof+= [ordered]@{stage='real-installed-resident-startup-command'; mainPid=$app.Id; argusPid=$owned.Id; startupToPrepared_ms=$watch.ElapsedMilliseconds; samples=$samples; visibleOrForegroundSamples=0; sampling='observed at approximately 25 ms, not an actual Windows sign-out/sign-in'}
         $reopenMs=Reopen-Resident $owned.Id
-        Ensure-Foreground
+        Ensure-FullyOnscreenResident
         Capture '14-logon-resident-manual-reopen'
         $telemetry.resident_proof+= [ordered]@{stage='logon-resident-reopen'; relaunchToVisible_ms=$reopenMs; sameMainAndArgus=$true; noDuplicate=$true}
         Write-Telemetry
@@ -1136,7 +1202,7 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
         Capture '16-resident-setting-off'
         [Windows.Forms.SendKeys]::SendWait('{ESC}')
         $null=Wait-Until { -not (Find-Name 'Search settings') } 'settings dismissed before true X' 8
-        Ensure-Foreground
+        Ensure-FullyOnscreenResident
         $release=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
         Observe-Close 'resident-toggle-off-actual-main-X' $release $hidden $owned.Id
         if (-not $owned.WaitForExit(10000)) { throw 'Actual OFF X left the owned Argus running.' }
@@ -1182,9 +1248,26 @@ if ($ProofScope -ne 'Full') {
             if ($seen.Count -ne 1 -or $seen[0] -ine $from) { throw 'Exact fixture CF_HDROP readback failed.' }
             if ([ArgusDesktopProbe]::GetForegroundWindow() -ne $hwnd) { throw 'Refusing physical paste outside verified MTT.' }
             [ArgusDesktopProbe]::HeldCtrlPaste()
-            $skip=Wait-Until { Find-Name 'Skip' } 'actual same-name conflict after held physical Ctrl+V' 20
-            Capture 'conflict-setup-actual-prompt'
-            Click-Name 'Skip'
+            # Actual installed product uses the Windows shell's native
+            # top-level conflict dialog, not an egui root descendant.
+            $skip=Wait-Until { Find-NativeConflictSkip } 'actual same-PID native Replace or Skip Files dialog after held physical Ctrl+V' 20
+            Capture-ActualDesktop 'conflict-setup-actual-prompt'
+            $r=$skip.Rect
+            $sx=[int]($r.Left+$r.Width/2);$sy=[int]($r.Top+$r.Height/2)
+            $dialog=$skip.Dialog
+            $fg=[ArgusDesktopProbe]::GetForegroundWindow()
+            $hit=[ArgusDesktopProbe]::At($sx,$sy)
+            if ($fg -ne $dialog -or [ArgusDesktopProbe]::GetAncestor($hit,2) -ne $dialog -or
+                [ArgusDesktopProbe]::Pid($hit) -ne $app.Id) { throw 'Refusing Skip click outside exact foreground same-PID native conflict.' }
+            if (-not [ArgusDesktopProbe]::SetCursorPos($sx,$sy)) { throw 'Could not place physical cursor on native Skip.' }
+            Start-Sleep -Milliseconds 150
+            $point=New-Object 'ArgusDesktopProbe+P'
+            if (-not [ArgusDesktopProbe]::GetCursorPos([ref]$point) -or $point.X -ne $sx -or $point.Y -ne $sy) {
+                throw 'Native Skip cursor did not reach exact visible control.'
+            }
+            Write-Host "Verified native conflict Skip HWND=$($dialog.ToInt64()) PID=$($app.Id), cursor=$sx,$sy"
+            [ArgusDesktopProbe]::Click($sx,$sy)
+            $null=Wait-Until { -not [ArgusDesktopProbe]::IsWindowVisible($dialog) } 'actual native conflict consumed Skip' 8
             Start-Sleep -Milliseconds 1200
             if ((Get-FileHash -LiteralPath $from).Hash -ne $fromHash -or (Get-FileHash -LiteralPath $to).Hash -ne $toHash) { throw 'Synthetic files changed during skipped conflict.' }
             $telemetry.file_operation_close_proof+= [ordered]@{input='setup-only-held-native-paste';actualConflictVisible=$true;resolvedWith='Skip';sourceUnchanged=$true;destinationUnchanged=$true;closeDuringConflictNotTested=$true}
