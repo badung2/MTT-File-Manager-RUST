@@ -1,0 +1,139 @@
+name: BD Explorer exact grouping fixture test-only verification
+
+on:
+  push:
+    branches: [magi/20270101-grouping-fixture-proof-ci]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  CARGO_BUILD_JOBS: '4'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_RELEASE_LTO: thin
+
+jobs:
+  grouping-fixture:
+    name: Repeated exact property-schema grouping test fixture proof
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust 1.99 and build toolchain
+        run: |
+          rustup toolchain install 1.99.0-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          rustup run 1.99.0-x86_64-pc-windows-msvc rustc -Vv
+          if ($LASTEXITCODE) { throw 'Rust toolchain is unavailable' }
+          # Cargo links the checked-in mpv.lib; preserve the native MSVC/SDK search paths.
+          "CARGO_ENCODED_RUSTFLAGS=-Lnative=$env:GITHUB_WORKSPACE" >> $env:GITHUB_ENV
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio C++ toolchain was not found' }
+          $devcmd = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          $command = 'call "{0}" -no_logo -arch=x64 -host_arch=x64 && set' -f $devcmd
+          $vars = & cmd.exe /c $command
+          if ($LASTEXITCODE) { throw 'VsDevCmd failed' }
+          $vars | Where-Object { $_ -match '^(LIB|INCLUDE)=' } | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          if (-not ($vars -match '^LIB=') -or -not ($vars -match '^INCLUDE=')) { throw 'MSVC environment is incomplete' }
+
+      - name: Fetch and verify PDFium
+        run: |
+          # Keep DLL versions/hashes synchronized with third_party_licenses/PROVENANCE.md.
+          $runtime = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'mtt-runtime')).FullName
+          $pdfUrl = 'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8230/pdfium-win-x64.tgz'
+          $pdfArchive = Join-Path $runtime 'pdfium.tgz'
+          curl.exe --fail --location --retry 3 --connect-timeout 15 --max-time 180 --output $pdfArchive $pdfUrl
+          if ($LASTEXITCODE) { throw 'PDFium download failed' }
+          if ((Get-FileHash -LiteralPath $pdfArchive).Hash -ne '87e9e231c61305fb571cd18e2fa19f9d95a2f3604bd2214a82153da9bfaebdfa') {
+            throw 'PDFium archive SHA-256 mismatch'
+          }
+          tar.exe -xf $pdfArchive -C $runtime
+          if ($LASTEXITCODE) { throw 'PDFium extraction failed' }
+          $pdfBin = Join-Path $runtime 'bin'
+          if ((Get-FileHash -LiteralPath (Join-Path $pdfBin 'pdfium.dll')).Hash -ne '1E87882FD4E480FC1CED12D6FB5C1B39F0D920F00A228832422CC8BBC128CB8F') {
+            throw 'PDFium DLL SHA-256 mismatch'
+          }
+          "PDFIUM_DYNAMIC_LIB_PATH=$pdfBin" >> $env:GITHUB_ENV
+
+      - name: Fetch and verify libmpv for testing
+        run: |
+          $runtime = Join-Path $env:RUNNER_TEMP 'mtt-runtime'
+          $mpvFile = 'mpv-dev-x86_64-20260419-git-06f4ce7.7z'
+          $mpvArchive = Join-Path $runtime $mpvFile
+          $mpvUrl = "https://downloads.sourceforge.net/project/mpv-player-windows/libmpv/$mpvFile"
+          curl.exe --fail --location --retry 3 --connect-timeout 15 --max-time 180 --output $mpvArchive $mpvUrl
+          if ($LASTEXITCODE) { throw 'libmpv download failed' }
+          $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          & $sevenZip e $mpvArchive "-o$runtime" -y libmpv-2.dll
+          if ($LASTEXITCODE) { throw 'libmpv extraction failed' }
+          $mpvDll = Join-Path $runtime 'libmpv-2.dll'
+          if ((Get-FileHash -LiteralPath $mpvDll).Hash -ne 'AE7B7B6B3ECCC7AEEFF3CBEF30FD175F97B27F1B815F89D0BD0CCA926C8C2D99') {
+            throw 'libmpv DLL SHA-256 mismatch'
+          }
+          "MTT_TEST_MPV_DLL=$mpvDll" >> $env:GITHUB_ENV
+
+
+      - name: Verify exact candidate and fixture bytes
+        run: |
+          $blob = git hash-object src/infrastructure/windows/column_properties/grouping_tests.rs
+          if ($LASTEXITCODE -or $blob -ne '0136231d90730dfbb79a9bdd9105cd206f23ca0f') { throw 'Fixture blob mismatch' }
+          Write-Host 'Only property-schema test setup is changed from exact running release source e521a4a710290cbaa6b8b3a01f6b38103dad0026; native schema, product and feature default unchanged.'
+
+      - name: Compile and run exact default-feature grouping tests
+        run: |
+          # The hosted runner's default TEMP may use the RUNNER~1 alias.
+          # Shell APIs return long paths; use a long-path test root on the
+          # profile's normal filesystem so both refer to the same spelling.
+          $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+          $testTemp = (New-Item -ItemType Directory -Path (Join-Path $localAppData 'MTT-CI-Test-Temp') -Force).FullName
+          $env:TEMP = $testTemp
+          $env:TMP = $testTemp
+          $debug = Join-Path $env:GITHUB_WORKSPACE 'target\debug'
+          $deps = (New-Item -ItemType Directory -Path (Join-Path $debug 'deps') -Force).FullName
+          Copy-Item -LiteralPath $env:MTT_TEST_MPV_DLL -Destination $debug
+          Copy-Item -LiteralPath $env:MTT_TEST_MPV_DLL -Destination $deps
+          $env:PATH = "$debug;$env:PATH"
+          ./.github/scripts/cargo-grouping-fixture-retry.ps1 -Mode test
+
+      - name: Reuse the same test executable for ten concurrent and one serial repetitions
+        run: |
+          $root = Join-Path $env:GITHUB_WORKSPACE 'cargo-resource-proof-test'
+          $summary = @(Get-Content -LiteralPath (Join-Path $root 'summary.json') -Raw | ConvertFrom-Json)
+          $last = $summary[-1]
+          if ($last.ExitCode -ne 0) { throw 'Initial grouping test failed' }
+          $stdout = Get-Content -LiteralPath (Join-Path $root $last.Stdout) -Raw
+          $stderr = Get-Content -LiteralPath (Join-Path $root $last.Stderr) -Raw
+          if ($stdout -notmatch 'test result: ok\. 4 passed; 0 failed; 0 ignored;') { throw 'Target filter did not run all four grouping tests' }
+          $match = [regex]::Match($stderr, 'Running unittests src[\\/]lib\.rs \((target[\\/]debug[\\/]deps[\\/]mtt_file_manager-[a-f0-9]+\.exe)\)')
+          if (!$match.Success) { throw 'Exact Cargo-tested library executable not found in output' }
+          $test = (Resolve-Path -LiteralPath $match.Groups[1].Value).Path
+          $hash = (Get-FileHash -LiteralPath $test).Hash
+          Write-Host "Reusing exact tested executable $test SHA256 $hash; no additional Cargo compile."
+          $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+          $env:TEMP = Join-Path $localAppData 'MTT-CI-Test-Temp'
+          $env:TMP = $env:TEMP
+          $env:PATH = "$(Join-Path $env:GITHUB_WORKSPACE 'target\debug');$env:PATH"
+          foreach ($iteration in 1..11) {
+            $threads = if ($iteration -eq 11) { 1 } else { 4 }
+            $output = & $test 'infrastructure::windows::column_properties::grouping::tests::' "--test-threads=$threads" --nocapture 2>&1
+            $exit = $LASTEXITCODE
+            $output | Tee-Object -FilePath (Join-Path $root "repeat-$iteration.log") | Write-Host
+            if ($exit -ne 0 -or ($output -join "`n") -notmatch 'test result: ok\. 4 passed; 0 failed; 0 ignored;') { throw "Grouping repetition $iteration failed or did not run all four tests" }
+          }
+          if ((Get-FileHash -LiteralPath $test).Hash -ne $hash) { throw 'Test executable changed during repetitions' }
+          Write-Host 'All 4 native grouping fixtures passed initial + 10 concurrent + 1 serial runs (48 checks).'
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Grouping-Fixture-Proof
+          path: cargo-resource-proof-test/
+          if-no-files-found: warn
+          retention-days: 7
