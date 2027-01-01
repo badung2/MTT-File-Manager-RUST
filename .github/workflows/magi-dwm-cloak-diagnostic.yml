@@ -1,0 +1,46 @@
+name: One artifact-only DWM cloak diagnostic
+on:
+  push:
+    branches: ['magi/20270101-external-dwm-cloak-diagnostic']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  external-cloak:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: badung2/MTT-File-Manager-RUST
+          run-id: 53084570962
+          artifact-ids: 18381180183
+          github-token: ${{ github.token }}
+          path: diagnostic-raw
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          repository: badung2/MTT-File-Manager-RUST
+          run-id: 53084570962
+          artifact-ids: 18381320035
+          github-token: ${{ github.token }}
+          path: diagnostic-setup
+      - name: Observe native concealment and real desktop pixels using the exact previously built diagnostic fixture
+        shell: pwsh
+        run: |
+          $app = @(Get-ChildItem diagnostic-raw -Recurse -Filter mtt-file-manager.exe -File)
+          $setup = @(Get-ChildItem diagnostic-setup -Recurse -Filter BD-Explorer-Setup-x64.exe -File)
+          if ($app.Count -ne 1 -or $setup.Count -ne 1) { throw 'Expected one immutable raw executable and setup.' }
+          if ((Get-FileHash $app[0].FullName).Hash -ine 'ad0736b18442ba172ac560d0496b2e4da6a6efcedfd06be54143d6ea1bf908d3') { throw 'Raw binary digest differs.' }
+          if ((Get-FileHash $setup[0].FullName).Hash -ine '1671d1f4adf05b50311a1cc85d2960a8da57b59d3dd514bec397426023d3a1b1') { throw 'Setup digest differs.' }
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/external-dwm-cloak-diagnostic.ps1 -Installer $setup[0].FullName -Raw $app[0].FullName -DisposableCi
+          if ($LASTEXITCODE) { throw 'DWM diagnostic fixture failed to produce complete controlled evidence.' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-External-DWM-Cloak-Diagnostic
+          path: external-dwm-cloak-proof/
+          if-no-files-found: warn
+          retention-days: 7
