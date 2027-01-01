@@ -270,7 +270,9 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ExitCode: Integer;
 begin
-  Result := '';
+  Result := CheckVCRedistPrerequisite;
+  if Result <> '' then
+    Exit;
   if not IsSecureInstallDirectory then
   begin
     Result := CustomMessage('SecureInstallDirectoryError');
