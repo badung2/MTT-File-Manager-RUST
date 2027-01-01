@@ -1618,11 +1618,23 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
         Write-Host 'PASS hidden installed startup; Explorer-only actual stationary repeated X and client hover; actual settings OFF exits both owned processes.'
 }
 $workspaceResetProof={
+    . (Join-Path $PSScriptRoot 'workspace-reopen-pixels.ps1')
     $start=New-Item -ItemType Directory -Path (Join-Path $fixture.FullName 'BD-Workspace-Start') -Force
     $work=New-Item -ItemType Directory -Path (Join-Path $fixture.FullName 'BD-Workspace-Work') -Force
     $startupMarker='startup-workspace-marker.txt';$workMarker='old-workspace-marker.txt'
     Set-Content -LiteralPath (Join-Path $start.FullName $startupMarker) -Value 'startup marker'
     Set-Content -LiteralPath (Join-Path $work.FullName $workMarker) -Value 'working marker'
+    foreach ($i in 1..5) {
+        $name='old-workspace-marker-{0:D2}-XXXXXXXXXXXXXXXX.txt' -f $i
+        Set-Content -LiteralPath (Join-Path $work.FullName $name) -Value 'synthetic old-only visible row'
+    }
+    $copySource=New-Item -ItemType Directory -Path (Join-Path $fixture.FullName 'BD-Workspace-Copy-Source') -Force
+    $copyFrom=Join-Path $copySource.FullName 'workspace-conflict.txt'
+    $copyTo=Join-Path $work.FullName 'workspace-conflict.txt'
+    Set-Content -LiteralPath $copyFrom -Value 'synthetic source; must remain'
+    Set-Content -LiteralPath $copyTo -Value 'synthetic destination; must remain'
+    $fromHash=(Get-FileHash -LiteralPath $copyFrom).Hash
+    $toHash=(Get-FileHash -LiteralPath $copyTo).Hash
     $env:BD_WORKSPACE_START=$start.FullName
     $env:BD_WORKSPACE_SAVED=Join-Path $fixture.FullName 'old-workspace.json'
     @'
@@ -1631,7 +1643,9 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
     db.execute("DELETE FROM user_preferences WHERE key='remember_last_workspace'")
     db.executemany("INSERT OR REPLACE INTO user_preferences VALUES (?,?)",[
         ("minimize_to_tray","true"),("startup_location","custom"),
-        ("startup_custom_path",os.environ["BD_WORKSPACE_START"]),("activate_new_tabs","true")])
+        ("startup_custom_path",os.environ["BD_WORKSPACE_START"]),("activate_new_tabs","true"),
+        ("native_copy_engine","true"),("auto_dismiss_successful_transfers","true"),
+        ("view_mode_normal","list")])
 '@ | & python.exe '-'
     if ($LASTEXITCODE) { throw 'Could not seed isolated workspace fixture.' }
 
@@ -1688,7 +1702,7 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"],timeout=2) as db:
         Start-Sleep -Milliseconds 250
         [Windows.Forms.SendKeys]::SendWait('^a')
         Start-Sleep -Milliseconds 250
-        [Windows.Forms.Clipboard]::SetText($workMarker)
+        [Windows.Forms.Clipboard]::SetText('old-workspace-marker')
         [Windows.Forms.SendKeys]::SendWait('^v')
         $null=Wait-Until { (Find-Name "Search results in $($work.Name)") -and (Find-Name $workMarker) } 'actual search result in the working tab before X' 15
         Capture 'workspace-off-working-search'
@@ -1697,6 +1711,41 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"],timeout=2) as db:
         Ensure-Foreground
         $release=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
         $null=Assert-ResidentHide $release $hidden $owned.Id
+    }
+    function Sample-FreshWorkspaceReopen([string]$Stage,[string]$StartupReference,$StartupClient,$StartupMarkerBounds) {
+        Ensure-Foreground
+        $old=Wait-Until { Find-Name $workMarker } 'visible prior workspace marker, for actual pixel control' 10
+        $oldBounds=$old.Current.BoundingRectangle
+        $oldClient=[ArgusDesktopProbe]::ClientScreenRect($hwnd)
+        if ($oldClient.L -ne $StartupClient.L -or $oldClient.T -ne $StartupClient.T -or
+            $oldClient.Rt -ne $StartupClient.Rt -or $oldClient.B -ne $StartupClient.B) {
+            throw 'Workspace actual reference client moved or resized.'
+        }
+        # File name rows, not title/tab/toolbar or arbitrary window brightness.
+        # Actual UIA marker coordinates ground the discriminating pixel region.
+        $left=[int]([Math]::Min($oldBounds.Left,$StartupMarkerBounds.Left)-$oldClient.L)
+        $top=[int]([Math]::Min($oldBounds.Top,$StartupMarkerBounds.Top)-$oldClient.T)
+        $right=[Math]::Min($oldClient.Rt-$oldClient.L-4,$left+320)
+        $bottom=[Math]::Min($oldClient.B-$oldClient.T-40,[int]($top+220*[ArgusDesktopProbe]::GetDpiForWindow($hwnd)/96))
+        $oldReference=Join-Path $shots "$Stage-before-X.png"
+        [WorkspaceReopenPixels]::SaveReference($hwnd,$oldReference)
+        $sampler=[WorkspaceReopenPixels]::Start($hwnd,[uint32]$app.Id,$shots,$Stage,$oldReference,$StartupReference,$left,$top,$right,$bottom)
+        try {
+            Hide-WorkspaceWindow
+            $sampler.MarkHidden()
+            $null=Reopen-Resident $owned.Id
+            Start-Sleep -Milliseconds 750
+            Assert-FreshWorkspace $Stage
+            $result=$sampler.Finish()
+            $telemetry.workspace_reset_proof+= [ordered]@{stage="$Stage-actual-early-pixels";firstAuthentic=$result.FirstAuthentic;firstAuthenticMs=$result.FirstAuthenticMs;firstNativeVisibleMs=$result.FirstVisibleMs;preVisibleGapMs=$result.PreVisibleGapMs;oldFrames=$result.OldFrames;newFrames=$result.NewFrames;unidentifiedFrames=$result.UnidentifiedFrames;visibleFrames=$result.VisibleFrames;maxSampleGapMs=$result.MaximumVisibleGapMs;oldWitnesses=$result.OldWitnesses;newWitnesses=$result.NewWitnesses;samples=$result.Samples;note='First identifiable actual file-list frame at measured GDI desktop sample intervals. No assertion about sub-sampling or unidentified frames.'}
+            Write-Telemetry
+            if ($result.FirstAuthentic -cne 'new' -or $result.OldFrames -ne 0 -or
+                $result.NewFrames -lt 3 -or $result.MaximumVisibleGapMs -gt 100 -or
+                $result.PreVisibleGapMs -lt 0 -or $result.PreVisibleGapMs -gt 100 -or
+                $result.FirstAuthenticMs-$result.FirstVisibleMs -gt 180) {
+                throw "Actual early workspace pixels were stale or evidence insufficient: $($result.FirstAuthentic), old $($result.OldFrames), new $($result.NewFrames), gap $($result.MaximumVisibleGapMs) ms."
+            }
+        } finally { $sampler.Dispose() }
     }
     function Assert-FreshWorkspace([string]$Stage) {
         $null=Wait-Until {
@@ -1715,6 +1764,11 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"],timeout=2) as db:
     $owned=Get-Process -Id ([ArgusDesktopProbe]::Pid($hidden))
     Ensure-FullyOnscreenResident
     if ((Read-WorkspacePreference) -cne 'missing') { throw 'Legacy default fixture unexpectedly has a workspace setting.' }
+    $startElement=Wait-Until { Find-Name $startupMarker } 'configured startup marker in the real Explorer list' 15
+    $startupBounds=$startElement.Current.BoundingRectangle
+    $startupClient=[ArgusDesktopProbe]::ClientScreenRect($hwnd)
+    $startupReference=Join-Path $shots 'workspace-startup-reference.png'
+    [WorkspaceReopenPixels]::SaveReference($hwnd,$startupReference)
     Open-WorkFolder
     Hide-WorkspaceWindow
     $null=Reopen-Resident $owned.Id
@@ -1735,11 +1789,47 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"],timeout=2) as db:
 
     Set-WorkspacePreference 'false'
     foreach ($pass in 1..2) {
-        Hide-WorkspaceWindow
-        $null=Reopen-Resident $owned.Id
-        Assert-FreshWorkspace "workspace-off-reopen-$pass"
+        Sample-FreshWorkspaceReopen "workspace-off-reopen-$pass" $startupReference $startupClient $startupBounds
         if ($pass -eq 1) { Open-WorkFolder; Open-WorkingSearch }
     }
+
+    # An actual application-owned conflict is safely deterministic and has
+    # no native modal window blocking the main X. The separate ConflictSetup
+    # scope continues checking the installed Windows Shell engine.
+    Open-WorkFolder
+    $null=Wait-Until { Find-Name 'workspace-conflict.txt' } 'actual destination listing contains conflict fixture' 10
+    Click-Client 500 450
+    $sources=[Collections.Specialized.StringCollection]::new();$null=$sources.Add($copyFrom)
+    $data=[Windows.Forms.DataObject]::new();$data.SetFileDropList($sources)
+    $data.SetData('Preferred DropEffect',[IO.MemoryStream]::new([BitConverter]::GetBytes([int]1)))
+    [Windows.Forms.Clipboard]::SetDataObject($data,$true)
+    $seen=@([Windows.Forms.Clipboard]::GetFileDropList())
+    if ($seen.Count -ne 1 -or $seen[0] -ine $copyFrom -or [ArgusDesktopProbe]::GetForegroundWindow() -ne $hwnd) {
+        throw 'Refusing paste outside the exact synthetic fixture and its verified window.'
+    }
+    [ArgusDesktopProbe]::HeldCtrlPaste()
+    $null=Wait-Until { Find-Name 'A file already exists at the destination. How do you want to continue?' } 'actual app-owned conflict question' 20
+    $null=Wait-Until { Find-Name 'Skip' } 'actual app-owned conflict control' 15
+    Capture 'workspace-off-active-conflict-before-X'
+    Hide-WorkspaceWindow
+    $null=Reopen-Resident $owned.Id
+    $null=Wait-Until {
+        @(Explorer-Closes).Count -eq 2 -and (Find-Name 'Skip') -and
+        (Find-Name 'A file already exists at the destination. How do you want to continue?')
+    } 'OFF preserves both working tabs and live decision during actual X/reopen' 15
+    Ensure-Foreground
+    Capture 'workspace-off-active-conflict-after-reopen'
+    Click-Name 'Skip'
+    $null=Wait-Until { -not (Find-Name 'Skip') } 'resolved real application-owned conflict' 12
+    Start-Sleep -Milliseconds 1200
+    if ((Get-FileHash -LiteralPath $copyFrom).Hash -ne $fromHash -or (Get-FileHash -LiteralPath $copyTo).Hash -ne $toHash) {
+        throw 'Synthetic copy source or destination changed despite the verified Skip.'
+    }
+    $telemetry.workspace_reset_proof+= [ordered]@{stage='workspace-off-active-conflict';actualAppOwnedConflict=$true;sameMainAndArgus=$true;workTabsPreserved=$true;decisionPreserved=$true;sourceUnchanged=$true;destinationUnchanged=$true}
+    Write-Telemetry
+    Hide-WorkspaceWindow
+    $null=Reopen-Resident $owned.Id
+    Assert-FreshWorkspace 'workspace-off-after-conflict-resolved'
 
     # An explicit task-manager command still takes its own route after X.
     Hide-WorkspaceWindow
