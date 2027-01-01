@@ -1,0 +1,378 @@
+name: BD Explorer Backspace history and opening frame regression
+
+on:
+  push:
+    branches: [magi/20270101-navigation-border-ci]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  CARGO_BUILD_JOBS: '4'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_RELEASE_LTO: thin
+
+jobs:
+  argus-build:
+    name: Reuse exact verified Argus executable and corresponding source
+    runs-on: windows-2025
+    timeout-minutes: 10
+    outputs:
+      sha256: ${{ steps.argus.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18384901013'
+          path: argus-stage
+          run-id: 53096544425
+          github-token: ${{ github.token }}
+      - name: Verify unchanged Argus executable, corresponding source and modified tree
+        id: argus
+        run: |
+          $manifest = Get-Content -LiteralPath argus-stage/Argus-bundle.json -Raw | ConvertFrom-Json
+          if ($manifest.binary_sha256 -ne '9495514a9b65b47d75745a559a534586778f04a621d057ac6b96060af8831344') { throw 'Exact Argus binary digest mismatch' }
+          if ($manifest.source_sha256 -ne 'd2ca735e17bd2f2e8f6607bcdfb42eecb8c187a48e47f3b723ebef11198a5d42') { throw 'Exact Argus corresponding source digest mismatch' }
+          if ($manifest.modified_tree -ne '77e61b2318299a102eeade58c595d0e0195c38ae') { throw 'Exact modified Argus Git tree mismatch' }
+          . ./installer/verify-argus-staging.ps1
+          $null = Get-VerifiedArgusBundle argus-stage $manifest.binary_sha256
+          "sha256=$($manifest.binary_sha256)" >> $env:GITHUB_OUTPUT
+          Write-Host 'Reused exact Argus artifact 18384901013 from run53096544425; no Argus compile.'
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: BD-Explorer-Argus-Embedded-Bundle
+          path: argus-stage/
+          if-no-files-found: error
+          retention-days: 7
+
+  workspace-tests:
+    name: Windows workspace tests
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - &checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - &toolchain
+        name: Set up Rust 1.99 and build toolchain
+        run: |
+          rustup toolchain install 1.99.0-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          rustup run 1.99.0-x86_64-pc-windows-msvc rustc -Vv
+          if ($LASTEXITCODE) { throw 'Rust toolchain is unavailable' }
+          # Cargo links the checked-in mpv.lib; preserve the native MSVC/SDK search paths.
+          "CARGO_ENCODED_RUSTFLAGS=-Lnative=$env:GITHUB_WORKSPACE" >> $env:GITHUB_ENV
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio C++ toolchain was not found' }
+          $devcmd = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          $command = 'call "{0}" -no_logo -arch=x64 -host_arch=x64 && set' -f $devcmd
+          $vars = & cmd.exe /c $command
+          if ($LASTEXITCODE) { throw 'VsDevCmd failed' }
+          $vars | Where-Object { $_ -match '^(LIB|INCLUDE)=' } | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          if (-not ($vars -match '^LIB=') -or -not ($vars -match '^INCLUDE=')) { throw 'MSVC environment is incomplete' }
+
+      - &pdfium
+        name: Fetch and verify PDFium
+        run: |
+          # Keep DLL versions/hashes synchronized with third_party_licenses/PROVENANCE.md.
+          $runtime = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'mtt-runtime')).FullName
+          $pdfUrl = 'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8230/pdfium-win-x64.tgz'
+          $pdfArchive = Join-Path $runtime 'pdfium.tgz'
+          curl.exe --fail --location --retry 3 --connect-timeout 15 --max-time 180 --output $pdfArchive $pdfUrl
+          if ($LASTEXITCODE) { throw 'PDFium download failed' }
+          if ((Get-FileHash -LiteralPath $pdfArchive).Hash -ne '87e9e231c61305fb571cd18e2fa19f9d95a2f3604bd2214a82153da9bfaebdfa') {
+            throw 'PDFium archive SHA-256 mismatch'
+          }
+          tar.exe -xf $pdfArchive -C $runtime
+          if ($LASTEXITCODE) { throw 'PDFium extraction failed' }
+          $pdfBin = Join-Path $runtime 'bin'
+          if ((Get-FileHash -LiteralPath (Join-Path $pdfBin 'pdfium.dll')).Hash -ne '1E87882FD4E480FC1CED12D6FB5C1B39F0D920F00A228832422CC8BBC128CB8F') {
+            throw 'PDFium DLL SHA-256 mismatch'
+          }
+          "PDFIUM_DYNAMIC_LIB_PATH=$pdfBin" >> $env:GITHUB_ENV
+
+      - name: Fetch and verify libmpv for testing
+        run: |
+          $runtime = Join-Path $env:RUNNER_TEMP 'mtt-runtime'
+          $mpvFile = 'mpv-dev-x86_64-20260419-git-06f4ce7.7z'
+          $mpvArchive = Join-Path $runtime $mpvFile
+          $mpvUrl = "https://downloads.sourceforge.net/project/mpv-player-windows/libmpv/$mpvFile"
+          curl.exe --fail --location --retry 3 --connect-timeout 15 --max-time 180 --output $mpvArchive $mpvUrl
+          if ($LASTEXITCODE) { throw 'libmpv download failed' }
+          $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          & $sevenZip e $mpvArchive "-o$runtime" -y libmpv-2.dll
+          if ($LASTEXITCODE) { throw 'libmpv extraction failed' }
+          $mpvDll = Join-Path $runtime 'libmpv-2.dll'
+          if ((Get-FileHash -LiteralPath $mpvDll).Hash -ne 'AE7B7B6B3ECCC7AEEFF3CBEF30FD175F97B27F1B815F89D0BD0CCA926C8C2D99') {
+            throw 'libmpv DLL SHA-256 mismatch'
+          }
+          "MTT_TEST_MPV_DLL=$mpvDll" >> $env:GITHUB_ENV
+
+      - name: Verify exact vendored pointer cache unit tests
+        run: |
+          $test = Join-Path $env:RUNNER_TEMP 'bd-winit-pointer-test.exe'
+          rustup run 1.99.0-x86_64-pc-windows-msvc rustc --edition=2021 --test vendor/winit/src/platform_impl/windows/pointer_position.rs -o $test
+          if ($LASTEXITCODE) { throw 'Vendored pointer test compile failed' }
+          & $test --nocapture
+          if ($LASTEXITCODE) { throw 'Vendored pointer tests failed' }
+
+      - name: Run workspace tests
+        run: |
+          # The hosted runner's default TEMP may use the RUNNER~1 alias.
+          # Shell APIs return long paths; use a long-path test root on the
+          # profile's normal filesystem so both refer to the same spelling.
+          $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+          $testTemp = (New-Item -ItemType Directory -Path (Join-Path $localAppData 'MTT-CI-Test-Temp') -Force).FullName
+          $env:TEMP = $testTemp
+          $env:TMP = $testTemp
+          $debug = Join-Path $env:GITHUB_WORKSPACE 'target\debug'
+          $deps = (New-Item -ItemType Directory -Path (Join-Path $debug 'deps') -Force).FullName
+          Copy-Item -LiteralPath $env:MTT_TEST_MPV_DLL -Destination $debug
+          Copy-Item -LiteralPath $env:MTT_TEST_MPV_DLL -Destination $deps
+          $env:PATH = "$debug;$env:PATH"
+          ./.github/scripts/cargo-resource-retry.ps1 -Mode test
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Cargo-Test-Resource-Proof
+          path: cargo-resource-proof-test/
+          if-no-files-found: warn
+          retention-days: 7
+
+  release-build:
+    name: Windows release build (test artifact)
+    needs: argus-build
+    env:
+      BD_EXPLORER_EMBEDDED_ARGUS_SHA256: ${{ needs.argus-build.outputs.sha256 }}
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - *checkout
+      - *toolchain
+      - *pdfium
+
+      - name: Build x64 release
+        run: |
+          ./.github/scripts/cargo-resource-retry.ps1 -Mode build
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Cargo-Build-Resource-Proof
+          path: cargo-resource-proof-build/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18385797102'
+          path: verified-brand-raw
+          run-id: 53096544425
+          github-token: ${{ github.token }}
+
+      - name: Verify and retain unchanged branded search-service bytes
+        run: |
+          $service = @(Get-ChildItem -LiteralPath verified-brand-raw -Recurse -Filter 'mtt-search-service.exe' -File)
+          if ($service.Count -ne 1 -or $service[0].Length -ne 4455936 -or (Get-FileHash -LiteralPath $service[0].FullName).Hash -ne '35ec14a363383402a71b5263817135b105a85700b28127a2cf0f371522703f6e') { throw 'Exact prior unchanged branded companion mismatch' }
+          Copy-Item -LiteralPath $service[0].FullName -Destination target/release/mtt-search-service.exe -Force
+          if ((Get-FileHash -LiteralPath target/release/mtt-search-service.exe).Hash -ne '35ec14a363383402a71b5263817135b105a85700b28127a2cf0f371522703f6e') { throw 'Unchanged service staging mismatch' }
+
+      - name: Stage portable build and notices
+        run: |
+          . ./installer/assert-no-upstream-updates.ps1
+          Assert-BdNoUpstreamUpdateClient target/release/mtt-file-manager.exe
+          $package = (New-Item -ItemType Directory -Path 'dist\windows-x64' -Force).FullName
+          Copy-Item -LiteralPath @(
+            'target\release\mtt-file-manager.exe',
+            'target\release\mtt-search-service.exe',
+            'target\release\pdfium.dll',
+            'target\release\mpv_ui',
+            'README.md', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'third_party_licenses'
+          ) -Destination $package -Recurse
+          # libmpv-2.dll is used for CI tests only and is not redistributed in this artifact.
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: BD-Explorer-Windows-x64
+          path: dist/windows-x64/
+          if-no-files-found: error
+          retention-days: 7
+
+
+  local-search-proof:
+    name: Verify actual recursive text search and bounded source preview geometry
+    runs-on: windows-2025
+    needs: release-build
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Windows-x64
+          path: tested-release
+      - name: Search recursive PHP/CP949/UTF16 content and verify inert legacy tags
+        run: |
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/search-smoke-windows.ps1 -Candidate tested-release
+          if ($LASTEXITCODE) { throw 'Actual local search UI test failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Local-Search-UI-Proof
+          path: local-search-ui-captures/
+          if-no-files-found: warn
+          retention-days: 7
+
+  native-shell-proof:
+    name: Verify styled and classic Windows menus, persisted mode, favorites and selected paths
+    runs-on: windows-2025
+    needs: release-build
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Windows-x64
+          path: tested-release
+      - name: Exercise styled and native routes, mode setting and registered Shell commands
+        run: |
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/native-shell-smoke.ps1 -Candidate tested-release -ExpectElevated -ExplorerTransfer
+          if ($LASTEXITCODE) { throw 'Actual Windows Shell menu test failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Native-Shell-Proof
+          path: native-shell-proof/
+          if-no-files-found: warn
+          retention-days: 7
+
+  selection-proof:
+    name: Verify Explorer-style selection and exact clipboard rows from the release
+    runs-on: windows-2025
+    needs: release-build
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Windows-x64
+          path: tested-release
+      - name: Verify actual click, Ctrl, Shift, keyboard and deselection
+        run: |
+          python -m pip install --disable-pip-version-check Pillow
+          if ($LASTEXITCODE) { throw 'Image comparison dependency installation failed' }
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/selection-smoke.ps1 -Candidate tested-release -Theme light -ViewMode list
+          if ($LASTEXITCODE) { throw 'Desktop selection proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Selection-Proof
+          path: selection-proof-light-list/
+          if-no-files-found: warn
+          retention-days: 7
+
+  column-resize-proof:
+    name: Verify real Details column resizing and per-folder persistence
+    runs-on: windows-2025
+    needs: release-build
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Windows-x64
+          path: tested-release
+      - name: Drag actual Details header boundaries, switch folders and restart
+        run: |
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/column-resize-smoke.ps1 -Candidate tested-release
+          if ($LASTEXITCODE) { throw 'Manual column width proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Column-Resize-Proof
+          path: column-resize-proof/
+          if-no-files-found: warn
+          retention-days: 7
+
+
+  backspace-proof:
+    name: Verify actual Explorer Backspace and text focus
+    runs-on: windows-2025
+    needs: release-build
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Windows-x64
+          path: tested-release
+      - name: Verify native keyboard history and text input
+        run: |
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/backspace-navigation-smoke.ps1 -Candidate tested-release
+          if ($LASTEXITCODE) { throw 'Actual Backspace navigation proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Backspace-Navigation-Proof
+          path: backspace-navigation-proof/
+          if-no-files-found: warn
+          retention-days: 7
+
+  border-proof:
+    name: Actual bright desktop, centered motion border and rapid cancellation
+    runs-on: windows-2025
+    needs: release-build
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-Windows-x64
+          path: tested-release
+      - name: Verify native motion pixels, exact geometry, restore and copy
+        run: |
+          python -m pip install --disable-pip-version-check Pillow
+          if ($LASTEXITCODE) { throw 'Image comparison dependency installation failed' }
+          $c = @(Get-ChildItem -LiteralPath tested-release -Recurse -Filter 'mtt-file-manager.exe' -File)
+          if ($c.Count -ne 1) { throw 'Expected exactly one CI-built application' }
+          $sha=(Get-FileHash -LiteralPath $c[0].FullName).Hash
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/border-opening-smoke.ps1 -Candidate $c[0].FullName -ExpectedSha256 $sha -DisposableCi
+          if ($LASTEXITCODE) { throw 'Actual native border opening proof failed' }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Opening-Border-Proof
+          path: border-opening-proof/
+          if-no-files-found: warn
+          retention-days: 7
+
+  proof-static:
+    name: Parse native regression scripts before product desktop proofs
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - name: Validate actual Windows PowerShell syntax
+        shell: powershell
+        run: |
+          foreach ($p in 'tools/windows-ui-check/backspace-navigation-smoke.ps1','tools/windows-ui-check/border-opening-smoke.ps1','tools/windows-ui-check/opening-animation-smoke.ps1') {
+            $t=$null; $e=$null
+            $null=[Management.Automation.Language.Parser]::ParseFile((Join-Path $env:GITHUB_WORKSPACE $p),[ref]$t,[ref]$e)
+            if($e.Count){$e | Write-Error; throw "PowerShell parser failure: $p"}
+          }
+          python -m py_compile tools/windows-ui-check/border-opening-audit.py
+          if ($LASTEXITCODE) { throw 'Python proof parser failure' }
