@@ -10,6 +10,12 @@ mod snapshot_rejection;
 mod verified_clients;
 
 const EXPECTED_CLIENT_BASENAME: &str = "mtt-file-manager.exe";
+const BRANDED_CLIENT_BASENAME: &str = "BDExplorer.exe";
+
+fn expected_client_basename(name: &str) -> bool {
+    name.eq_ignore_ascii_case(BRANDED_CLIENT_BASENAME)
+        || name.eq_ignore_ascii_case(EXPECTED_CLIENT_BASENAME)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ClientIdentityError {
@@ -81,13 +87,24 @@ fn inspect_client_with(
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    if !basename.eq_ignore_ascii_case(EXPECTED_CLIENT_BASENAME) {
+    if !expected_client_basename(basename) {
         return Err(ClientIdentityError::Rejected(
-            "Client image basename is '<redacted>', expected 'mtt-file-manager.exe'".into(),
+            "Client image basename is '<redacted>', expected BDExplorer.exe or legacy mtt-file-manager.exe".into(),
         ));
     }
 
     let service_exe = service_exe().map_err(ClientIdentityError::Unavailable)?;
+    let service_basename = service_exe.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let matching_pair = if basename.eq_ignore_ascii_case(BRANDED_CLIENT_BASENAME) {
+        service_basename.eq_ignore_ascii_case("BDExplorerSearchService.exe")
+    } else {
+        service_basename.eq_ignore_ascii_case("mtt-search-service.exe")
+    };
+    if !matching_pair {
+        return Err(ClientIdentityError::Rejected(
+            "Client and search service executable names do not match an installed or legacy pair".into(),
+        ));
+    }
     let service_dir = service_exe.parent().ok_or_else(|| {
         ClientIdentityError::Unavailable("Service executable has no parent directory".into())
     })?;

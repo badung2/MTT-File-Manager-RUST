@@ -167,6 +167,95 @@ pub(super) fn apply(
     })
 }
 
+/// Repoint only owned registration values; preserve the previous Explorer
+/// settings and ownership backups instead of taking a second snapshot.
+pub(super) fn migrate_installed_executable(
+    reg: &mut impl Registry,
+    legacy: &Path,
+    branded: &Path,
+) -> Result<bool, String> {
+    let mut changed = false;
+    let mut replace = |reg: &mut dyn Registry, key: &str, name: &str, old: &str, new: &str| -> Result<(), String> {
+        if owns(reg.read(key, name)?.as_deref(), old) {
+            reg.write(key, name, new)?;
+            changed = true;
+        }
+        Ok(())
+    };
+    let old_path = legacy.to_string_lossy();
+    let new_path = branded.to_string_lossy();
+    let old_folder = folder_command(legacy);
+    let old_legacy_folder = legacy_folder_command(legacy);
+    let new_folder = folder_command(branded);
+    super::registry_transaction::run(reg, |reg| {
+        for class in CLASSES.into_iter().chain([NETWORK_LOCATION_CLASS]) {
+            let network = class == NETWORK_LOCATION_CLASS;
+            let old = if network { network_location_command(legacy) } else { old_folder.clone() };
+            let new = if network { network_location_command(branded) } else { new_folder.clone() };
+            let matches_old = |value: Option<&str>| owns(value, &old) || (!network && owns(value, &old_legacy_folder));
+            let shell = shell_key(class);
+            let native = format!("{shell}\\open");
+            let native_command = format!("{native}\\command");
+            let state = state_key(class);
+            let owner = reg.read(&state, "OpenOwner")?;
+            let active = reg.read(&native_command, "")?;
+            if matches_old(active.as_deref()) && !matches_old(owner.as_deref()) {
+                return Err("The legacy native Open backup is missing or belongs to another installation.".into());
+            }
+            if let Some(owner) = owner.filter(|owner| matches_old(Some(owner))) {
+                replace(reg, &state, "OpenOwner", &owner, &new)?;
+                if let Some(active) = active.filter(|active| matches_old(Some(active))) {
+                    replace(reg, &native_command, "", &active, &new)?;
+                    replace(reg, &native, "Icon", &old_path, &new_path)?;
+                }
+            }
+            let custom = format!("{shell}\\{VERB}");
+            let custom_command = format!("{custom}\\command");
+            if let Some(active) = reg.read(&custom_command, "")?.filter(|active| matches_old(Some(active))) {
+                replace(reg, &custom_command, "", &active, &new)?;
+                replace(reg, &custom, "Icon", &old_path, &new_path)?;
+            }
+        }
+        for key in LEGACY_KEYS {
+            replace(reg, key, "", &old_folder, &new_folder)?;
+            replace(reg, key, "", &old_legacy_folder, &new_folder)?;
+        }
+        // The old extra menu is removed by the normal ownership-based upgrade.
+        // First migrate its command and exact path marker as a single unit.
+        let old_verb = super::legacy_menu::OLD_VERB;
+        let old_command = super::legacy_menu::OLD_COMMAND;
+        let old_state = super::legacy_menu::OLD_STATE;
+        let active = reg.read(old_command, "")?;
+        let owner = reg.read(old_state, "")?;
+        if owns(active.as_deref(), &old_legacy_folder)
+            && owner.as_deref().is_some_and(|owner| !owns(Some(owner), &old_path))
+        {
+            return Err("The legacy context-menu backup belongs to another installation.".into());
+        }
+        if owns(active.as_deref(), &old_legacy_folder) {
+            let new_legacy_folder = legacy_folder_command(branded);
+            replace(reg, old_command, "", &old_legacy_folder, &new_legacy_folder)?;
+            replace(reg, old_verb, "Icon", &old_path, &new_path)?;
+        }
+        if active.is_none() || owns(active.as_deref(), &old_legacy_folder) {
+            replace(reg, old_state, "", &old_path, &new_path)?;
+        }
+        let old_win_e = win_e_command(legacy);
+        let new_win_e = win_e_command(branded);
+        let win_e_owner = reg.read(win_e::STATE_KEY, "Command")?;
+        let active = reg.read(WIN_E_COMMAND_KEY, "")?;
+        if owns(active.as_deref(), &old_win_e)
+            && win_e_owner.as_deref().is_some_and(|owner| !owns(Some(owner), &old_win_e))
+        {
+            return Err("The legacy Win+E backup belongs to another installation.".into());
+        }
+        replace(reg, win_e::STATE_KEY, "Command", &old_win_e, &new_win_e)?;
+        replace(reg, WIN_E_COMMAND_KEY, "", &old_win_e, &new_win_e)?;
+        Ok(())
+    })?;
+    Ok(changed)
+}
+
 fn apply_action(
     reg: &mut impl Registry,
     action: RegistryAction,

@@ -1540,7 +1540,9 @@ function Reopen-Resident([uint32]$ExpectedChildPid) {
     } 'same hidden main HWND visibly restored' 6
     $ms=$watch.ElapsedMilliseconds
     if (-not $handoff.WaitForExit(6000) -or $handoff.ExitCode -ne 0) { throw 'Manual reopen did not hand off and exit.' }
-    $matches=@(Get-CimInstance Win32_Process -Filter "Name='mtt-file-manager.exe'" | Where-Object { $_.ExecutablePath -eq $Candidate })
+    $name=[IO.Path]::GetFileName($Candidate)
+    if($name -notin @('BDExplorer.exe','mtt-file-manager.exe')){throw 'Unexpected proof executable name.'}
+    $matches=@(Get-CimInstance Win32_Process -Filter "Name='$name'" | Where-Object { $_.ExecutablePath -eq $Candidate })
     if ($matches.Count -ne 1 -or $matches[0].ProcessId -ne $app.Id) { throw 'Resident reopen created a duplicate installed instance.' }
     if ($ExpectedChildPid -ne [ArgusDesktopProbe]::Pid([ArgusDesktopProbe]::EmbeddedArgus($hwnd))) { throw 'Resident reopen replaced the prepared Argus process.' }
     $ms

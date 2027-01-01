@@ -20,8 +20,8 @@ $name=$prefix+$sid
 $marker='BD Explorer resident login (E3A9F1B2-7C4D-4E5F-8A1B-2C3D4E5F6A7B)'
 $foreignMarker='Disposable foreign task (resident proof only)'
 $foreignName=$prefix+'ForeignProof-'+[guid]::NewGuid().ToString('N')
-$install=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'MTT File Manager'
-$exe=Join-Path $install 'mtt-file-manager.exe'
+$install=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'BD Explorer'
+$exe=Join-Path $install 'BDExplorer.exe'
 $installer=(Resolve-Path -LiteralPath $Installer).Path
 $releaseExe=Join-Path (Resolve-Path -LiteralPath $ReleaseDirectory).Path 'mtt-file-manager.exe'
 $state=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MTT-File-Manager\state\app_state.db'
@@ -104,7 +104,14 @@ function Run-Setup([string]$Path,[string]$Phase,[bool]$ExpectSuccess=$true) {
 function Invoke-ExactHelper([ValidateSet('Enable','Disable','Uninstall')][string]$Mode,[string]$Phase,[bool]$ExpectSuccess) {
     $scriptPath=Join-Path (Split-Path -Parent $PSScriptRoot) 'resident_startup.ps1'
     $script=[IO.File]::ReadAllText($scriptPath).Replace("`r`n","`n")
-    $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+    # Mirror the production compressed, static embedded helper. No executable
+    # or script path is substituted into the fixed decoder bootstrap.
+    $memory=[IO.MemoryStream]::new()
+    $gzip=[IO.Compression.GZipStream]::new($memory,[IO.Compression.CompressionLevel]::Optimal,$true)
+    try { $bytes=[Text.Encoding]::UTF8.GetBytes($script);$gzip.Write($bytes,0,$bytes.Length) } finally { $gzip.Dispose() }
+    $payload=[Convert]::ToBase64String($memory.ToArray());$memory.Dispose()
+    $bootstrap='$m=[IO.MemoryStream]::new([Convert]::FromBase64String('''+$payload+'''));$g=[IO.Compression.GZipStream]::new($m,[IO.Compression.CompressionMode]::Decompress);$r=[IO.StreamReader]::new($g,[Text.Encoding]::UTF8);try { & ([ScriptBlock]::Create($r.ReadToEnd())) } finally { $r.Dispose() }'
+    $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($bootstrap))
     if ($encoded.Length -gt 30000) { throw 'Exact helper exceeds the production argv bound.' }
     $system=[Environment]::SystemDirectory
     $psDir=Join-Path $system 'WindowsPowerShell\v1.0'

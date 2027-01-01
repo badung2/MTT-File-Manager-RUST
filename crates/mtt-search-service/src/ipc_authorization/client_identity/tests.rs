@@ -50,6 +50,60 @@ fn trusted_sibling_remains_accepted_without_retry() {
 }
 
 #[test]
+fn branded_client_is_accepted_only_for_its_sibling_service_pair() {
+    let images = images();
+    let branded = images.root.path().join("BDExplorer.exe");
+    let service = images.root.path().join("BDExplorerSearchService.exe");
+    assert_eq!(
+        inspect_client_with(
+            || Ok(branded.to_str().unwrap().to_owned()),
+            || panic!("successful inspection must not retry"),
+            || Ok(service.clone()),
+            no_directory_retry,
+            no_snapshot,
+        ),
+        Ok(())
+    );
+    assert!(matches!(
+        inspect_client_with(
+            || Ok(branded.to_str().unwrap().to_owned()),
+            || panic!("a mismatched pair must not retry"),
+            || Ok(images.service.clone()),
+            no_directory_retry,
+            no_snapshot,
+        ),
+        Err(ClientIdentityError::Rejected(_))
+    ));
+    assert!(matches!(
+        inspect_client_with(
+            || Ok(images.client.clone()),
+            || panic!("a mismatched pair must not retry"),
+            || Ok(service.clone()),
+            no_directory_retry,
+            no_snapshot,
+        ),
+        Err(ClientIdentityError::Rejected(_))
+    ));
+    let foreign_dir = images.root.path().join("other");
+    std::fs::create_dir(&foreign_dir).unwrap();
+    let foreign = foreign_dir.join("bDeXpLoReR.ExE");
+    assert!(matches!(
+        inspect_client_with(
+            || Ok(foreign.to_str().unwrap().to_owned()),
+            || panic!("a directory mismatch must not retry"),
+            || Ok(service.clone()),
+            no_directory_retry,
+            no_snapshot,
+        ),
+        Err(ClientIdentityError::Rejected(_))
+    ));
+    for name in ["BD Explorer.exe", "BDExplorer.exe.old", "BDExplorerSearchService.exe"] {
+        assert!(!super::expected_client_basename(name));
+    }
+    assert!(super::expected_client_basename("bDeXpLoReR.ExE"));
+}
+
+#[test]
 fn trusted_sibling_remains_case_insensitive() {
     let images = images();
     assert_eq!(

@@ -58,7 +58,9 @@ fn main() {
             res.set_icon(icon_path.to_str().unwrap());
             res.set("FileDescription", "BD Explorer");
             res.set("ProductName", "BD Explorer");
-            res.set("CompanyName", "MTT");
+            res.set("CompanyName", "BD Explorer");
+            res.set("OriginalFilename", "BDExplorer.exe");
+            res.set("InternalName", "BDExplorer");
 
             // Embed application manifest for Per-Monitor V2 DPI awareness
             // and Windows 10/11 compatibility.  Without this, the DWM applies

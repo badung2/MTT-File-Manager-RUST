@@ -1,7 +1,7 @@
 use super::{owns, win_e_command, Registry, WIN_E_COMMAND_KEY};
 use std::path::Path;
 
-const STATE_KEY: &str = "Software\\MTT-File-Manager\\ShellIntegration\\WinE";
+pub(super) const STATE_KEY: &str = "Software\\MTT-File-Manager\\ShellIntegration\\WinE";
 
 pub(super) fn enable(reg: &mut impl Registry, executable: &Path) -> Result<(), String> {
     let command = win_e_command(executable);

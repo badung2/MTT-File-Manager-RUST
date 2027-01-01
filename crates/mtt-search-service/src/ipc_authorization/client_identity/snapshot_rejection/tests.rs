@@ -24,6 +24,14 @@ fn complete_names_supply_negative_evidence_only() {
         classify_basename(&encoded("MTT-FILE-MANAGER.EXE")),
         Ok(BasenameEvidence::MatchesExpected)
     );
+    assert_eq!(
+        classify_basename(&encoded("bDeXpLoReR.ExE")),
+        Ok(BasenameEvidence::MatchesExpected)
+    );
+    assert_eq!(
+        classify_basename(&encoded("BDExplorerSearchService.exe")),
+        Ok(BasenameEvidence::Foreign)
+    );
     assert!(matches!(
         after_image_failure("image unavailable".into(), Ok(BasenameEvidence::Foreign)),
         ClientIdentityError::Rejected(_)

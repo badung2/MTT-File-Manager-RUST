@@ -111,7 +111,10 @@ fn main() -> ExitCode {
             path.file_name()
                 .map(|name| name.to_string_lossy().into_owned())
         })
-        .is_none_or(|name| name.eq_ignore_ascii_case("mtt-file-manager.exe"));
+        .is_none_or(|name| {
+            name.eq_ignore_ascii_case("mtt-file-manager.exe")
+                || name.eq_ignore_ascii_case("BDExplorer.exe")
+        });
     if renamed {
         eprintln!("Refusing to probe without a distinct diagnostic executable identity.");
         return ExitCode::from(2);

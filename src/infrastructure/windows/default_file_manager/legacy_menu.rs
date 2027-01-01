@@ -6,9 +6,9 @@ use super::registration::{
 };
 use std::path::Path;
 
-const OLD_VERB: &str = "Software\\Classes\\Directory\\shell\\MTT.FileManager.OpenInMTT";
-const OLD_COMMAND: &str = "Software\\Classes\\Directory\\shell\\MTT.FileManager.OpenInMTT\\command";
-const OLD_STATE: &str = "Software\\MTT-File-Manager\\ShellIntegration\\ContextMenu";
+pub(super) const OLD_VERB: &str = "Software\\Classes\\Directory\\shell\\MTT.FileManager.OpenInMTT";
+pub(super) const OLD_COMMAND: &str = "Software\\Classes\\Directory\\shell\\MTT.FileManager.OpenInMTT\\command";
+pub(super) const OLD_STATE: &str = "Software\\MTT-File-Manager\\ShellIntegration\\ContextMenu";
 
 pub(super) fn has_owned_entries(reg: &impl Registry, executable: &Path) -> bool {
     CLASSES

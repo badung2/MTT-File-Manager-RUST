@@ -117,9 +117,11 @@ mod tests {
     }
 
     #[test]
-    fn installer_support_and_publisher_links_use_the_release_repository() {
+    fn installer_support_and_publisher_links_use_the_bd_explorer_fork() {
         let setup = include_str!("../../../installer/setup.iss");
-        let website = RELEASE_PREFIX.strip_suffix("/releases/tag/").unwrap();
+        // The legacy updater parser refers to the upstream project, but BD Explorer's
+        // installer support and publisher links belong to this fork.
+        let website = "https://github.com/badung2/MTT-File-Manager-RUST";
         let defined = setup
             .lines()
             .find(|line| line.starts_with("#define MyAppURL "))

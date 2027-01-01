@@ -14,6 +14,18 @@ $null = New-Item -ItemType Directory -Force -Path $work
 $elapsed = [Diagnostics.Stopwatch]::StartNew()
 python (Join-Path $PSScriptRoot 'prepare_payload.py') $source $work
 if ($LASTEXITCODE -ne 0) { throw "XZ payload creation failed ($LASTEXITCODE)" }
+# The branded archive entries must be the exact Rust release binaries.
+$manifestRows = @(Get-Content -LiteralPath (Join-Path $work 'payload.manifest') | Select-Object -Skip 2)
+$publicNames = @{'mtt-file-manager.exe'='BDExplorer.exe'; 'mtt-search-service.exe'='BDExplorerSearchService.exe'}
+foreach ($rawName in $publicNames.Keys) {
+    $entry = @($manifestRows | Where-Object { $_.Split([char]9)[2] -ceq $publicNames[$rawName] })
+    $raw = Get-Item -LiteralPath (Join-Path $source $rawName)
+    if ($entry.Count -ne 1) { throw "Missing or duplicate branded executable: $($publicNames[$rawName])" }
+    $digest,$size,$name = $entry[0].Split([char]9)
+    if ((Get-FileHash -LiteralPath $raw.FullName).Hash -ne $digest -or $raw.Length -ne [long]$size) {
+        throw "Branded portable payload differs from raw release: $name"
+    }
+}
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) { throw '.NET Framework 4.x compiler unavailable' }
 $exe = Join-Path $out 'BD-Explorer-Portable-x64.exe'

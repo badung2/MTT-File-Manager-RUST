@@ -421,9 +421,9 @@ fn verify_server_process(pipe: HANDLE) -> Result<(), String> {
             let current_session = current_process_session_id()?;
             if server_session == current_session {
                 let basename = process_basename_from_snapshot(server_pid)?;
-                if basename != "mtt-search-service.exe" {
+                if !expected_service_for_current_client(&basename) {
                     return Err(format!(
-                        "Inaccessible same-session pipe server image is '{}', expected 'mtt-search-service.exe'",
+                        "Inaccessible same-session pipe server image is '{}', expected 'BDExplorerSearchService.exe' or legacy 'mtt-search-service.exe'",
                         basename
                     ));
                 }
@@ -479,9 +479,9 @@ fn verify_server_process(pipe: HANDLE) -> Result<(), String> {
         .and_then(|n| n.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    if basename != "mtt-search-service.exe" {
+    if !expected_service_for_current_client(&basename) {
         return Err(format!(
-            "Server image basename is '{}', expected 'mtt-search-service.exe'",
+            "Server image basename is '{}', expected 'BDExplorerSearchService.exe' or legacy 'mtt-search-service.exe'",
             basename
         ));
     }
@@ -506,6 +506,31 @@ fn verify_server_process(pipe: HANDLE) -> Result<(), String> {
     }
 
     Err("Server token SID is neither LocalSystem nor the current user".into())
+}
+
+fn expected_service_pair(client: &str, service: &str) -> bool {
+    (client.eq_ignore_ascii_case("BDExplorer.exe")
+        && service.eq_ignore_ascii_case("BDExplorerSearchService.exe"))
+        || (client.eq_ignore_ascii_case("mtt-file-manager.exe")
+            && service.eq_ignore_ascii_case("mtt-search-service.exe"))
+}
+
+fn expected_service_for_current_client(service: &str) -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.file_name().and_then(|name| name.to_str()).map(str::to_owned))
+        .is_some_and(|client| expected_service_pair(&client, service))
+}
+
+#[cfg(test)]
+#[test]
+fn search_service_name_allows_only_matching_branded_or_legacy_pair() {
+    assert!(expected_service_pair("BDExplorer.exe", "BDExplorerSearchService.exe"));
+    assert!(expected_service_pair("bdexplorer.EXE", "bdexplorersearchservice.EXE"));
+    assert!(expected_service_pair("mtt-file-manager.exe", "mtt-search-service.exe"));
+    assert!(!expected_service_pair("BDExplorer.exe", "mtt-search-service.exe"));
+    assert!(!expected_service_pair("mtt-file-manager.exe", "BDExplorerSearchService.exe"));
+    assert!(!expected_service_pair("BDExplorer.exe", "BDExplorerSearchService.exe.old"));
 }
 
 fn process_basename_from_snapshot(pid: u32) -> Result<String, String> {

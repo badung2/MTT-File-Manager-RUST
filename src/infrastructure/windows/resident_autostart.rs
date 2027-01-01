@@ -6,6 +6,7 @@
 use base64::Engine;
 use rusqlite::OptionalExtension;
 use std::ffi::OsString;
+use std::io::Write;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
@@ -63,7 +64,7 @@ pub(crate) fn release_initial_visibility(hwnd: HWND) {
     }
 }
 
-fn installed_executable() -> Option<PathBuf> {
+fn installed_program_files() -> Option<PathBuf> {
     let raw =
         unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None).ok()? };
     if raw.0.is_null() {
@@ -78,22 +79,33 @@ fn installed_executable() -> Option<PathBuf> {
         CoTaskMemFree(Some(raw.0.cast()));
         value
     };
-    Some(program_files.join("MTT File Manager").join("mtt-file-manager.exe"))
+    Some(program_files)
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
+fn installed_executables(program_files: &Path) -> [PathBuf; 2] {
+    [
+        program_files.join("BD Explorer").join("BDExplorer.exe"),
+        program_files.join("MTT File Manager").join("mtt-file-manager.exe"),
+    ]
+}
+
+fn matching_installed_executable(program_files: &Path, current: &Path) -> Option<PathBuf> {
+    installed_executables(program_files)
+        .into_iter()
+        .find(|expected| same_path(expected, current))
+}
+
 fn exact_install() -> Option<PathBuf> {
     // Written only after the installer has validated its protected directory.
     super::installer_language::read_installer_installation_generation()
         .filter(|value| !value.trim().is_empty())?;
-    let expected = installed_executable()?;
+    let program_files = installed_program_files()?;
     let current = std::env::current_exe().ok()?;
-    if !same_path(&expected, &current) {
-        return None;
-    }
+    let expected = matching_installed_executable(&program_files, &current)?;
     let actual = current.canonicalize().ok()?;
     if !same_path(&actual, &expected.canonicalize().ok()?) {
         return None;
@@ -118,6 +130,44 @@ pub fn is_protected_install() -> bool {
     exact_install().is_some()
 }
 
+/// Only the new protected install can migrate its exact prior installed path.
+/// Portable copies and arbitrary renamed executable paths receive no authority.
+pub(crate) fn branded_install_migration_pair() -> Option<(PathBuf, PathBuf)> {
+    let [branded, legacy] = installed_executables(&installed_program_files()?);
+    if !same_path(&exact_install()?, &branded) {
+        return None;
+    }
+    Some((legacy, branded))
+}
+
+fn encoded_embedded_command() -> Result<String, String> {
+    // Keep a fixed compiled-in script, not a file from the filesystem or user
+    // environment. Compress its static contents to stay under Win32 argv's
+    // length limit as the exact legacy task migration checks grow.
+    let script = SCRIPT.replace("\r\n", "\n");
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(script.as_bytes()).map_err(|error| error.to_string())?;
+    let compressed = base64::engine::general_purpose::STANDARD.encode(
+        encoder.finish().map_err(|error| error.to_string())?,
+    );
+    let bootstrap = format!(
+        concat!(
+            "$m=[IO.MemoryStream]::new([Convert]::FromBase64String('{compressed}'));",
+            "$g=[IO.Compression.GZipStream]::new($m,[IO.Compression.CompressionMode]::Decompress);",
+            "$r=[IO.StreamReader]::new($g,[Text.Encoding]::UTF8);",
+            "try {{ & ([ScriptBlock]::Create($r.ReadToEnd())) }} finally {{ $r.Dispose() }}"
+        ),
+        compressed = compressed
+    );
+    let encoded = base64::engine::general_purpose::STANDARD.encode(
+        bootstrap.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>(),
+    );
+    if encoded.len() > 30_000 {
+        return Err("Resident startup helper exceeds the safe process argument limit.".into());
+    }
+    Ok(encoded)
+}
+
 fn run(mode: &'static str) -> Result<(), String> {
     let executable = exact_install()
         .ok_or_else(|| "Resident login startup is available only for the installed BD Explorer.".to_string())?;
@@ -125,15 +175,7 @@ fn run(mode: &'static str) -> Result<(), String> {
     let system = super::command_prompt::system_directory().map_err(|error| error.to_string())?;
     let powershell_dir = system.join("WindowsPowerShell").join("v1.0");
     let powershell = powershell_dir.join("powershell.exe");
-    // Git on Windows may check the script out with CRLF endings. Normalize
-    // them so the same verified helper remains inside the argv limit.
-    let script = SCRIPT.replace("\r\n", "\n");
-    let encoded = base64::engine::general_purpose::STANDARD.encode(
-        script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>(),
-    );
-    if encoded.len() > 30_000 {
-        return Err("Resident startup helper exceeds the safe process argument limit.".into());
-    }
+    let encoded = encoded_embedded_command()?;
     let mut process = Command::new(powershell)
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
         .env("BD_EXPLORER_RESIDENT_MODE", mode)
@@ -234,6 +276,41 @@ pub fn remove_installed_tasks() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_installed_paths_only_accept_canonical_name_pairs() {
+        let root = Path::new(r"C:\Program Files");
+        for candidate in [
+            r"C:\Program Files\BD Explorer\BDExplorer.exe",
+            r"c:\program files\MTT File Manager\MTT-FILE-MANAGER.EXE",
+        ] {
+            assert!(matching_installed_executable(root, Path::new(candidate)).is_some());
+        }
+        for candidate in [
+            r"C:\Program Files\BD Explorer\mtt-file-manager.exe",
+            r"C:\Program Files\MTT File Manager\BDExplorer.exe",
+            r"C:\Program Files\BD Explorer\nested\BDExplorer.exe",
+            r"C:\Program Files Malicious\BD Explorer\BDExplorer.exe",
+            r"C:\Users\Admin\BDExplorer.exe",
+        ] {
+            assert!(matching_installed_executable(root, Path::new(candidate)).is_none());
+        }
+    }
+
+    #[test]
+    fn compressed_task_helper_round_trips_exact_compiled_script_and_fits_argv() {
+        use std::io::Read;
+        let encoded = encoded_embedded_command().unwrap();
+        assert!(encoded.len() < 30_000);
+        let command = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+        let units: Vec<_> = command.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        let command = String::from_utf16(&units).unwrap();
+        let payload = command.split("'").nth(1).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(payload).unwrap();
+        let mut script = String::new();
+        flate2::read::GzDecoder::new(bytes.as_slice()).read_to_string(&mut script).unwrap();
+        assert_eq!(script, SCRIPT.replace("\r\n", "\n"));
+    }
 
     #[test]
     fn resident_startup_defaults_on_preserves_off_and_fails_closed_on_corrupt_profile() {

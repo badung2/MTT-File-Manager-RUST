@@ -451,13 +451,15 @@ public sealed class OpenAnimationCapture {
     DateTime markUtc;
     volatile bool marked;
     int excludedPid=-1, launcherPid;
+    string launcherPath;
     double launcherObservedMs=-1,launcherCreatedMs=-1;
-    public void ObserveLauncher(int excludedPid){this.excludedPid=excludedPid;}
+    public void ObserveLauncher(int excludedPid,string exactPath){this.launcherPath=exactPath;this.excludedPid=excludedPid;}
     private void TryObserveLauncher(double t){
         if(!marked||excludedPid<0||launcherPid!=0)return;
-        foreach(var p in Process.GetProcessesByName("mtt-file-manager"))using(p){
+        foreach(var p in Process.GetProcessesByName(System.IO.Path.GetFileNameWithoutExtension(launcherPath)))using(p){
             if(p.Id==excludedPid)continue;
             try{
+                if(!String.Equals(p.MainModule.FileName,launcherPath,StringComparison.OrdinalIgnoreCase))continue;
                 double created=(p.StartTime.ToUniversalTime()-markUtc).TotalMilliseconds;
                 // Exclude stale unrelated same-image helpers, and process IDs
                 // that ended before this physical shortcut invocation.
@@ -748,7 +750,9 @@ $null=[OpenAnimationCapture]::SetThreadDpiAwarenessContext([IntPtr](-4))
 if(-not [OpenAnimationCapture]::DwmEnabled()){throw 'DWM composition unavailable; native control cannot be tested.'}
 $desktop=[Windows.Forms.Screen]::PrimaryScreen.Bounds
 $out=New-Item -ItemType Directory -Path (Join-Path $env:GITHUB_WORKSPACE 'opening-animation-proof') -Force
-$apps=@(Get-ChildItem -LiteralPath $Candidate -Recurse -Filter mtt-file-manager.exe -File)
+$apps=@(if(Test-Path -LiteralPath $Candidate -PathType Leaf){Get-Item -LiteralPath $Candidate}
+    else{Get-ChildItem -LiteralPath $Candidate -Recurse -File})
+$apps=@($apps | Where-Object {$_.Name -in @('BDExplorer.exe','mtt-file-manager.exe')})
 if($apps.Count -ne 1){throw 'Expected exact candidate binary.'}
 $exe=$apps[0].FullName
 $hash=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
@@ -911,13 +915,13 @@ function Start-ResidentReentry([string]$stage,[switch]$PhysicalShortcut){
         $row=$root.FindFirst([Windows.Automation.TreeScope]::Descendants,$cond)
         if(-not $row -or $row.Current.IsOffscreen -or $row.Current.BoundingRectangle.IsEmpty){throw 'Verified installed shortcut row inaccessible in native Explorer.'}
         $r=$row.Current.BoundingRectangle
-        $capture.ObserveLauncher($app.Id)
+        $capture.ObserveLauncher($app.Id,$exe)
         $watch=[Diagnostics.Stopwatch]::StartNew()
         [OpenAnimationCapture]::DoubleClickShortcut($explorer,[int]($r.Left+[math]::Min(50,$r.Width/2)),[int]($r.Top+$r.Height/2),$capture)
         $results.Shortcut.PhysicalClick=$true
         $callMs=-1 # Mark time is first physical mouse-down; not PS dispatch time.
     }else{
-        $capture.ObserveLauncher($app.Id)
+        $capture.ObserveLauncher($app.Id,$exe)
         $capture.Mark();$watch=[Diagnostics.Stopwatch]::StartNew()
         $launcher=Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) -PassThru
         $callMs=$watch.Elapsed.TotalMilliseconds
@@ -944,7 +948,7 @@ function Start-ResidentReentry([string]$stage,[switch]$PhysicalShortcut){
 function Rapid-ResidentCycle {
     $stage='bd-rapid-open-close-on'
     $null=Wait-Background $stage
-    New-Capture $stage;$capture.ObserveLauncher($app.Id);$capture.ObserveRoot($app.Id,$appWindow)
+    New-Capture $stage;$capture.ObserveLauncher($app.Id,$exe);$capture.ObserveRoot($app.Id,$appWindow)
     $capture.Mark();$watch=[Diagnostics.Stopwatch]::StartNew()
     $launcher=Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) -PassThru
     $callMs=$watch.Elapsed.TotalMilliseconds
@@ -1148,7 +1152,7 @@ function Rapid-CadenceAcceptance {
                 Write-Host "Cadence begin $stage"
                 if(-not [OpenAnimationCapture]::ClientStripsUncovered($appWindow,$work.Left,$work.Top,$work.Right,$work.Bottom)){throw "Actual client edge strip covered before $stage"}
                 $script:capture=[OpenAnimationCapture]::new($out.FullName,$stage,$desktop.Left,$desktop.Top,$desktop.Width,$desktop.Height,$background)
-                $capture.ObserveRoot($app.Id,$appWindow);$capture.ObserveLauncher($app.Id)
+                $capture.ObserveRoot($app.Id,$appWindow);$capture.ObserveLauncher($app.Id,$exe)
                 Start-Sleep -Milliseconds 70 # warm capture before physical X
                 [OpenAnimationCapture]::QuickClickCaptionX($appWindow)
                 if(-not [OpenAnimationCapture]::WaitRawHiddenHeld($appWindow,[uint32]$app.Id)){throw "Physical X did not hide/hold exact resident root: $stage"}

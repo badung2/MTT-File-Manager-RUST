@@ -7,13 +7,16 @@
 ; ==========================================================================
 
 #define MyAppName      "BD Explorer"
-#define MyInstallDirectory "MTT File Manager"
+#define MyInstallDirectory "BD Explorer"
+#define LegacyInstallDirectory "MTT File Manager"
 #define MyAppVersion   "0.2.18"
-#define MyAppPublisher "MTT"
-#define MyAppExeName   "mtt-file-manager.exe"
-#define MySearchSvc    "mtt-search-service.exe"
+#define MyAppPublisher "BD Explorer"
+#define MyAppExeName   "BDExplorer.exe"
+#define MySearchSvc    "BDExplorerSearchService.exe"
+#define RawAppExeName  "mtt-file-manager.exe"
+#define RawSearchSvc   "mtt-search-service.exe"
 #define MySearchName   "MTTFileManagerSearch"
-#define MyAppURL       "https://github.com/MTTamurex/MTT-File-Manager-RUST"
+#define MyAppURL       "https://github.com/badung2/MTT-File-Manager-RUST"
 
 ; Source root is the repository root (one level above this .iss file)
 #define SrcRoot        ".."
@@ -28,8 +31,8 @@
 #else
   #define InstallerSuffix ""
 #endif
-#define MyAppExeHash   GetSHA256OfFile(AddBackslash(BuildOutputDir) + MyAppExeName)
-#define MySearchSvcHash GetSHA256OfFile(AddBackslash(BuildOutputDir) + MySearchSvc)
+#define MyAppExeHash   GetSHA256OfFile(AddBackslash(BuildOutputDir) + RawAppExeName)
+#define MySearchSvcHash GetSHA256OfFile(AddBackslash(BuildOutputDir) + RawSearchSvc)
 #define ServiceGuardHash GetSHA256OfFile(AddBackslash(SourcePath) + "search_service_guard.ps1")
 
 [Setup]
@@ -39,12 +42,14 @@ AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
-; The protected installation path and product ID are deliberately retained
-; so a branding-only upgrade preserves all prior configuration and cache.
+; AppId and settings/cache identifiers stay unchanged; the one protected old
+; path is migrated before its exact owned files are removed.
 DefaultDirName={autopf}\{#MyInstallDirectory}
+UsePreviousAppDir=no
 DefaultGroupName={#MyAppName}
 UsePreviousGroup=no
 UninstallDisplayName={#MyAppName}
+VersionInfoCompany={#MyAppPublisher}
 VersionInfoProductName={#MyAppName}
 VersionInfoDescription={#MyAppName} Setup
 AllowNoIcons=yes
@@ -66,7 +71,7 @@ MinVersion=10.0
 DisableProgramGroupPage=yes
 DisableDirPage=yes
 ; The dedicated protected-service guard handles this exact service before copying.
-CloseApplicationsFilterExcludes={#MySearchSvc}
+CloseApplicationsFilterExcludes={#MySearchSvc},{#RawSearchSvc}
 
 [Languages]
 Name: "english";    MessagesFile: "compiler:Default.isl"
@@ -89,7 +94,7 @@ Type: files; Name: "{app}\unregister_sparse_package.ps1"
 
 [Files]
 ; Main executable
-Source: "{#BuildOutputDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildOutputDir}\{#RawAppExeName}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
 
 ; The pinned upstream application is a separate executable and license aggregate.
 Source: "{#ArgusBundleDir}\Argus.exe"; DestDir: "{app}\argus"; Flags: ignoreversion
@@ -116,7 +121,7 @@ Source: "{#SrcRoot}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildOutputDir}\pdfium.dll"; DestDir: "{app}"; Flags: ignoreversion
 
 ; Search service
-Source: "{#BuildOutputDir}\{#MySearchSvc}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildOutputDir}\{#RawSearchSvc}"; DestDir: "{app}"; DestName: "{#MySearchSvc}"; Flags: ignoreversion
 
 ; Restore the current folder integration and clean up legacy context-menu entries.
 Source: "{#SrcRoot}\installer\cleanup_context_menu.ps1"; DestDir: "{app}"; Flags: ignoreversion
@@ -252,7 +257,7 @@ begin
   if not ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + GuardPath +
     '" -Phase ' + Phase + ' -InstallDirectory "' + ExpandConstant('{app}') +
-    '" -ExpectedServiceSha256 {#MySearchSvcHash}',
+    '" -ExpectedServiceSha256 {#MySearchSvcHash} -ExpectedAppSha256 {#MyAppExeHash}',
     ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, ResultCode, nil) then
     RaiseException(CustomMessage('SearchServiceGuardError'));
   Result := ResultCode;
@@ -278,9 +283,8 @@ begin
     Result := CustomMessage('SecureInstallDirectoryError');
     Exit;
   end;
-  if not FileExists(ExpandConstant('{app}\{#MyAppExeName}')) then
-    Exit;
-
+  // The previous installation may instead use the exact legacy directory.
+  // The guard verifies ownership before touching either executable or service.
   try
     ExitCode := SearchServiceGuardResult('CloseResident', False);
     if (ExitCode = 42) and not WizardSilent then
@@ -320,36 +324,137 @@ begin
     Log('Resident login maintenance failed, flag=' + Flag + ', exit=' + IntToStr(ResultCode));
 end;
 
-// Clean up only an old installer shortcut that resolves to this product.
-// Do not remove a same-named user-created shortcut to a different executable.
-procedure RemoveOwnedLegacyShortcut(ShortcutPath: String);
+function LegacyMigrationPending: Boolean;
+var
+  Marker: String;
+begin
+  Result := RegQueryStringValue(HKLM, 'SOFTWARE\MTT-File-Manager',
+    'LegacyMigrationUninstaller', Marker) and (Marker <> '');
+end;
+
+function LegacyAppPath: String;
+begin
+  Result := ExpandConstant('{autopf}\{#LegacyInstallDirectory}\{#RawAppExeName}');
+end;
+
+function RepointOwnedLegacyShortcut(ShortcutPath: String): Boolean;
+var
+  Shell, Shortcut: Variant;
+  OldTarget, OldDir, Icon, ExpectedIcon, Args, Description: String;
+begin
+  Result := True;
+  if not FileExists(ShortcutPath) then
+    Exit;
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Shortcut := Shell.CreateShortcut(ShortcutPath);
+    OldTarget := Shortcut.TargetPath;
+    if CompareText(OldTarget, LegacyAppPath) <> 0 then
+      Exit;
+    OldDir := Shortcut.WorkingDirectory;
+    Args := Shortcut.Arguments;
+    Description := Shortcut.Description;
+    Icon := Shortcut.IconLocation;
+    ExpectedIcon := Icon;
+    if (CompareText(Copy(Icon, 1, Length(OldTarget)), OldTarget) = 0) and
+      ((Length(Icon) = Length(OldTarget)) or
+       (Copy(Icon, Length(OldTarget) + 1, 1) = ',')) then
+    begin
+      ExpectedIcon := ExpandConstant('{app}\{#MyAppExeName}') +
+        Copy(Icon, Length(OldTarget) + 1, Length(Icon));
+      Shortcut.IconLocation := ExpectedIcon;
+    end;
+    Shortcut.TargetPath := ExpandConstant('{app}\{#MyAppExeName}');
+    if CompareText(OldDir, ExpandConstant('{autopf}\{#LegacyInstallDirectory}')) = 0 then
+    begin
+      OldDir := ExpandConstant('{app}');
+      Shortcut.WorkingDirectory := OldDir;
+    end;
+    Shortcut.Save;
+    Shortcut := Shell.CreateShortcut(ShortcutPath);
+    Result := (CompareText(Shortcut.TargetPath, ExpandConstant('{app}\{#MyAppExeName}')) = 0) and
+      (CompareText(Shortcut.WorkingDirectory, OldDir) = 0) and
+      (Shortcut.Arguments = Args) and (Shortcut.Description = Description) and
+      (CompareText(Shortcut.IconLocation, ExpectedIcon) = 0);
+    if not Result then
+      Log('Legacy shortcut target/metadata verification failed: ' + ShortcutPath)
+    else
+      Log('Repointed exact legacy BD Explorer shortcut: ' + ShortcutPath);
+  except
+    Result := False;
+    Log('Cannot safely repoint legacy shortcut; preserving old product files: ' + ShortcutPath);
+  end;
+end;
+
+// Only known installer-owned legacy labels are removed. A taskbar pin's
+// filename is never renamed: repoint its actual shortcut without editing Taskband.
+function RemoveOwnedLegacyShortcut(ShortcutPath: String): Boolean;
 var
   Shell, Shortcut: Variant;
   TargetPath: String;
 begin
+  Result := True;
   if not FileExists(ShortcutPath) then
     Exit;
   try
     Shell := CreateOleObject('WScript.Shell');
     Shortcut := Shell.CreateShortcut(ShortcutPath);
     TargetPath := Shortcut.TargetPath;
-    if CompareText(TargetPath, ExpandConstant('{app}\{#MyAppExeName}')) = 0 then
+    if (CompareText(TargetPath, LegacyAppPath) = 0) or
+      (CompareText(TargetPath, ExpandConstant('{app}\{#MyAppExeName}')) = 0) then
     begin
       if not DeleteFile(ShortcutPath) then
+      begin
+        Result := False;
         Log('Could not remove an owned legacy shortcut: ' + ShortcutPath);
+      end;
     end
     else
       Log('Legacy shortcut belongs to another application; preserving it: ' + ShortcutPath);
   except
+    Result := False;
     Log('Cannot verify legacy shortcut; preserving it: ' + ShortcutPath);
   end;
 end;
 
-procedure RefreshLegacyShortcuts;
+function RefreshLegacyShortcuts: Boolean;
+var
+  TaskbarDir: String;
+  FindRec: TFindRec;
 begin
-  RemoveOwnedLegacyShortcut(ExpandConstant('{autoprograms}\MTT File Manager\MTT File Manager.lnk'));
-  RemoveOwnedLegacyShortcut(ExpandConstant('{autodesktop}\MTT File Manager.lnk'));
-  RemoveDir(ExpandConstant('{autoprograms}\MTT File Manager'));
+  Result := True;
+  if not LegacyMigrationPending then
+    Exit;
+  if not RepointOwnedLegacyShortcut(ExpandConstant('{autoprograms}\BD Explorer\BD Explorer.lnk')) then
+    Result := False;
+  if not RepointOwnedLegacyShortcut(ExpandConstant('{userprograms}\BD Explorer\BD Explorer.lnk')) then
+    Result := False;
+  if not RepointOwnedLegacyShortcut(ExpandConstant('{autodesktop}\BD Explorer.lnk')) then
+    Result := False;
+  if not RepointOwnedLegacyShortcut(ExpandConstant('{userdesktop}\BD Explorer.lnk')) then
+    Result := False;
+  TaskbarDir := ExpandConstant('{userappdata}\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar');
+  if FindFirst(TaskbarDir + '\*.lnk', FindRec) then
+  begin
+    try
+      repeat
+        if ((FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) and
+          not RepointOwnedLegacyShortcut(TaskbarDir + '\' + FindRec.Name) then
+          Result := False;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+  if Result then
+  begin
+    if not RemoveOwnedLegacyShortcut(ExpandConstant('{autoprograms}\MTT File Manager\MTT File Manager.lnk')) then Result := False;
+    if not RemoveOwnedLegacyShortcut(ExpandConstant('{userprograms}\MTT File Manager\MTT File Manager.lnk')) then Result := False;
+    if not RemoveOwnedLegacyShortcut(ExpandConstant('{autodesktop}\MTT File Manager.lnk')) then Result := False;
+    if not RemoveOwnedLegacyShortcut(ExpandConstant('{userdesktop}\MTT File Manager.lnk')) then Result := False;
+    RemoveDir(ExpandConstant('{autoprograms}\MTT File Manager'));
+    RemoveDir(ExpandConstant('{userprograms}\MTT File Manager'));
+  end;
 end;
 
 // Before Inno Setup copies any files, stop the running service so that:
@@ -357,6 +462,8 @@ end;
 //   2. The service cannot be killed mid-write leaving .bin.tmp on disk.
 // The search index cache is retained across upgrades.
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResidentReady, ShellReady, ShortcutReady: Boolean;
 begin
   if CurStep = ssInstall then
   begin
@@ -375,7 +482,6 @@ begin
     try
       RunSearchServiceGuard('Start', False);
       SearchReady := True;
-      RefreshLegacyShortcuts;
     except
       Log(GetExceptionMessage);
       SuppressibleMsgBox(CustomMessage('SearchServiceGuardError'), mbError, MB_OK, IDOK);
@@ -397,8 +503,28 @@ begin
       GetDateTimeString('yyyy-mm-dd hh:nn:ss.zzz', '-', ':'));
     // The same installed, elevated application reads this user's saved choice.
     // Missing defaults ON; a stored OFF (including legacy defaults) is never overwritten.
-    if not ResidentStartupMaintenance('--sync-resident-startup') then
+    ResidentReady := ResidentStartupMaintenance('--sync-resident-startup');
+    if not ResidentReady then
       SuppressibleMsgBox(CustomMessage('ResidentStartupRegistrationError'), mbInformation, MB_OK, IDOK);
+    if LegacyMigrationPending then
+    begin
+      // Never remove the old program while an owned task, shell command or
+      // exact current-user shortcut still points at it. Runtime helper owns
+      // the transactional registry migration, including saved Explorer backups.
+      ShellReady := ResidentStartupMaintenance('--migrate-installed-shell-path');
+      ShortcutReady := False;
+      if ShellReady then
+        ShortcutReady := RefreshLegacyShortcuts;
+      try
+        if not (ResidentReady and ShellReady and ShortcutReady) then
+          RaiseException(CustomMessage('LegacyMigrationError'));
+        RunSearchServiceGuard('FinalizeMigration', False);
+      except
+        SearchReady := False;
+        Log(GetExceptionMessage);
+        SuppressibleMsgBox(CustomMessage('LegacyMigrationError'), mbError, MB_OK, IDOK);
+      end;
+    end;
   end;
 end;
 
@@ -450,24 +576,26 @@ end;
 english.InstallSearchService=Installing search service...
 english.StartSearchService=Starting search service...
 english.SecureInstallDirectoryError=BD Explorer must be installed in its protected Program Files directory.
-english.SearchServiceGuardError=Setup could not safely validate or manage the MTT search service. Check the installation directory permissions, existing service registration and Setup log.
+english.SearchServiceGuardError=Setup could not safely validate or manage the BD Explorer search service. Check the installation directory permissions, existing service registration and Setup log.
 english.SearchServiceStopTimeout=The search service did not stop within 30 seconds. Setup was stopped before updating any files.
 english.ResidentStartupRegistrationError=Setup could not configure Windows login startup for this administrator. The application is installed; you can retry Always resident in Settings.
 english.ResidentStartupRemovalError=Setup could not safely remove BD Explorer login startup. Uninstall was stopped before the executable was removed.
 english.ResidentCloseBusyError=BD Explorer is still finishing work. Complete or cancel that work, then retry Setup. No files have been replaced.
 english.ResidentCloseError=Setup could not safely close the installed BD Explorer. Exit it in this Windows session and retry. No files have been replaced.
 english.ResidentCloseForceQuestion=BD Explorer did not respond to the shutdown request. Forcing it to close can interrupt file operations. Force it to close and continue?
+english.LegacyMigrationError=BD Explorer was copied, but the legacy directory migration could not safely finish. The old program files and user data were preserved. Check the Setup log and retry installation.
 
 korean.InstallSearchService=검색 서비스 설치 중...
 korean.StartSearchService=검색 서비스 시작 중...
 korean.SecureInstallDirectoryError=BD Explorer는 보호된 Program Files 경로에 설치해야 합니다.
-korean.SearchServiceGuardError=MTT 검색 서비스의 설치 또는 확인을 안전하게 완료하지 못했습니다. 설치 경로의 권한, 기존 서비스 등록 및 설치 로그를 확인해 주세요.
+korean.SearchServiceGuardError=BD Explorer 검색 서비스의 설치 또는 확인을 안전하게 완료하지 못했습니다. 설치 경로의 권한, 기존 서비스 등록 및 설치 로그를 확인해 주세요.
 korean.SearchServiceStopTimeout=검색 서비스가 30초 안에 중지되지 않았습니다. 파일을 변경하기 전에 설치를 중단했습니다.
 korean.ResidentStartupRegistrationError=현재 관리자 계정의 Windows 로그인 자동 실행을 설정하지 못했습니다. 프로그램 설치는 완료되었으며 설정의 항상 상주 옵션에서 다시 시도할 수 있습니다.
 korean.ResidentStartupRemovalError=BD Explorer의 로그인 자동 실행을 안전하게 제거하지 못했습니다. 실행 파일을 삭제하기 전에 제거를 중단했습니다.
 korean.ResidentCloseBusyError=BD Explorer가 작업을 마치는 중입니다. 작업을 완료하거나 취소한 뒤 설치를 다시 시도해 주세요. 설치 파일은 교체되지 않았습니다.
 korean.ResidentCloseError=설치된 BD Explorer를 안전하게 종료하지 못했습니다. 이 Windows 세션에서 BD Explorer를 종료한 뒤 다시 시도해 주세요. 설치 파일은 교체되지 않았습니다.
 korean.ResidentCloseForceQuestion=BD Explorer가 종료 요청에 응답하지 않았습니다. 강제로 종료하면 진행 중인 파일 작업이 중단될 수 있습니다. 강제 종료한 뒤 설치를 계속할까요?
+korean.LegacyMigrationError=BD Explorer 파일은 복사되었지만 이전 설치 경로의 안전한 전환을 완료하지 못했습니다. 기존 프로그램 파일과 사용자 데이터는 보존했습니다. 설치 로그를 확인한 뒤 설치를 다시 시도해 주세요.
 
 portuguese.InstallSearchService=Instalando o serviço de busca...
 portuguese.StartSearchService=Iniciando o serviço de busca...

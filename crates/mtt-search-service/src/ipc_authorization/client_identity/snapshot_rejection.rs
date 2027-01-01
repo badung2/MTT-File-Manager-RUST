@@ -8,7 +8,9 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 
-use super::{ClientIdentityError, EXPECTED_CLIENT_BASENAME};
+use super::{expected_client_basename, ClientIdentityError};
+#[cfg(test)]
+use super::EXPECTED_CLIENT_BASENAME;
 
 const MAX_ENTRIES: usize = 65_536;
 // Cooperative only: native snapshot/enumeration calls cannot be preempted here.
@@ -100,7 +102,7 @@ fn classify_basename(encoded: &[u16]) -> Result<BasenameEvidence, &'static str> 
         // A possible DOS short alias is not proof of a different executable.
         return Err("snapshot basename is not an unambiguous long filename");
     }
-    Ok(if name.eq_ignore_ascii_case(EXPECTED_CLIENT_BASENAME) {
+    Ok(if expected_client_basename(&name) {
         BasenameEvidence::MatchesExpected
     } else {
         BasenameEvidence::Foreign

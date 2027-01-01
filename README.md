@@ -2,12 +2,12 @@
 
 ## 한국어 Windows 포크
 
-BD Explorer는 [MTTamurex와 기여자들의 MTT File Manager](https://github.com/MTTamurex/MTT-File-Manager-RUST)를 바탕으로 한 비공식 포크입니다. Microsoft 또는 Windows 파일 탐색기의 공식 제품이 아닙니다. 이 포크의 제품명만 BD Explorer로 변경하며, 기존 설치 경로, 내부 실행 파일 이름, 서비스 ID, 저장된 설정과 색인 캐시는 유지합니다.
+BD Explorer는 [MTTamurex와 기여자들의 MTT File Manager](https://github.com/MTTamurex/MTT-File-Manager-RUST)를 바탕으로 한 비공식 포크입니다. Microsoft 또는 Windows 파일 탐색기의 공식 제품이 아닙니다. 이 포크의 제품명, 설치 폴더와 실행 파일은 BD Explorer로 표시합니다. 기존 서비스 ID, 저장된 설정과 색인 캐시의 내부 식별자는 호환을 위해 유지합니다.
 
 - **한국어:** 설정의 일반 탭에서 `한국어`를 선택할 수 있습니다. 저장된 언어 및 설치 시 지정한 언어가 없는 경우, Windows 표시 언어가 한국어이면 자동 선택됩니다.
 - **아이콘:** 기본 폴더 아이콘은 실행 중 Windows Shell에서 가져옵니다. 메인 창, 작업표시줄의 실행 중 아이콘, 알림 영역과 바로가기는 해당 PC의 `explorer.exe` 아이콘을 사용합니다. 포터블 EXE 파일 자체의 아이콘은 원본 MTT 것으로 유지합니다. 탐색기 아이콘이 표시되는 포터블 바로가기가 필요하면 EXE가 있는 폴더의 PowerShell에서 `./BD-Explorer-Portable-x64.exe --create-shortcut`을 한 번 실행하세요. 같은 폴더에 `.lnk`가 생깁니다. 자동으로 만들거나 기존 바로가기를 덮어쓰지 않습니다.
 - **글꼴:** 기본 UI 글꼴은 시스템에 Segoe UI Variable이 있으면 우선 사용하고, 한국어는 맑은 고딕을 우선 사용합니다. Windows DirectWrite의 기본 모니터 설정으로 글리프를 렌더링합니다. Windows ClearType이 활성화된 지원 불투명 WGPU 창에서는 영어 글자에 RGB ClearType을 사용하고, 한글 및 투명·미지원 화면에는 네이티브 회색조를 사용합니다. 줄바꿈, 선택, 커서와 IME 입력은 기존 egui 경로를 유지하며 사용자 지정 및 미지원 글꼴(기본값이 아닌 가변 글꼴 축 포함)도 기존 방식으로 표시합니다. Windows 글꼴을 배포하지 않으며 Windows 파일 탐색기와 픽셀 단위의 동일성까지 보장하지는 않습니다.
-- **설치판:** [Windows 빌드](https://github.com/badung2/MTT-File-Manager-RUST/actions)의 성공한 실행에서 `BD-Explorer-Setup-x64` 결과물을 내려받아 압축을 풀고 `BD-Explorer-Setup-x64.exe`를 실행하세요. 설치 시 관리자 권한으로 `C:\Program Files\MTT File Manager`에 프로그램과 검색 색인 서비스를 등록합니다. 이후 시작 메뉴에서 **BD Explorer**를 실행하면 관리자 권한을 요청합니다. 기존 설치 경로·설정을 유지하기 위해 내부 이름과 경로는 바꾸지 않습니다. 설치판은 기본 탐색기 설정을 변경하지 않으며 업그레이드 시 사용자 설정과 검색 색인 캐시를 보존합니다.
+- **설치판:** [Windows 빌드](https://github.com/badung2/MTT-File-Manager-RUST/actions)의 성공한 실행에서 `BD-Explorer-Setup-x64` 결과물을 내려받아 압축을 풀고 `BD-Explorer-Setup-x64.exe`를 실행하세요. 설치 시 관리자 권한으로 `C:\Program Files\BD Explorer`에 `BDExplorer.exe` 및 검색 색인 서비스 실행 파일 `BDExplorerSearchService.exe`를 설치합니다. 이후 시작 메뉴에서 **BD Explorer**를 실행하면 관리자 권한을 요청합니다. 설치판은 기본 탐색기 설정을 변경하지 않으며 업그레이드 시 사용자 설정과 검색 색인 캐시를 보존합니다.
 - **태그:** 이 포크에서는 MTT 자체 태그 메뉴, 자동 태그, 태그 검색·보기 기능을 사용하지 않습니다. 기존 태그 레코드는 삭제하지 않고 보존합니다.
 - **업데이트:** BD Explorer의 별도 릴리스 채널이 없으므로 설치판 및 포터블에서 원본 MTT 업데이트 확인 기능을 비활성화했습니다. 시작 시 확인, 관련 설정·검색·알림과 다운로드 링크가 표시되지 않습니다. 기존 업데이트 설정 값은 그대로 보존하며 별도 제공된 BD Explorer 설치 파일로만 업데이트하세요.
 - **작업 관리자:** 설치판은 Argus v0.10.1을 별도 프로세스로 내장합니다. 내장 탭에서만 Argus 로고와 자체 창 제어 버튼, 앱 정보 탭 및 포터블 다운로드 안내 팝업을 제거하고 이름/PID/경로/서비스 검색은 그대로 제공합니다. 라이선스와 제3자 공지는 Argus 설정에서 확인할 수 있습니다. 변경 패치 및 내장 실행 파일의 AGPL-3.0-or-later 대응 소스와 공지는 [Argus 문서](docs/ARGUS-TAB-CANDIDATE.md)를 참고하세요. 독립 실행 및 기존 Argus의 설정을 변경하지 않습니다.

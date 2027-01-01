@@ -10,18 +10,20 @@ Set-StrictMode -Version Latest
 if (-not $DisposableCi -or $env:GITHUB_ACTIONS -ne 'true') { throw 'Run only in a disposable GitHub Actions VM.' }
 $serviceName = 'MTTFileManagerSearch'
 function Get-MttServiceRegistration { @(Get-CimInstance Win32_Service -Filter "Name='$serviceName'") }
-$install = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'MTT File Manager'
+$install = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'BD Explorer'
+$legacyInstall = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'MTT File Manager'
 $cache = 'C:\ProgramData\MTT-File-Manager'
 $installer = (Resolve-Path -LiteralPath $Installer).Path
 $release = (Resolve-Path -LiteralPath $ReleaseDirectory).Path
 $logs = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('mtt-installer-' + [guid]::NewGuid().ToString('N')))).FullName
-if (@(Get-MttServiceRegistration).Count -or (Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $cache)) {
+if (@(Get-MttServiceRegistration).Count -or (Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $legacyInstall) -or (Test-Path -LiteralPath $cache)) {
     throw 'Expected a clean VM without an existing MTT product or search service/cache.'
 }
-function Run-Setup([string]$Path,[string]$Label,[bool]$Success) {
+function Run-Setup([string]$Path,[string]$Label,[bool]$Success,[string[]]$Extra=@()) {
     $log = Join-Path $logs ($Label+'.log')
     $arguments = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',('/LOG="{0}"' -f $log))
     if ($Path -eq $installer) { $arguments += '/LANG=korean' }
+    $arguments += $Extra
     $p = Start-Process -FilePath $Path -ArgumentList $arguments -PassThru
     if (-not $p.WaitForExit(240000)) { $p.Kill(); throw "$Label timed out." }
     if (($p.ExitCode -eq 0) -ne $Success) {
@@ -31,6 +33,9 @@ function Run-Setup([string]$Path,[string]$Label,[bool]$Success) {
     if (-not $Success -and (Test-Path $log)) { Get-Content -LiteralPath $log -Tail 15 | Write-Host }
     Write-Host "$Label exit $($p.ExitCode)"
 }
+$customPath=Join-Path $env:RUNNER_TEMP ('BD-Unsupported-Dir-'+[Guid]::NewGuid().ToString('N'))
+Run-Setup $installer 'unprotected-custom-dir-rejected' $false @('/DIR="'+$customPath+'"')
+if ((Test-Path -LiteralPath (Join-Path $customPath 'BDExplorer.exe')) -or (Test-Path -LiteralPath $install) -or @(Get-MttServiceRegistration).Count) {throw 'Custom directory refusal changed product/service state.'}
 # Synthetic name collision: never touch a service that existed before this test.
 $foreignPath = '"' + (Join-Path $env:SystemRoot 'System32\cmd.exe') + '" /d /c exit 0'
 $null = New-Service -Name $serviceName -BinaryPathName $foreignPath -StartupType Manual
@@ -41,7 +46,7 @@ try {
     Run-Setup $installer 'foreign-service-rejected' $false
     $s = @(Get-MttServiceRegistration)
     if ($s.Count -ne 1 -or $s[0].PathName -ne $foreignPath -or $s[0].State -ne 'Stopped' -or
-        (Test-Path (Join-Path $install 'mtt-file-manager.exe'))) {
+        (Test-Path (Join-Path $install 'BDExplorer.exe'))) {
         throw 'Installer altered the foreign registration or installed files despite collision.'
     }
     Write-Host 'Foreign same-name service rejected without mutation.'
@@ -59,26 +64,33 @@ Run-Setup $installer 'clean-install' $true
 function Assert-Installed {
     $s = @(Get-MttServiceRegistration)
     if ($s.Count -ne 1 -or $s[0].State -ne 'Running' -or $s[0].StartMode -ne 'Auto' -or
-        $s[0].StartName -ne 'LocalSystem' -or $s[0].PathName -ne ('"' + (Join-Path $install 'mtt-search-service.exe') + '"')) {
+        $s[0].StartName -ne 'LocalSystem' -or $s[0].PathName -ne ('"' + (Join-Path $install 'BDExplorerSearchService.exe') + '"')) {
         throw 'Expected protected LocalSystem automatic search service is not running.'
     }
     if ($s[0].DisplayName -ne 'BD Explorer Search Indexer') { throw 'Installed search service display label does not show BD Explorer.' }
-    foreach ($name in @('mtt-file-manager.exe','mtt-search-service.exe','pdfium.dll')) {
-        if ((Get-FileHash (Join-Path $install $name)).Hash -ne (Get-FileHash (Join-Path $release $name)).Hash) {
-            throw "Installed binary does not match verified build: $name"
+    foreach ($pair in @(@('BDExplorer.exe','mtt-file-manager.exe'),@('BDExplorerSearchService.exe','mtt-search-service.exe'),@('pdfium.dll','pdfium.dll'))) {
+        if ((Get-FileHash (Join-Path $install $pair[0])).Hash -ne (Get-FileHash (Join-Path $release $pair[1])).Hash) {
+            throw "Installed binary does not match verified build: $($pair[0])"
         }
     }
-    $versionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $install 'mtt-file-manager.exe'))
-    if ($versionInfo.ProductName -ne 'BD Explorer' -or $versionInfo.FileDescription -ne 'BD Explorer') {
+    if ((Test-Path -LiteralPath $legacyInstall) -or (Test-Path -LiteralPath (Join-Path $install 'mtt-file-manager.exe')) -or
+        (Test-Path -LiteralPath (Join-Path $install 'mtt-search-service.exe'))) {throw 'Clean install exposed a legacy layout.'}
+    $versionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $install 'BDExplorer.exe'))
+    $serviceVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $install 'BDExplorerSearchService.exe'))
+    if ($versionInfo.ProductName -ne 'BD Explorer' -or $versionInfo.FileDescription -ne 'BD Explorer' -or
+        $versionInfo.CompanyName -ne 'BD Explorer' -or $versionInfo.OriginalFilename -ne 'BDExplorer.exe' -or
+        $serviceVersion.CompanyName -ne 'BD Explorer' -or $serviceVersion.OriginalFilename -ne 'BDExplorerSearchService.exe') {
         throw 'Installed Windows product metadata does not show BD Explorer.'
     }
     $entry = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E3A9F1B2-7C4D-4E5F-8A1B-2C3D4E5F6A7B}_is1'
-    if ((Get-ItemProperty -LiteralPath $entry).DisplayName -notlike 'BD Explorer*') {
+    $entryInfo=Get-ItemProperty -LiteralPath $entry
+    if ($entryInfo.DisplayName -notlike 'BD Explorer*' -or $entryInfo.Publisher -ne 'BD Explorer' -or
+        $entryInfo.InstallLocation.TrimEnd('\') -ine $install) {
         throw 'Installer did not preserve the uninstall identity with the new BD Explorer display name.'
     }
     $commonPrograms = [Environment]::GetFolderPath('CommonPrograms')
     $commonLink = Join-Path $commonPrograms 'BD Explorer\BD Explorer.lnk'
-    if (-not (Test-Path -LiteralPath $commonLink)) { throw 'BD Explorer Start menu shortcut not found.' }
+    if (-not (Test-Path -LiteralPath $commonLink) -or (New-Object -ComObject WScript.Shell).CreateShortcut($commonLink).TargetPath -ine (Join-Path $install 'BDExplorer.exe')) { throw 'BD Explorer Start menu shortcut does not point to renamed app.' }
     if (Test-Path (Join-Path $install 'libmpv-2.dll')) { throw 'Unverified libmpv was bundled.' }
     . (Join-Path $PSScriptRoot '../verify-argus-staging.ps1')
     $null = Get-VerifiedArgusBundle (Join-Path $install 'argus')
@@ -109,7 +121,7 @@ $target = (New-Item -ItemType Directory -Path (Join-Path $public $testName)).Ful
 [IO.File]::WriteAllText((Join-Path $target 'indexed-ordinary-user.txt'),'synthetic fixture')
 $app = $null
 try {
-    $appArgs = @{FilePath=(Join-Path $install 'mtt-file-manager.exe');
+    $appArgs = @{FilePath=(Join-Path $install 'BDExplorer.exe');
         ArgumentList=@('--open-folder',('"{0}"' -f $initial)); WorkingDirectory=$install; PassThru=$true}
     # Windows PowerShell 5.1 wraps the expected launch failure in an
     # InvalidOperationException and can discard the original Win32 error.
@@ -280,7 +292,7 @@ public static class MttOrdinaryStateProbe {
     Run-Setup $uninstall[0].FullName 'uninstall' $true
     if (Test-Path (Join-Path $install 'argus/Argus.exe')) { throw 'Bundled Argus executable remained after uninstall.' }
     if (@(Get-MttServiceRegistration).Count) { throw 'Service remained after uninstall.' }
-    if (Test-Path (Join-Path $install 'mtt-file-manager.exe')) { throw 'App binary remained after uninstall.' }
+    if (Test-Path (Join-Path $install 'BDExplorer.exe')) { throw 'App binary remained after uninstall.' }
     if (($stateHash -and (Get-FileHash -LiteralPath $userState -Algorithm SHA256).Hash -ne $stateHash) -or
         (Get-FileHash -LiteralPath $hmac).Hash -ne $cacheHash) {
         throw 'Uninstall destroyed user state or search-cache data.'

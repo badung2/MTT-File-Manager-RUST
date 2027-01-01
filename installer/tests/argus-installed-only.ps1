@@ -17,7 +17,7 @@ if ($RapidCadence -and $ProofScope -ne 'OpeningAnimation') { throw 'Rapid cadenc
 if (-not $RapidCadence -and ($RapidCadenceMode -ne 'both' -or $RapidCadencePointer -ne 'both')) { throw 'Cadence shard selectors require rapid cadence acceptance.' }
 $serviceName = 'MTTFileManagerSearch'
 function Get-MttServiceRegistration { @(Get-CimInstance Win32_Service -Filter "Name='$serviceName'") }
-$install = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'MTT File Manager'
+$install = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'BD Explorer'
 $cache = 'C:\ProgramData\MTT-File-Manager'
 $installer = (Resolve-Path -LiteralPath $Installer).Path
 $release = (Resolve-Path -LiteralPath $ReleaseDirectory).Path
@@ -41,13 +41,13 @@ try {
     Run-Setup $installer 'argus-clean-install'
     $s = @(Get-MttServiceRegistration)
     if ($s.Count -ne 1 -or $s[0].State -ne 'Running' -or $s[0].StartMode -ne 'Auto' -or
-        $s[0].StartName -ne 'LocalSystem' -or $s[0].PathName -ne ('"' + (Join-Path $install 'mtt-search-service.exe') + '"')) {
+        $s[0].StartName -ne 'LocalSystem' -or $s[0].PathName -ne ('"' + (Join-Path $install 'BDExplorerSearchService.exe') + '"')) {
         throw 'Expected protected LocalSystem automatic search service is not running.'
     }
-    foreach ($name in @('mtt-file-manager.exe','mtt-search-service.exe','pdfium.dll')) {
-        if ((Get-FileHash -LiteralPath (Join-Path $install $name) -Algorithm SHA256).Hash -ne
-            (Get-FileHash -LiteralPath (Join-Path $release $name) -Algorithm SHA256).Hash) {
-            throw "Installed binary does not match verified build: $name"
+    foreach ($pair in @(@('BDExplorer.exe','mtt-file-manager.exe'),@('BDExplorerSearchService.exe','mtt-search-service.exe'),@('pdfium.dll','pdfium.dll'))) {
+        if ((Get-FileHash -LiteralPath (Join-Path $install $pair[0]) -Algorithm SHA256).Hash -ne
+            (Get-FileHash -LiteralPath (Join-Path $release $pair[1]) -Algorithm SHA256).Hash) {
+            throw "Installed binary does not match verified build: $($pair[0])"
         }
     }
     if (Test-Path (Join-Path $install 'libmpv-2.dll')) { throw 'Unverified libmpv was bundled.' }
@@ -60,14 +60,14 @@ try {
         & $openingProof -Candidate $install -DisposableCi -ExpectedSha256 $sha -RapidCadence:$RapidCadence -RapidCadenceMode $RapidCadenceMode -RapidCadencePointer $RapidCadencePointer
     } else {
         $argusProof = Join-Path $PSScriptRoot '../../tools/windows-ui-check/argus-tab-smoke.ps1'
-        & $argusProof -Candidate (Join-Path $install 'mtt-file-manager.exe') -Mode installed -BaselineCandidate (Join-Path $release 'mtt-file-manager.exe') -CloseTimingDiagnostic:$CloseTimingDiagnostic -ProofScope $ProofScope
+        & $argusProof -Candidate (Join-Path $install 'BDExplorer.exe') -Mode installed -BaselineCandidate (Join-Path $release 'mtt-file-manager.exe') -CloseTimingDiagnostic:$CloseTimingDiagnostic -ProofScope $ProofScope
     }
 } finally {
     if (Test-Path -LiteralPath $install) {
         $uninstall = @(Get-ChildItem -LiteralPath $install -Filter 'unins*.exe' -File)
         if ($uninstall.Count -ne 1) { throw 'Expected one uninstaller for the fresh disposable installation.' }
         Run-Setup $uninstall[0].FullName 'argus-cleanup-uninstall'
-        if (@(Get-MttServiceRegistration).Count -or (Test-Path -LiteralPath (Join-Path $install 'mtt-file-manager.exe')) -or
+        if (@(Get-MttServiceRegistration).Count -or (Test-Path -LiteralPath (Join-Path $install 'BDExplorer.exe')) -or
             (Test-Path -LiteralPath (Join-Path $install 'argus/Argus.exe'))) {
             throw 'Disposable installation cleanup left service or installed executable.'
         }

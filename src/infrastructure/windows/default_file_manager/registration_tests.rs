@@ -341,3 +341,92 @@ fn shell_namespace_targets_are_rejected_before_opening_the_ui() {
         r"\\server"
     )));
 }
+
+const LEGACY_INSTALLED: &str = r"C:\Program Files\MTT File Manager\mtt-file-manager.exe";
+const BRANDED_INSTALLED: &str = r"C:\Program Files\BD Explorer\BDExplorer.exe";
+
+fn branding_fixture() -> MemoryRegistry {
+    let mut reg = MemoryRegistry::default();
+    for class in CLASSES.into_iter().chain([NETWORK_LOCATION_CLASS]) {
+        let shell = shell_key(class);
+        reg.write(&shell, "", "native default").unwrap();
+        reg.write(&format!("{shell}\\open\\command"), "", "native command").unwrap();
+        reg.write(&format!("{shell}\\open\\command"), "DelegateExecute", "native delegate").unwrap();
+        reg.write(&format!("{shell}\\open"), "Icon", "native icon").unwrap();
+    }
+    reg.write(WIN_E_COMMAND_KEY, "", "native Win+E").unwrap();
+    reg.write(WIN_E_COMMAND_KEY, "DelegateExecute", "native Win+E delegate").unwrap();
+    reg
+}
+
+#[test]
+fn branded_installed_migration_preserves_restore_backups_and_is_idempotent() {
+    let mut reg = branding_fixture();
+    let baseline = reg.0.clone();
+    let old = Path::new(LEGACY_INSTALLED);
+    let new = Path::new(BRANDED_INSTALLED);
+    apply(&mut reg, RegistryAction::EnableFolders, old).unwrap();
+    apply(&mut reg, RegistryAction::EnableWinE, old).unwrap();
+    assert!(migrate_installed_executable(&mut reg, old, new).unwrap());
+    for class in CLASSES.into_iter().chain([NETWORK_LOCATION_CLASS]) {
+        let command = if class == NETWORK_LOCATION_CLASS { network_location_command(new) } else { folder_command(new) };
+        assert!(class_is_active(&reg, class, &command));
+        assert_eq!(reg.read(&state_key(class), "OpenOwner").unwrap(), Some(command));
+        assert_eq!(reg.read(&format!("{}\\open", shell_key(class)), "Icon").unwrap().as_deref(), Some(BRANDED_INSTALLED));
+    }
+    assert_eq!(reg.read(WIN_E_COMMAND_KEY, "").unwrap(), Some(win_e_command(new)));
+    assert!(!migrate_installed_executable(&mut reg, old, new).unwrap());
+    apply(&mut reg, RegistryAction::RestoreFolders, new).unwrap();
+    apply(&mut reg, RegistryAction::RestoreWinE, new).unwrap();
+    assert_eq!(reg.0, baseline);
+}
+
+#[test]
+fn branded_installed_migration_leaves_foreign_commands_and_icons_alone() {
+    let old = Path::new(LEGACY_INSTALLED);
+    let new = Path::new(BRANDED_INSTALLED);
+    let mut reg = branding_fixture();
+    apply(&mut reg, RegistryAction::EnableFolders, old).unwrap();
+    apply(&mut reg, RegistryAction::EnableWinE, old).unwrap();
+    let key = format!("{}\\open", shell_key("Drive"));
+    reg.write(&format!("{key}\\command"), "", "another manager.exe").unwrap();
+    reg.write(&key, "Icon", "another manager.ico").unwrap();
+    reg.write(WIN_E_COMMAND_KEY, "", "another launcher.exe").unwrap();
+    let custom = format!("{}\\{VERB}\\command", shell_key("Directory"));
+    reg.write(&custom, "", "foreign custom verb").unwrap();
+    migrate_installed_executable(&mut reg, old, new).unwrap();
+    assert_eq!(reg.read(&format!("{key}\\command"), "").unwrap().as_deref(), Some("another manager.exe"));
+    assert_eq!(reg.read(&key, "Icon").unwrap().as_deref(), Some("another manager.ico"));
+    assert_eq!(reg.read(WIN_E_COMMAND_KEY, "").unwrap().as_deref(), Some("another launcher.exe"));
+    assert_eq!(reg.read(&custom, "").unwrap().as_deref(), Some("foreign custom verb"));
+    apply(&mut reg, RegistryAction::RestoreFolders, new).unwrap();
+    apply(&mut reg, RegistryAction::RestoreWinE, new).unwrap();
+    assert_eq!(reg.read(&format!("{key}\\command"), "").unwrap().as_deref(), Some("another manager.exe"));
+    assert_eq!(reg.read(WIN_E_COMMAND_KEY, "").unwrap().as_deref(), Some("another launcher.exe"));
+}
+
+#[test]
+fn branded_installed_migration_rolls_back_failed_or_conflicting_changes() {
+    let old = Path::new(LEGACY_INSTALLED);
+    let new = Path::new(BRANDED_INSTALLED);
+    for fail_at in 1..=42 {
+        let mut inner = branding_fixture();
+        apply(&mut inner, RegistryAction::EnableFolders, old).unwrap();
+        apply(&mut inner, RegistryAction::EnableWinE, old).unwrap();
+        let before = inner.0.clone();
+        let mut reg = FailOnceRegistry { inner, fail_at, mutations: 0, concurrent_change: None };
+        let result = migrate_installed_executable(&mut reg, old, new);
+        if reg.mutations >= fail_at {
+            assert!(result.is_err());
+            assert_eq!(reg.inner.0, before, "failure at mutation {fail_at}");
+        } else {
+            assert!(result.is_ok());
+        }
+    }
+    let mut reg = branding_fixture();
+    apply(&mut reg, RegistryAction::EnableFolders, old).unwrap();
+    reg.write(&state_key("Drive"), "OpenOwner", "foreign owner").unwrap();
+    let before = reg.0.clone();
+    assert!(migrate_installed_executable(&mut reg, old, new).is_err());
+    assert_eq!(reg.0, before);
+}

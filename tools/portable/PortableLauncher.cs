@@ -21,7 +21,7 @@ using Microsoft.Win32.SafeHandles;
 
 internal static class PortableLauncher
 {
-    private const string AppName = "mtt-file-manager.exe";
+    private const string AppName = "BDExplorer.exe";
     private const string ResourceArchive = "mtt.payload.tar.xz";
     private const string ResourceManifest = "mtt.payload.manifest";
     private const string CacheFolder = "MTT-File-Manager-Portable-Admin";
@@ -130,7 +130,8 @@ internal static class PortableLauncher
                 result.Files.Add(relative, new Entry(fields[0], bytes));
             }
         }
-        if (!result.Files.ContainsKey(AppName) || !result.Files.ContainsKey("LICENSE") ||
+        if (!result.Files.ContainsKey(AppName) || !result.Files.ContainsKey("BDExplorerSearchService.exe") ||
+            !result.Files.ContainsKey("LICENSE") ||
             !result.Files.ContainsKey("NOTICE") || !result.Files.ContainsKey("THIRD_PARTY_NOTICES.md"))
             throw new InvalidDataException("Payload lacks required executable or notices");
         return result;
@@ -513,7 +514,7 @@ internal static class PortableLauncher
             if (createShortcut && Console.IsErrorRedirected)
                 Console.Error.WriteLine(ex.ToString());
             else if (createShortcut)
-                MessageBox.Show("Could not create the MTT shortcut.\r\n" + ex.Message,
+                MessageBox.Show("Could not create the BD Explorer shortcut.\r\n" + ex.Message,
                     "BD Explorer Portable", MessageBoxButtons.OK, MessageBoxIcon.Error);
             else if (verifyOnly)
                 Console.Error.WriteLine(ex.Message);

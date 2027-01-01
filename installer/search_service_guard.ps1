@@ -1,16 +1,26 @@
 # The elevated installer is the only caller. Never trust names alone when
 # stopping/deleting a service or executing a binary as LocalSystem.
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('Prepare','Start','Validate','Uninstall','CloseResident','CloseResidentForce')][string]$Phase,
+    [Parameter(Mandatory=$true)][ValidateSet('Prepare','Start','Validate','Uninstall','CloseResident','CloseResidentForce','FinalizeMigration')][string]$Phase,
     [Parameter(Mandatory=$true)][string]$InstallDirectory,
-    [Parameter(Mandatory=$true)][string]$ExpectedServiceSha256
+    [Parameter(Mandatory=$true)][string]$ExpectedServiceSha256,
+    [string]$ExpectedAppSha256=''
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $serviceName = 'MTTFileManagerSearch'
 $trustedRoot = [Environment]::GetFolderPath('ProgramFiles')
-$expected = Join-Path $trustedRoot 'MTT File Manager'
-$exe = Join-Path $expected 'mtt-search-service.exe'
+$expected = Join-Path $trustedRoot 'BD Explorer'
+$exe = Join-Path $expected 'BDExplorerSearchService.exe'
+$app = Join-Path $expected 'BDExplorer.exe'
+$legacyRoot = Join-Path $trustedRoot 'MTT File Manager'
+$legacyExe = Join-Path $legacyRoot 'mtt-search-service.exe'
+$legacyApp = Join-Path $legacyRoot 'mtt-file-manager.exe'
+$registration = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E3A9F1B2-7C4D-4E5F-8A1B-2C3D4E5F6A7B}_is1'
+$productKey = 'HKLM:\SOFTWARE\MTT-File-Manager'
+$migrationMarker = 'LegacyMigrationUninstaller'
+$migrationRunningMarker = 'LegacyMigrationServiceWasRunning'
+$legacyMigration = $null
 $trustedSids = @(
     'S-1-5-18', 'S-1-5-32-544',
     'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' # TrustedInstaller
@@ -41,12 +51,12 @@ function Assert-ProtectedItem($Item) {
     }
 }
 
-function Assert-ProtectedTree {
+function Assert-ProtectedTree([string]$Directory,[bool]$Required=$false) {
     Assert-ProtectedItem (Get-Item -LiteralPath $trustedRoot -Force)
     # Inspect known path itself before enumerating children. Do not follow a junction.
-    $root = Get-Item -LiteralPath $expected -Force -ErrorAction SilentlyContinue
+    $root = Get-Item -LiteralPath $Directory -Force -ErrorAction SilentlyContinue
     if (-not $root) {
-        if ($Phase -in @('Start','Validate')) { throw 'Installed Program Files directory is missing.' }
+        if ($Required) { throw 'Installed Program Files directory is missing.' }
         return
     }
     if (-not $root.PSIsContainer) { throw 'Installation path is not a directory.' }
@@ -60,6 +70,79 @@ function Assert-ProtectedTree {
                 $pending.Push($child)
             }
         }
+    }
+}
+
+# A directory name alone is not ownership. The existing, exact AppId
+# registry entry (or a durable marker written only after that verification)
+# authorizes migration from the single protected legacy location.
+function Get-LegacyMigration {
+    $marker = Get-ItemPropertyValue -LiteralPath $productKey -Name $migrationMarker -ErrorAction SilentlyContinue
+    if ($marker -and [string]$marker -notmatch '^unins[0-9]{3}\.exe$') {
+        throw 'Invalid legacy migration marker.'
+    }
+    if (Test-Path -LiteralPath $registration) {
+        $prior = Get-ItemPropertyValue -LiteralPath $registration -Name InstallLocation -ErrorAction SilentlyContinue
+        if (-not $prior) { $prior = Get-ItemPropertyValue -LiteralPath $registration -Name 'Inno Setup: App Path' -ErrorAction SilentlyContinue }
+        if (-not $prior) { throw 'Existing product registration has no verified installation directory.' }
+        $prior = [IO.Path]::GetFullPath([string]$prior).TrimEnd('\')
+        if ($prior -ne $expected -and $prior -ne $legacyRoot) {
+            throw 'Existing installation uses an unsupported custom directory. No legacy files or registration were modified.'
+        }
+        if ($prior -eq $legacyRoot) {
+            $uninstall = Get-ItemPropertyValue -LiteralPath $registration -Name UninstallString
+            $pattern = '^"' + [regex]::Escape($legacyRoot+'\') + '(unins[0-9]{3}\.exe)"$'
+            if ([string]$uninstall -match $pattern) { $uninstallerName = $Matches[1] }
+            else { throw 'Legacy uninstaller registration does not identify the owned protected directory.' }
+            if ($marker -and $marker -ne $uninstallerName) { throw 'Conflicting legacy migration marker.' }
+            return [pscustomobject]@{ Uninstaller=$uninstallerName; FromRegistration=$true }
+        }
+    }
+    if ($marker) { return [pscustomobject]@{ Uninstaller=[string]$marker; FromRegistration=$false } }
+    return $null
+}
+
+function Save-LegacyMigration($Existing) {
+    if (-not $legacyMigration -or -not $legacyMigration.FromRegistration) { return }
+    if (-not (Test-Path -LiteralPath $productKey)) { throw 'Legacy product settings registration is absent.' }
+    New-ItemProperty -LiteralPath $productKey -Name $migrationMarker -Value $legacyMigration.Uninstaller -PropertyType String -Force | Out-Null
+    if ($null -eq (Get-ItemPropertyValue -LiteralPath $productKey -Name $migrationRunningMarker -ErrorAction SilentlyContinue)) {
+        $running = [int]($null -ne $Existing -and $Existing.State -eq 'Running')
+        New-ItemProperty -LiteralPath $productKey -Name $migrationRunningMarker -Value $running -PropertyType DWord -Force | Out-Null
+    }
+    Write-Output 'Verified legacy installation migration marker saved.'
+}
+
+function Assert-InstalledHashes {
+    if ($ExpectedAppSha256 -notmatch '^[0-9a-fA-F]{64}$' -or
+        (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash -ne $ExpectedAppSha256 -or
+        (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $ExpectedServiceSha256) {
+        throw 'Installed BD Explorer executable or service hash mismatch.'
+    }
+}
+
+function Copy-LegacyRuntime {
+    # This optional DLL was installed by the user, not redistributed by Setup.
+    # Preserve it byte-for-byte only from the verified protected old install.
+    if (-not $legacyMigration) { return }
+    $source = Join-Path $legacyRoot 'libmpv-2.dll'
+    $target = Join-Path $expected 'libmpv-2.dll'
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { return }
+    Assert-ProtectedItem (Get-Item -LiteralPath $source -Force)
+    if (-not (Test-Path -LiteralPath $target)) {
+        [IO.File]::Copy($source,$target,$false)
+        # Preserve the protected destination's inheritance and establish the
+        # trusted Administrators owner on the just-created runtime copy.
+        $runtimeAcl=Get-Acl -LiteralPath $target
+        $runtimeAcl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+        Set-Acl -LiteralPath $target -AclObject $runtimeAcl
+        Assert-ProtectedItem (Get-Item -LiteralPath $target -Force)
+    }
+    if ((Test-Path -LiteralPath $target -PathType Leaf) -and
+        (Get-FileHash -LiteralPath $source).Hash -eq (Get-FileHash -LiteralPath $target).Hash) {
+        Write-Host 'Optional user-provided video runtime preserved byte-for-byte.'
+    } else {
+        Write-Host 'Conflicting optional video runtime preserved in both locations; no overwrite.'
     }
 }
 
@@ -92,7 +175,8 @@ function Get-VerifiedService {
     $service = $matches[0]
     $raw = [string]$service.PathName
     $quoted = '"' + $exe + '"'
-    if ($raw -ne $quoted -or $service.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM') -or
+    $ownedLegacy = $null -ne $legacyMigration -and $raw -eq ('"' + $legacyExe + '"')
+    if (($raw -ne $quoted -and -not $ownedLegacy) -or $service.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM') -or
         [string]$service.ServiceType -notmatch 'Own Process' -or $service.StartMode -ne 'Auto') {
         throw 'A service named MTTFileManagerSearch has a different or insecure configuration. It has not been modified.'
     }
@@ -130,7 +214,7 @@ function Stop-VerifiedService {
 }
 
 function Close-ResidentApplication([bool]$ForceUnresponsive) {
-    if (-not (Get-Process -Name 'mtt-file-manager' -ErrorAction SilentlyContinue)) { return 0 }
+    if (-not (Get-Process -Name 'mtt-file-manager','BDExplorer' -ErrorAction SilentlyContinue)) { return 0 }
     # Use the same explicit Exit as the tray menu, not WM_CLOSE (which hides).
     # Hold a verified process handle across waiting and any explicit force action.
     Add-Type -TypeDefinition @'
@@ -178,6 +262,7 @@ public static class BdResidentSetupClose {
     sealed class Target {
         public uint Pid;
         public IntPtr Handle;
+        public string Expected;
         public bool Acknowledged;
     }
     static bool Alive(IntPtr handle) {
@@ -237,18 +322,24 @@ public static class BdResidentSetupClose {
             }
         }
     }
-    public static int Run(string expected, bool allowForce) {
+    public static int Run(string[] expected, bool allowForce) {
         var targets = new List<Target>();
         var clock = Stopwatch.StartNew();
         uint session = (uint)Process.GetCurrentProcess().SessionId;
         try {
-            foreach (Process process in Process.GetProcessesByName("mtt-file-manager")) {
+            // Only the two exact protected executable paths supplied by the
+            // verified installer count; a same basename elsewhere is untouched.
+            var seen = new HashSet<uint>();
+            foreach (string path in expected)
+            foreach (Process process in Process.GetProcessesByName(System.IO.Path.GetFileNameWithoutExtension(path))) {
                 using (process) {
                     uint pid = (uint)process.Id;
+                    if (seen.Contains(pid)) continue;
                     IntPtr handle = OpenProcess(QueryAndWait, false, pid);
                     if (handle == IntPtr.Zero) continue; // Exited or inaccessible; Setup keeps the file-in-use check.
                     try {
-                        if (!Alive(handle) || !ImageMatches(handle, expected)) continue;
+                        if (!Alive(handle) || !ImageMatches(handle, path)) continue;
+                        seen.Add(pid);
                         uint ownerSession;
                         if (!ProcessIdToSessionId(pid, out ownerSession)) {
                             if (!Alive(handle)) continue;
@@ -256,7 +347,7 @@ public static class BdResidentSetupClose {
                         }
                         if (ownerSession != session)
                             throw new InvalidOperationException("Installed BD Explorer is active in another Windows session.");
-                        targets.Add(new Target { Pid = pid, Handle = handle });
+                        targets.Add(new Target { Pid = pid, Handle = handle, Expected = path });
                         handle = IntPtr.Zero;
                     } finally { if (handle != IntPtr.Zero) CloseHandle(handle); }
                 }
@@ -289,7 +380,7 @@ public static class BdResidentSetupClose {
                 }
                 try {
                     if (!Alive(terminate)) continue;
-                    if (!ImageMatches(terminate, expected))
+                    if (!ImageMatches(terminate, target.Expected))
                         throw new InvalidOperationException("Resident process image changed.");
                     if (!TerminateProcess(terminate, 1) && Alive(terminate))
                         throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -306,25 +397,203 @@ public static class BdResidentSetupClose {
     }
 }
 '@
-    return [BdResidentSetupClose]::Run((Join-Path $expected 'mtt-file-manager.exe'), $ForceUnresponsive)
+    $paths = @($app)
+    if ($legacyMigration) { $paths += $legacyApp }
+    return [BdResidentSetupClose]::Run([string[]]$paths, $ForceUnresponsive)
+}
+
+
+function Set-VerifiedServiceImage($Service,[string]$Path) {
+    # ChangeServiceConfig through the supported CIM method preserves the SCM
+    # identity, LocalSystem account, automatic mode, DACL and search cache.
+    $result = Invoke-CimMethod -InputObject $Service -MethodName Change -Arguments @{ PathName = ('"'+$Path+'"') }
+    if ($result.ReturnValue -ne 0) { throw "Search service image change failed: $($result.ReturnValue)." }
+    $registered = Get-VerifiedService
+    if (-not $registered -or $registered.PathName -ne ('"'+$Path+'"')) {
+        throw 'Search service image path did not update to the verified file.'
+    }
+    return $registered
+}
+
+function Start-VerifiedService {
+    $controller = Get-Service -Name $serviceName
+    try {
+        if ($controller.Status -eq [ServiceProcess.ServiceControllerStatus]::Stopped) { $controller.Start() }
+        $controller.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(30))
+    } finally { $controller.Dispose() }
+    if (-not (Get-VerifiedService) -or (Get-Service -Name $serviceName).Status -ne 'Running') {
+        throw 'Search service did not remain running.'
+    }
+}
+
+function Remove-LegacyFile([string]$Relative) {
+    $path = Join-Path $legacyRoot $Relative
+    $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    if (-not $item) { return }
+    if ($item.PSIsContainer) { throw 'Expected a known legacy product file, not a directory.' }
+    Assert-ProtectedItem $item
+    [IO.File]::Delete($path)
+    if (Test-Path -LiteralPath $path) { throw 'Known legacy product file could not be removed.' }
+}
+function Complete-LegacyMigration {
+    if (-not $legacyMigration) { return }
+    Assert-InstalledHashes
+    $registered = Get-VerifiedService
+    if (-not $registered -or $registered.PathName -ne ('"'+$exe+'"') -or $registered.State -ne 'Running') {
+        throw 'New protected service must run before legacy cleanup.'
+    }
+    if (@(Get-CimInstance Win32_Process -Filter "Name='mtt-file-manager.exe'" |
+        Where-Object { $_.ExecutablePath -ieq $legacyApp }).Count) {
+        throw 'Legacy product is running again; old files were not removed.'
+    }
+    # The embedded scheduler migration has to finish for every owned legacy
+    # task. Independently reject a remaining exact old action before deleting
+    # the executable; do not inspect other users' profile folders.
+    $scheduler = New-Object -ComObject 'Schedule.Service'
+    $scheduler.Connect()
+    foreach ($task in $scheduler.GetFolder('\').GetTasks(1)) {
+        if ($task.Name.StartsWith('BDExplorer-Resident-',[StringComparison]::OrdinalIgnoreCase) -and
+            $task.Definition.RegistrationInfo.Description -ceq 'BD Explorer resident login (E3A9F1B2-7C4D-4E5F-8A1B-2C3D4E5F6A7B)') {
+            for($actionIndex=1;$actionIndex -le $task.Definition.Actions.Count;$actionIndex++){
+                $action=$task.Definition.Actions.Item($actionIndex)
+                if ($action.Type -eq 0 -and $action.Path -ieq $legacyApp) {
+                    throw 'An owned resident login task still points to the prior executable.'
+                }
+            }
+        }
+    }
+    # Only installed package paths, never arbitrary directories or recursive
+    # removal. The exact legacy AppId registration was verified before copy.
+    # A user-created file in either product directory is preserved.
+    $files = @(
+        'mtt-file-manager.exe','mtt-search-service.exe','pdfium.dll',
+        'mtt-updater.exe','mtt_explorer_command.dll','mtt-file-manager.identity.msix','unregister_sparse_package.ps1',
+        'LICENSE','NOTICE','THIRD_PARTY_NOTICES.md','README.md','VIDEO-RUNTIME.md',
+        'search_service_guard.ps1','cleanup_context_menu.ps1','restore_folder_integration.ps1',
+        'argus\Argus.exe','argus\Argus-0.10.1-source.zip','argus\Argus-bundle.json',
+        'argus\LICENSE.txt','argus\THIRD-PARTY-NOTICES.txt','argus\ARGUS-TAB-CANDIDATE.md'
+    )
+    # These runtime configuration files may have been customized. Remove an
+    # old copy only if the new installation holds identical bytes; otherwise
+    # preserve the legacy copy, not silently overwrite either version.
+    $runtimeConfig = @(
+        'mpv_ui\portable_config\input.conf','mpv_ui\portable_config\mpv.conf',
+        'mpv_ui\portable_config\scripts\autoload.lua','mpv_ui\portable_config\scripts\modernH.lua',
+        'mpv_ui\portable_config\scripts\vsr.lua','mpv_ui\portable_config\script-opts\osc.conf',
+        'mpv_ui\portable_config\fonts\Material-Design-Iconic-Font.ttf'
+    )
+    # These are exact redistributable license files from the released package.
+    $licenses = @(
+        'BETTEROFFICE-NOTICE.txt',
+        'BetterCopy-MIT.txt',
+        'DASHMAP-LICENSE.txt',
+        'EGUI-APACHE.txt',
+        'EGUI-MIT.txt',
+        'FLUENTUI-SYSTEM-ICONS-LICENSE.txt',
+        'GPL-2.0.txt',
+        'LGPL-2.1.txt',
+        'LUCIDE-LICENSE.txt',
+        'MATERIAL-DESIGN-ICONIC-FONT-NOTICE.txt',
+        'MPV-COPYRIGHT-NOTICE.txt',
+        'PCRE2-Unicode.txt',
+        'PCRE2.txt',
+        'PDFIUM-BINARIES-LICENSE.txt',
+        'PDFIUM-LICENSE.txt',
+        'PHOSPHOR-LICENSE.txt',
+        'PROVENANCE.md',
+        'QUICK-XML-LICENSE.txt',
+        'README.md',
+        'RUSQLITE-LICENSE.txt',
+        'SOLAR-ICONS-NOTICE.txt',
+        'SOURCE-AVAILABILITY.md',
+        'TABLER-ICONS-LICENSE.txt',
+        'TINY-SKIA-LICENSE.txt',
+        'UNRAR-LICENSE.txt',
+        'YRS-LICENSE.txt',
+        'ZIP-8-LICENSE.txt',
+        'ZLIB-RS-LICENSE.txt',
+        'ZSTD-LICENSE.txt',
+        'pdfium-win-x64\LICENSE',
+        'pdfium-win-x64\VERSION',
+        'pdfium-win-x64\args.gn',
+        'pdfium-win-x64\licenses\abseil.txt',
+        'pdfium-win-x64\licenses\agg23.txt',
+        'pdfium-win-x64\licenses\brotli.txt',
+        'pdfium-win-x64\licenses\dragonbox-Apache2-LLVM.txt',
+        'pdfium-win-x64\licenses\dragonbox-Boost.txt',
+        'pdfium-win-x64\licenses\fast_float.txt',
+        'pdfium-win-x64\licenses\freetype.txt',
+        'pdfium-win-x64\licenses\harfbuzz.txt',
+        'pdfium-win-x64\licenses\highway.txt',
+        'pdfium-win-x64\licenses\icu.txt',
+        'pdfium-win-x64\licenses\lcms.txt',
+        'pdfium-win-x64\licenses\libjpeg_turbo.ijg',
+        'pdfium-win-x64\licenses\libjpeg_turbo.md',
+        'pdfium-win-x64\licenses\libopenjpeg.txt',
+        'pdfium-win-x64\licenses\libyuv.txt',
+        'pdfium-win-x64\licenses\llvm-libc.txt',
+        'pdfium-win-x64\licenses\pdfium.txt',
+        'pdfium-win-x64\licenses\rust-library.html',
+        'pdfium-win-x64\licenses\simdutf.txt',
+        'pdfium-win-x64\licenses\zlib.txt'
+    )
+    foreach ($file in $files) { Remove-LegacyFile $file }
+    foreach ($file in $licenses) { Remove-LegacyFile ('third_party_licenses\'+$file) }
+    foreach ($file in $runtimeConfig) {
+        $old = Join-Path $legacyRoot $file
+        $new = Join-Path $expected $file
+        if ((Test-Path -LiteralPath $old -PathType Leaf) -and (Test-Path -LiteralPath $new -PathType Leaf)) {
+            if ((Get-FileHash -LiteralPath $old).Hash -eq (Get-FileHash -LiteralPath $new).Hash) {
+                Remove-LegacyFile $file
+            } else { Write-Host 'Customized legacy runtime configuration preserved in the old directory.' }
+        }
+    }
+    $oldRuntime = Join-Path $legacyRoot 'libmpv-2.dll'
+    $newRuntime = Join-Path $expected 'libmpv-2.dll'
+    if ((Test-Path -LiteralPath $oldRuntime -PathType Leaf) -and (Test-Path -LiteralPath $newRuntime -PathType Leaf) -and
+        (Get-FileHash -LiteralPath $oldRuntime).Hash -eq (Get-FileHash -LiteralPath $newRuntime).Hash) {
+        Remove-LegacyFile 'libmpv-2.dll'
+    }
+    # Remove only the old uninstaller named by prior exact uninstall
+    # registration, never wildcard deletion of unrelated unins*.exe.
+    Remove-LegacyFile $legacyMigration.Uninstaller
+    $stem = [IO.Path]::GetFileNameWithoutExtension($legacyMigration.Uninstaller)
+    Remove-LegacyFile ($stem+'.dat')
+    Remove-LegacyFile ($stem+'.msg')
+    foreach ($dir in @('mpv_ui\portable_config\scripts','mpv_ui\portable_config\fonts','mpv_ui\portable_config\script-opts',
+        'mpv_ui\portable_config','mpv_ui','argus','third_party_licenses\pdfium-win-x64\licenses',
+        'third_party_licenses\pdfium-win-x64','third_party_licenses','')) {
+        $path = if ($dir) { Join-Path $legacyRoot $dir } else { $legacyRoot }
+        if ((Test-Path -LiteralPath $path -PathType Container) -and
+            @(Get-ChildItem -LiteralPath $path -Force).Count -eq 0) {
+            Assert-ProtectedItem (Get-Item -LiteralPath $path -Force)
+            [IO.Directory]::Delete($path,$false)
+        }
+    }
+    Remove-ItemProperty -LiteralPath $productKey -Name $migrationMarker -ErrorAction SilentlyContinue
+    Remove-ItemProperty -LiteralPath $productKey -Name $migrationRunningMarker -ErrorAction SilentlyContinue
+    Write-Host 'Verified legacy product files removed; unknown/user files preserved.'
 }
 
 try {
     if ([IO.Path]::GetFullPath($InstallDirectory).TrimEnd('\') -ne $expected) {
         throw 'BD Explorer must use its exact protected Program Files directory.'
     }
-    Assert-ProtectedTree
+    $legacyMigration = Get-LegacyMigration
+    Assert-ProtectedTree $expected ($Phase -in @('Start','Validate','FinalizeMigration'))
+    if ($legacyMigration) { Assert-ProtectedTree $legacyRoot }
     $existing = Get-VerifiedService
     switch ($Phase) {
         'CloseResident' { exit (Close-ResidentApplication $false) }
         'CloseResidentForce' { exit (Close-ResidentApplication $true) }
         'Validate' {
+            if ($legacyMigration) { throw 'Finish the pending legacy directory upgrade before uninstalling.' }
             # Read-only trust/service preflight before invoking the installed
             # resident helper during uninstall. Do not stop or delete anything.
         }
         'Prepare' {
-            if ($existing) { Stop-VerifiedService }
-            else { Assert-FreshCacheFiles }
+            if (-not $existing) { Assert-FreshCacheFiles }
+            Save-LegacyMigration $existing
             if (-not (Test-Path -LiteralPath $expected)) {
                 # New install only. No permission changes to an existing directory.
                 $acl = [Security.AccessControl.DirectorySecurity]::new()
@@ -347,11 +616,11 @@ try {
                 $null = [IO.Directory]::CreateDirectory($expected, $acl)
                 Assert-ProtectedItem (Get-Item -LiteralPath $expected -Force)
             }
+            Copy-LegacyRuntime
+            if ($existing) { Stop-VerifiedService }
         }
         'Start' {
-            if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $ExpectedServiceSha256) {
-                throw 'Installed search service executable hash mismatch.'
-            }
+            Assert-InstalledHashes
             if (-not $existing) {
                 Assert-FreshCacheFiles
                 Remove-Item Env:MTT_SEARCH_ALLOW_UNSAFE_SERVICE_INSTALL -ErrorAction SilentlyContinue
@@ -360,28 +629,42 @@ try {
             }
             $registered = Get-VerifiedService
             if (-not $registered) { throw 'Search service did not register.' }
-            # Rename the display label only, after checking protected binary,
-            # exact path/LocalSystem account and DACL. Preserve ID and cache.
-            $displayName = 'BD Explorer Search Indexer'
-            if ($registered.DisplayName -ne $displayName) {
-                & "$env:SystemRoot\System32\sc.exe" config $serviceName displayname= $displayName
-                if ($LASTEXITCODE) { throw 'Search service display name update failed.' }
-                $registered = Get-VerifiedService
-                if (-not $registered -or $registered.DisplayName -ne $displayName) {
-                    throw 'Search service display name did not update.'
-                }
-            }
-            $controller = Get-Service -Name $serviceName
+            $legacyMoving = $registered.PathName -eq ('"'+$legacyExe+'"')
             try {
-                if ($controller.Status -eq [ServiceProcess.ServiceControllerStatus]::Stopped) {
-                    $controller.Start()
+                if ($legacyMoving) {
+                    if (-not $legacyMigration) { throw 'Unverified legacy service image.' }
+                    Stop-VerifiedService
+                    $registered = Set-VerifiedServiceImage $registered $exe
                 }
-                $controller.WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(30))
-            } finally { $controller.Dispose() }
-            if (-not (Get-VerifiedService) -or (Get-Service -Name $serviceName).Status -ne 'Running') {
-                throw 'Search service did not remain running.'
+                # Rename only the visible service label, preserving its identity/cache.
+                $displayName = 'BD Explorer Search Indexer'
+                if ($registered.DisplayName -ne $displayName) {
+                    & "$env:SystemRoot\System32\sc.exe" config $serviceName displayname= $displayName
+                    if ($LASTEXITCODE) { throw 'Search service display name update failed.' }
+                    $registered = Get-VerifiedService
+                    if (-not $registered -or $registered.DisplayName -ne $displayName) { throw 'Search service display name did not update.' }
+                }
+                Start-VerifiedService
+            } catch {
+                # The old payload is still in place. A failed relocation must
+                # not strand the user's original service or erase its cache.
+                $originalError = $_
+                if ($legacyMoving -and (Test-Path -LiteralPath $legacyExe -PathType Leaf)) {
+                    try {
+                        $current = Get-VerifiedService
+                        if ($current -and $current.PathName -eq ('"'+$exe+'"')) {
+                            Stop-VerifiedService
+                            $null = Set-VerifiedServiceImage $current $legacyExe
+                        }
+                        if ((Get-ItemPropertyValue -LiteralPath $productKey -Name $migrationRunningMarker -ErrorAction SilentlyContinue) -eq 1) {
+                            Start-VerifiedService
+                        }
+                    } catch { [Console]::Error.WriteLine('Legacy service rollback failed: '+$_.Exception.Message) }
+                }
+                throw $originalError
             }
         }
+        'FinalizeMigration' { Complete-LegacyMigration }
         'Uninstall' {
             if ($existing) {
                 Stop-VerifiedService
@@ -396,7 +679,7 @@ try {
             }
         }
     }
-    Write-Output "MTT search service guard $Phase succeeded."
+    Write-Output "BD Explorer search service guard $Phase succeeded."
     exit 0
 } catch {
     [Console]::Error.WriteLine($_.Exception.Message)

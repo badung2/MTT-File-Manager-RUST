@@ -127,12 +127,12 @@ fn main() {
                 eprintln!("[SERVICE] Failed to start service dispatcher: {}", e);
                 eprintln!("[SERVICE] If running from command line, use one of:");
                 eprintln!(
-                    "  mtt-search-service.exe install                 - Install as LocalSystem"
+                    "  BDExplorerSearchService.exe install                 - Install as LocalSystem"
                 );
                 eprintln!(
-                    "  mtt-search-service.exe uninstall               - Remove Windows service"
+                    "  BDExplorerSearchService.exe uninstall               - Remove Windows service"
                 );
-                eprintln!("  mtt-search-service.exe run-console             - Run in console mode");
+                eprintln!("  BDExplorerSearchService.exe run-console             - Run in console mode");
             }
         }
     }

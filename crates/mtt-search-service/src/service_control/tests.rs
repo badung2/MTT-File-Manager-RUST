@@ -58,3 +58,24 @@ fn reparse_point_is_rejected_when_symlink_creation_is_available() {
     let _ = std::fs::remove_dir(&directory);
     assert!(error.contains("reparse point"));
 }
+
+#[test]
+fn only_exact_branded_and_legacy_service_layouts_are_accepted() {
+    let root = Path::new(r"C:\Program Files");
+    for path in [
+        r"C:\Program Files\BD Explorer\BDExplorerSearchService.exe",
+        r"c:\program files\mtt file manager\MTT-SEARCH-SERVICE.EXE",
+    ] {
+        assert!(is_trusted_service_path(Path::new(path), root));
+    }
+    for path in [
+        r"C:\Program Files\BD Explorer\mtt-search-service.exe",
+        r"C:\Program Files\MTT File Manager\BDExplorerSearchService.exe",
+        r"C:\Program Files\BD Explorer\nested\BDExplorerSearchService.exe",
+        r"C:\Program Files\BD Explorer\other.exe",
+        r"C:\Program Files Malicious\BD Explorer\BDExplorerSearchService.exe",
+        r"C:\Users\Admin\BD Explorer\BDExplorerSearchService.exe",
+    ] {
+        assert!(!is_trusted_service_path(Path::new(path), root));
+    }
+}

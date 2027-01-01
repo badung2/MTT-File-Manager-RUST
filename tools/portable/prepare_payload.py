@@ -20,7 +20,9 @@ FORBIDDEN = {
     "libmpv-2.dll", "libmpv.dll", "malgun.ttf", "malgunbd.ttf",
     "segoeui.ttf", "seguiemj.ttf", "seguivar.ttf",
 }
-REQUIRED = {"mtt-file-manager.exe", "mtt-search-service.exe", "pdfium.dll", "LICENSE",
+PUBLIC_EXECUTABLES = {"mtt-file-manager.exe": "BDExplorer.exe",
+                      "mtt-search-service.exe": "BDExplorerSearchService.exe"}
+REQUIRED = {*PUBLIC_EXECUTABLES.values(), "pdfium.dll", "LICENSE",
             "NOTICE", "THIRD_PARTY_NOTICES.md"}
 RESERVED = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$", re.I)
 
@@ -68,6 +70,8 @@ def main():
         name = path.relative_to(source).as_posix()
         if name in SKIP:
             continue
+        # Cargo target names are internal. Brand the extracted files without changing their bytes.
+        name = PUBLIC_EXECUTABLES.get(name, name)
         validate(name)
         if path.name.casefold() in FORBIDDEN:
             raise ValueError("Optional/proprietary runtime must not be bundled: " + name)

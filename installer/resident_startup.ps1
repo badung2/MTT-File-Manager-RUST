@@ -5,8 +5,13 @@ $ProgressPreference='SilentlyContinue'
 Set-StrictMode -Version Latest
 $mode=$env:BD_EXPLORER_RESIDENT_MODE
 $root=[Environment]::GetFolderPath('ProgramFiles')
-$install=Join-Path $root 'MTT File Manager'
-$exe=Join-Path $install 'mtt-file-manager.exe'
+$legacyInstall=Join-Path $root 'MTT File Manager'
+$legacyExe=Join-Path $legacyInstall 'mtt-file-manager.exe'
+$brandedInstall=Join-Path $root 'BD Explorer'
+$brandedExe=Join-Path $brandedInstall 'BDExplorer.exe'
+$exe=$env:BD_EXPLORER_RESIDENT_EXE
+$branded=$exe -ieq $brandedExe
+$install=if($branded){$brandedInstall}elseif($exe -ieq $legacyExe){$legacyInstall}else{throw 'Unprotected resident executable.'}
 $prefix='BDExplorer-Resident-'
 $marker='BD Explorer resident login (E3A9F1B2-7C4D-4E5F-8A1B-2C3D4E5F6A7B)'
 $taskArgument='--resident-startup'
@@ -19,7 +24,7 @@ $principal=[Security.Principal.WindowsPrincipal]::new($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Resident login configuration requires the already elevated administrator.'
 }
-if ($mode -notin @('Enable','Disable','Uninstall') -or $env:BD_EXPLORER_RESIDENT_EXE -ine $exe) {
+if ($mode -notin @('Enable','Disable','Uninstall')) {
     throw 'Invalid resident login operation or unprotected executable.'
 }
 $generation=Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\MTT-File-Manager' -Name InstallGeneration
@@ -44,7 +49,7 @@ function Assert-ProtectedItem($item,[int]$mask) {
         }
     }
 }
-if ($mode -eq 'Enable') {
+function Assert-ProtectedInstallation {
     # Above Program Files reject unprivileged child replacement, not sibling creation.
     $ancestor=Get-Item -LiteralPath $root -Force
     Assert-ProtectedItem $ancestor $writeRights
@@ -64,6 +69,7 @@ if ($mode -eq 'Enable') {
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Installed executable missing.' }
 
 }
+if ($mode -eq 'Enable') { Assert-ProtectedInstallation }
 
 # The current elevated identity must also own the interactive desktop.
 # Do not create a logon task for an alternate administrator's credentials.
@@ -94,8 +100,10 @@ function Is-OwnedTask($task) {
             $definition.Actions.Count -ne 1 -or $definition.Triggers.Count -ne 1) { return $false }
         $action=$definition.Actions.Item(1)
         $trigger=$definition.Triggers.Item(1)
-        return ($action.Type -eq 0 -and $action.Path -ieq $exe -and
-            $action.Arguments -ceq $taskArgument -and $action.WorkingDirectory -ieq $install -and
+        $currentLayout=($action.Path -ieq $exe -and $action.WorkingDirectory -ieq $install)
+        $legacyLayout=($branded -and $action.Path -ieq $legacyExe -and $action.WorkingDirectory -ieq $legacyInstall)
+        return ($action.Type -eq 0 -and ($currentLayout -or $legacyLayout) -and
+            $action.Arguments -ceq $taskArgument -and
             $trigger.Type -eq 9 -and (Resolve-Sid $trigger.UserId) -ceq $owner -and
             $definition.Principal.LogonType -eq 3 -and $definition.Principal.RunLevel -eq 1 -and
             (Resolve-Sid $definition.Principal.UserId) -ceq $owner)
@@ -127,6 +135,99 @@ function Assert-TaskSettings($task) {
 $service=New-Object -ComObject 'Schedule.Service'
 $service.Connect()
 $folder=$service.GetFolder('\')
+
+function Is-LegacyTask($task) {
+    if (-not $branded -or -not (Is-OwnedTask $task)) { return $false }
+    $action=$task.Definition.Actions.Item(1)
+    return ($action.Path -ieq $legacyExe -and $action.WorkingDirectory -ieq $legacyInstall)
+}
+function Migrate-LegacyTasks {
+    if (-not $branded) { return }
+    # Existing per-SID tasks keep their original interactive principal,
+    # protected ACL, trigger, settings and enabled state. No password or new
+    # authorization is introduced for another account. Preflight every task
+    # that claims this product's exact old executable before changing any.
+    $records=@(foreach ($entry in $folder.GetTasks(1)) {
+        if ($entry.Name -ieq ($prefix+$sid)) {
+            if (-not (Is-OwnedTask $entry)) { throw 'A conflicting current-user resident task exists.' }
+            Assert-TaskAcl $entry
+            Assert-TaskSettings $entry
+        }
+        if (-not $entry.Name.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -or
+            $entry.Definition.RegistrationInfo.Description -cne $marker) { continue }
+        $d=$entry.Definition
+        $mentionsLegacy=$false
+        for($i=1;$i -le $d.Actions.Count;$i++){
+            $action=$d.Actions.Item($i)
+            if($action.Type -eq 0 -and $action.Path -ieq $legacyExe){$mentionsLegacy=$true;break}
+        }
+        if (-not $mentionsLegacy) { continue }
+        if (-not (Is-LegacyTask $entry)) { throw 'A purported legacy resident task has a conflicting identity. No tasks were modified.' }
+        Assert-TaskAcl $entry
+        Assert-TaskSettings $entry
+        [pscustomobject]@{Name=$entry.Name;Sid=(Resolve-Sid $d.Principal.UserId);Xml=$entry.Xml;
+            Sddl=$entry.GetSecurityDescriptor(7);Enabled=$entry.Enabled;NewXml=$null}
+    })
+    if ($records.Count -eq 0) { return }
+    # Even Disable may migrate other users' already-enabled owned tasks to
+    # the new executable, so validate the complete new protected payload.
+    if ($mode -ne 'Enable') { Assert-ProtectedInstallation }
+    $attempted=@()
+    try {
+        foreach($record in $records) {
+            $current=$folder.GetTask($record.Name)
+            if (-not (Is-LegacyTask $current) -or $current.Xml -cne $record.Xml -or
+                $current.Enabled -ne $record.Enabled -or $current.GetSecurityDescriptor(7) -cne $record.Sddl) {
+                throw 'Legacy resident task changed during migration preflight.'
+            }
+            Assert-TaskAcl $current
+            Assert-TaskSettings $current
+            $definition=$current.Definition
+            $action=$definition.Actions.Item(1)
+            $action.Path=$exe
+            $action.WorkingDirectory=$install
+            $definition.Settings.Enabled=$false
+            $attempted+=@($record)
+            # TASK_UPDATE | TASK_DONT_ADD_PRINCIPAL_ACE, update only this exact
+            # preflight task and create no automatic write ACE for its user.
+            $replacement=$folder.RegisterTaskDefinition($record.Name,$definition,20,$record.Sid,$null,3,$record.Sddl)
+            $record.NewXml=$replacement.Xml
+            if (-not (Is-OwnedTask $replacement) -or (Is-LegacyTask $replacement) -or $replacement.Enabled) {
+                throw 'Migrated resident task failed disabled identity verification.'
+            }
+            Assert-TaskAcl $replacement
+            Assert-TaskSettings $replacement
+            $replacement.Enabled=$record.Enabled
+            $record.NewXml=$replacement.Xml
+            if ($replacement.Enabled -ne $record.Enabled) { throw 'Could not preserve migrated resident enabled state.' }
+        }
+    } catch {
+        $original=$_
+        # Restore only registrations we actually updated. On concurrent
+        # ownership/definition changes, fail closed and leave that task alone.
+        for($i=$attempted.Count-1;$i -ge 0;$i--) {
+            $record=$attempted[$i]
+            try {
+                $current=$folder.GetTask($record.Name)
+                if ((Is-LegacyTask $current) -and $current.Xml -ceq $record.Xml -and $current.Enabled -eq $record.Enabled) { continue }
+                if ($null -eq $record.NewXml -or $current.Xml -cne $record.NewXml -or -not (Is-OwnedTask $current)) {
+                    throw 'Task changed concurrently; not overwritten by rollback.'
+                }
+                Assert-TaskAcl $current
+                $definition=$service.NewTask(0)
+                $definition.XmlText=$record.Xml
+                $definition.Settings.Enabled=$false
+                $restored=$folder.RegisterTaskDefinition($record.Name,$definition,20,$record.Sid,$null,3,$record.Sddl)
+                if (-not (Is-LegacyTask $restored) -or $restored.Enabled) { throw 'Legacy rollback identity check failed.' }
+                Assert-TaskAcl $restored
+                Assert-TaskSettings $restored
+                $restored.Enabled=$record.Enabled
+                if ($restored.Enabled -ne $record.Enabled) { throw 'Legacy rollback enabled state differs.' }
+            } catch { Write-Output "Resident task migration rollback failed: $_" }
+        }
+        throw $original
+    }
+}
 if ($mode -eq 'Uninstall') {
     # Preflight every candidate before any task is removed. A matching path
     # and marker are insufficient if a task's security or settings changed.
@@ -168,6 +269,7 @@ if ($mode -eq 'Uninstall') {
     }
     exit 0
 }
+Migrate-LegacyTasks
 $name=$prefix+$sid
 $task=$null
 foreach ($entry in $folder.GetTasks(1)) {

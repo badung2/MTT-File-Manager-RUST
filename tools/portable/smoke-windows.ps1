@@ -7,6 +7,11 @@ $ErrorActionPreference = 'Stop'
 $launcher = (Resolve-Path -LiteralPath $Launcher).Path
 $manifestLines = @(Get-Content -LiteralPath $Manifest)
 $archiveHash = $manifestLines[1].Split([char]9)[0]
+$payloadNames = @($manifestLines[2..($manifestLines.Count-1)] | ForEach-Object { $_.Split([char]9)[2] })
+if ('BDExplorer.exe' -cnotin $payloadNames -or 'BDExplorerSearchService.exe' -cnotin $payloadNames -or
+    'mtt-file-manager.exe' -in $payloadNames -or 'mtt-search-service.exe' -in $payloadNames) {
+    throw 'Portable payload executable branding is inconsistent.'
+}
 $cacheRoot = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'MTT-File-Manager-Portable-Admin'
 $cache = Join-Path $cacheRoot ('app-' + $archiveHash)
 if (Test-Path -LiteralPath $cache) { throw 'Smoke test requires untouched payload cache' }
@@ -191,7 +196,7 @@ public static class MttWindowIcons
         }
     }
 
-    $originalIds = @((Get-Process mtt-file-manager -ErrorAction SilentlyContinue).Id)
+    $originalIds = @((Get-Process BDExplorer -ErrorAction SilentlyContinue).Id)
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $proc = Start-Process -FilePath $linkPath -PassThru
     $app = $null
@@ -199,8 +204,8 @@ public static class MttWindowIcons
     try {
         while ($watch.Elapsed.TotalSeconds -lt 30) {
             if ($proc.HasExited) { throw "Launcher exited prematurely: $($proc.ExitCode)" }
-            $app = Get-Process mtt-file-manager -ErrorAction SilentlyContinue | Where-Object {
-                $_.Id -notin $originalIds -and $_.Path -eq (Join-Path $cache 'mtt-file-manager.exe')
+            $app = Get-Process BDExplorer -ErrorAction SilentlyContinue | Where-Object {
+                $_.Id -notin $originalIds -and $_.Path -eq (Join-Path $cache 'BDExplorer.exe')
             } | Select-Object -First 1
             if ($app) {
                 $window = [MttWindowIcons]::FindVisibleMainWindow([uint32]$app.Id)
@@ -208,7 +213,7 @@ public static class MttWindowIcons
             }
             Start-Sleep -Milliseconds 250
         }
-        if (-not $app -or $window -eq [IntPtr]::Zero) { throw 'Visible, uncloaked MTT File Manager window did not appear in 30s' }
+        if (-not $app -or $window -eq [IntPtr]::Zero) { throw 'Visible, uncloaked BD Explorer window did not appear in 30s' }
         Write-Host ('MTT actual process/window: {0:N3}s, PID {1}' -f $watch.Elapsed.TotalSeconds,$app.Id)
         # The process exists before its eframe creation callback completes.
         # Wait for both icons on the actual visible main window, not the startup window.

@@ -164,13 +164,9 @@ fn validate_windows_path_security(exe_path: &Path) -> Result<(), String> {
         )
     })?;
 
-    let expected_install_dir = canonical_program_files.join("MTT File Manager");
-    let actual_install_dir = canonical_exe
-        .parent()
-        .ok_or_else(|| "service executable has no parent directory".to_string())?;
-    if !paths_equivalent_case_insensitive(actual_install_dir, &expected_install_dir) {
+    if !is_trusted_service_path(&canonical_exe, &canonical_program_files) {
         return Err(format!(
-            "service executable is outside the trusted Program Files product directory: {}",
+            "service executable is outside the trusted Program Files product layout: {}",
             exe_path.display()
         ));
     }
@@ -185,6 +181,19 @@ fn validate_windows_path_security(exe_path: &Path) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn is_trusted_service_path(executable: &Path, program_files: &Path) -> bool {
+    // The two complete protected layouts are explicit. A renamed binary in
+    // an arbitrary Program Files subdirectory is not an installed service.
+    [
+        ("BD Explorer", "BDExplorerSearchService.exe"),
+        ("MTT File Manager", "mtt-search-service.exe"),
+    ]
+    .into_iter()
+    .any(|(directory, basename)| {
+        paths_equivalent_case_insensitive(executable, &program_files.join(directory).join(basename))
+    })
 }
 
 fn trusted_program_files_path() -> Result<PathBuf, String> {

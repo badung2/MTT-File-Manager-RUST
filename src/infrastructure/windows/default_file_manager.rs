@@ -83,8 +83,30 @@ pub fn registration_status() -> RegistrationStatus {
     }
 }
 
+/// Repoint owned exact legacy installed registrations for the current user.
+/// The installer calls this before removing the legacy executable.
+pub fn migrate_branded_installation() -> Result<(), RegistryActionError> {
+    let (old, new) = super::resident_autostart::branded_install_migration_pair()
+        .ok_or(RegistryActionError::Failed)?;
+    let changed = registration::migrate_installed_executable(&mut UserRegistry, &old, &new)
+        .map_err(|error| {
+            log::error!("[DEFAULT-FILE-MANAGER] Installed path migration failed: {error}");
+            RegistryActionError::Failed
+        })?;
+    if changed {
+        unsafe {
+            use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        }
+    }
+    Ok(())
+}
+
 /// Upgrade owned legacy or pre-network-location registrations before Shell launch requests.
 pub fn migrate_legacy_registration() -> Result<(), RegistryActionError> {
+    if super::resident_autostart::branded_install_migration_pair().is_some() {
+        migrate_branded_installation()?;
+    }
     let executable = std::env::current_exe().map_err(|_| RegistryActionError::Failed)?;
     if registration::needs_folder_command_upgrade(&UserRegistry, &executable) {
         apply_action(RegistryAction::UpgradeFolderCommands)?;
