@@ -76,6 +76,11 @@ const HARD_MEMORY_LIMIT_BYTES: u64 = 700 * 1024 * 1024;
 static WORKING_SET_TRIM_BLOCKED: AtomicBool = AtomicBool::new(false);
 static WORKING_SET_TRIM_EPOCH: AtomicU64 = AtomicU64::new(0);
 static WORKING_SET_TRIM_SUCCESS_COUNT: AtomicU64 = AtomicU64::new(0);
+static WORKING_SET_TRIM_API_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn working_set_trim_api_count() -> u64 {
+    WORKING_SET_TRIM_API_COUNT.load(Ordering::Acquire)
+}
 static LAST_EFFECTIVE_WORKING_SET_TRIM_BYTES: AtomicU64 = AtomicU64::new(0);
 static LAST_WORKING_SET_TRIM_REQUEST: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static WORKING_SET_TRIM_EXECUTION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -2702,6 +2707,7 @@ fn trim_process_working_set(reason: &str, scheduled_epoch: u64, require_minimize
             SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
         ) {
             Ok(()) => {
+                WORKING_SET_TRIM_API_COUNT.fetch_add(1, Ordering::AcqRel);
                 crate::infrastructure::diagnostic_logger::frame_trace::memory_trim_completed();
                 let after = current_process_memory_snapshot();
                 if let (Some(before), Some(after)) = (before, after) {

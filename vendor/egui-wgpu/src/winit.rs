@@ -31,6 +31,8 @@ struct SurfaceState {
     /// MTT patch: signature of the frame currently shown by this surface, or
     /// `None` when its contents are unknown (new or reconfigured swapchain).
     last_presented: std::cell::Cell<Option<(u64, u64)>>,
+    #[cfg(target_os = "windows")]
+    last_presented_texture_epoch: u64,
 }
 
 /// Everything you need to paint egui with [`wgpu`] on [`winit`].
@@ -307,6 +309,8 @@ impl Painter {
                 resize_buffers: None,
                 recreate_at: None,
                 last_presented: std::cell::Cell::new(None),
+                #[cfg(target_os = "windows")]
+                last_presented_texture_epoch: 0,
             },
         );
         let Some(width) = NonZeroU32::new(width) else {
@@ -533,7 +537,7 @@ impl Painter {
         // A texture id can keep its value while its pixels change. All
         // viewports share the renderer, even if this one cannot present.
         if !textures_delta.is_empty() {
-            crate::frame_skip::invalidate_presented_frames();
+            crate::frame_skip::invalidate_texture_content();
         }
         if !ready {
             if !textures_delta.is_empty() {
@@ -556,6 +560,36 @@ impl Painter {
                 clipped_primitives,
             )
         });
+        // The host may release a resident cloak early only after the current
+        // UI pass proves it would draw identical pixels on the same surface.
+        // Keep the normal forced Present below; do not bypass invalidation.
+        #[cfg(target_os = "windows")]
+        if viewport_id == ViewportId::ROOT
+            && let Some(hook) = crate::present_record::take_root_reuse_hook()
+        {
+            let serial = crate::present_record::last_normal_root_present_serial();
+            let state = self.surfaces.get(&viewport_id);
+            let size = state.map_or([0, 0], |state| [state.width, state.height]);
+            let receipt = if resize.is_some() || capture { "resize_or_capture" }
+                else if !textures_delta.is_empty() { "texture_delta" }
+                else if serial == 0 || serial != crate::present_record::last_root_present_serial() { "not_normal_present" }
+                else if let Some(state) = state {
+                    if state.needs_reconfigure || state.recreate_at.is_some() { "surface_changed" }
+                    else if state.last_presented_texture_epoch != crate::frame_skip::texture_epoch() { "textures_changed" }
+                    else if !frame_signature.is_some_and(|signature| state.last_presented.get().is_some_and(|(last, _)| signature == last)) { "pixels_changed" }
+                    else {
+                        use wgpu::hal::api::Dx12;
+                        let healthy = unsafe { render_state.device.as_hal::<Dx12>() }
+                            .is_some_and(|device| unsafe { device.raw_device().GetDeviceRemovedReason().is_ok() });
+                        let composed = healthy && unsafe { state.surface.as_hal::<Dx12>() }
+                            .is_some_and(|surface| surface.retained_composed_frame());
+                        if composed { "composed" } else { "composition_receipt_unavailable" }
+                    }
+                } else { "no_surface" };
+            // HAL guards have been dropped before the native callback.
+            hook(serial, size, receipt);
+        }
+
         if self
             .surfaces
             .get(&viewport_id)
@@ -818,6 +852,8 @@ impl Painter {
         surface_state
             .last_presented
             .set(frame_signature.map(|signature| (signature, present_epoch)));
+        #[cfg(target_os = "windows")]
+        { surface_state.last_presented_texture_epoch = crate::frame_skip::texture_epoch(); }
 
         vsync_sec
     }
@@ -851,7 +887,9 @@ impl Painter {
 }
 
 pub use crate::frame_skip::{invalidate_presented_frames, set_identical_frame_skip};
-pub use crate::present_record::{last_root_present_size, last_root_present_serial, set_root_present_hook};
+pub use crate::present_record::{last_root_present_size, last_root_present_serial, last_normal_root_present_serial, set_root_present_hook};
+#[cfg(target_os = "windows")]
+pub use crate::present_record::set_root_reuse_hook;
 
 /// MTT patch: `MTT_WGPU_ROOT_ALPHA=1` restores upstream behavior (an
 /// alpha-composited root swapchain) for A/B measurements.

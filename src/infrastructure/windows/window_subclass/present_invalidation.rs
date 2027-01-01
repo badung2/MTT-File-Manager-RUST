@@ -53,6 +53,11 @@ pub(super) fn observe(hwnd: HWND, msg: u32) {
         WM_PAINT => unsafe { GetUpdateRect(hwnd, None, false) }.as_bool(),
         _ => false,
     };
+    if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED)
+        || (msg == WM_SIZE && unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool() })
+    {
+        super::super::opening_motion::invalidate_retained_target(hwnd);
+    }
     if invalidates {
         eframe::egui_wgpu::winit::invalidate_presented_frames();
     }

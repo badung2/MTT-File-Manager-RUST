@@ -1035,7 +1035,7 @@ pub struct ImageViewerApp {
 mod folder_rows;
 mod helpers;
 pub(crate) use helpers::{
-    cancel_pending_working_set_trim_for_native_restore, visible_items_for_snapshot,
+    cancel_pending_working_set_trim_for_native_restore, visible_items_for_snapshot, working_set_trim_api_count,
     THUMBNAIL_SCROLL_SETTLING_DURATION,
 };
 pub mod sidebar_tree_state;

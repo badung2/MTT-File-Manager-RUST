@@ -157,3 +157,14 @@ callback. Deferred live resize still records its serial and size using its
 own completion contract. Existing identical-frame skipping, child viewports
 and default presentation remain unchanged. Native compositor motion runs
 independently of the application's render loop.
+
+### Warm resident repaint receipt
+
+The optional, one-shot root reuse hook runs only during the actual first root
+paint pass when its full pixel signature and texture generation match the
+previous normal root Present on the current, unreconfigured DX12 surface.
+The HAL must confirm its exact latest successful flip-model Present reached
+the display. A matching signature alone is not enough. This does not replace
+native present invalidation or skip the forced fresh paint on the normal
+resident-open path. Unknown receipts, live resize, changed textures or surface
+state preserve the existing fresh-Present readiness gate.

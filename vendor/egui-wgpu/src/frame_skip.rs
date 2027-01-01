@@ -16,6 +16,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static SKIP_ENABLED: AtomicBool = AtomicBool::new(false);
 /// Bumped whenever the OS may have discarded or invalidated presented content.
 static PRESENT_EPOCH: AtomicU64 = AtomicU64::new(0);
+static TEXTURE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn invalidate_texture_content() {
+    TEXTURE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    invalidate_presented_frames();
+}
+
+pub(crate) fn texture_epoch() -> u64 {
+    TEXTURE_EPOCH.load(Ordering::Acquire)
+}
 
 /// Opts this process into skipping identical frames.
 ///

@@ -33,10 +33,10 @@ pub(crate) fn finish_before_independent_surface(app: &ImageViewerApp) {
 
 /// Persist no new settings: just remember the exact eligible native root while
 /// this live session is hidden. The next launch checks current OS preference.
-pub(crate) fn remember_hidden(app: &ImageViewerApp, hwnd: HWND) {
+pub(crate) fn remember_hidden(app: &ImageViewerApp, hwnd: HWND, warm: bool) {
     opening_motion::remember_hidden(hwnd,
         root_eligible(app) && !opening_motion::independent_surface_visible(hwnd),
-        app.layout.saved_is_maximized);
+        app.layout.saved_is_maximized, warm);
 }
 
 /// Arm after ordinary tray-open logic, including its existing maximize request.

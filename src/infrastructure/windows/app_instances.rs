@@ -161,12 +161,20 @@ pub(crate) fn main_windows() -> Vec<HWND> {
 /// A bounded synchronous message also wakes a hidden/tray window. Foreground
 /// restoration is repeated by the newly launched process while it has focus.
 pub fn restore_main_window(hwnd: HWND) -> bool {
+    restore_main_window_with_elapsed(hwnd, 0)
+}
+
+pub fn restore_main_window_early(hwnd: HWND, elapsed_ms: u32) -> bool {
+    restore_main_window_with_elapsed(hwnd, elapsed_ms.saturating_add(1))
+}
+
+fn restore_main_window_with_elapsed(hwnd: HWND, early_ms_plus_one: u32) -> bool {
     let mut acknowledged = 0;
     let result = unsafe {
         SendMessageTimeoutW(
             hwnd,
             RESTORE_MESSAGE,
-            WPARAM(0),
+            WPARAM(early_ms_plus_one as usize),
             LPARAM(0),
             SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
             2_000,

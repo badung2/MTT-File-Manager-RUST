@@ -493,6 +493,35 @@ fn main() -> eframe::Result<()> {
         std::process::exit(code);
     }
 
+    // The ordinary shortcut usually just activates a registered live root.
+    // Skip cold-start setup for this handoff, but use the same preference
+    // decision and startup serialization; every explicit helper stays below.
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).is_none() {
+        use mtt_file_manager::infrastructure::windows::app_instances;
+        if app_instances::find_main_window().is_some() {
+            let lock = app_instances::StartupLock::acquire()
+                .map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
+            let prefs = read_early_preferences(&[
+                app_instances::ALWAYS_RESIDENT_KEY,
+                app_instances::ALLOW_MULTIPLE_INSTANCES_KEY,
+            ]);
+            let single = app_instances::always_resident(
+                prefs.get(app_instances::ALWAYS_RESIDENT_KEY).map(String::as_str),
+            ) || !app_instances::allows_multiple_instances(
+                prefs.get(app_instances::ALLOW_MULTIPLE_INSTANCES_KEY).map(String::as_str),
+            );
+            if single && let Some(hwnd) = app_instances::find_main_window() {
+                let elapsed = startup_start.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                if !app_instances::restore_main_window_early(hwnd, elapsed) {
+                    eprintln!("[INSTANCES] Existing instance did not respond; no duplicate was opened");
+                }
+                return Ok(());
+            }
+            drop(lock);
+        }
+    }
+
     // When running without a console (installed binary launched from shortcut),
     // reduce the default log level. Background worker threads continuously emit
     // log::info! which formats a String and acquires the global Stderr mutex.

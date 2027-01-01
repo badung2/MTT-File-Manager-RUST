@@ -98,7 +98,7 @@ pub fn handle_startup_sequence(
             if keep_hidden {
                 if let Some(hwnd) = app.native_hwnd {
                     crate::infrastructure::windows::system_tray::hide_window(hwnd);
-                    super::opening_motion::remember_hidden(app, hwnd);
+                    super::opening_motion::remember_hidden(app, hwnd, false);
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else {

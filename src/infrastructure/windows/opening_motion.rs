@@ -9,6 +9,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MK_MBUTTON, MK_XBUTTON1, MK_XBUTTON2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClientRect, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, KillTimer, PostMessageW, SetForegroundWindow, SetTimer, WM_APP,
     SystemParametersInfoW, ANIMATIONINFO, GW_OWNER, GWL_EXSTYLE,
@@ -172,7 +173,36 @@ const FAILED: u8 = 2;
 const CANCELLED: u8 = 3;
 
 #[derive(Clone, Copy)]
-struct HiddenTarget { hwnd: HWND, expect_maximized: bool }
+struct HiddenTarget { hwnd: HWND, expect_maximized: bool, retained: Option<RetainedTarget>, hidden_at: Instant }
+
+const RETAINED_WARM_LIMIT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct RetainedTarget {
+    serial: u64,
+    size: [u32; 2],
+    dpi: u32,
+    maximized: bool,
+    trim_count: u64,
+}
+
+impl RetainedTarget {
+    fn current(hwnd: HWND) -> Option<Self> {
+        let serial = eframe::egui_wgpu::winit::last_root_present_serial();
+        let size = client_size(hwnd)?;
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        if serial == 0 || dpi == 0 || unsafe { IsIconic(hwnd).as_bool() }
+            || eframe::egui_wgpu::winit::last_normal_root_present_serial() != serial
+            || eframe::egui_wgpu::winit::last_root_present_size() != Some(size) {
+            return None;
+        }
+        Some(Self { serial, size, dpi, maximized: unsafe { IsZoomed(hwnd).as_bool() },
+            trim_count: crate::app::state::working_set_trim_api_count() })
+    }
+    fn matches(self, current: Option<Self>, serial: u64, size: [u32; 2]) -> bool {
+        self.serial == serial && self.size == size && Some(self) == current
+    }
+}
 
 #[derive(Clone)]
 struct Submitted {
@@ -228,8 +258,22 @@ fn last_input_tick() -> Option<u32> {
 /// Only the owning application's actual hide path can mark an eligible root.
 /// A login-hidden startup may not have created its DComp surface yet; check
 /// its registered visual again at the user's actual open request.
-pub(crate) fn remember_hidden(hwnd: HWND, eligible: bool, expect_maximized: bool) {
-    RESIDENT.with(|state| state.borrow_mut().target = eligible.then_some(HiddenTarget { hwnd, expect_maximized }));
+pub(crate) fn remember_hidden(hwnd: HWND, eligible: bool, expect_maximized: bool, warm: bool) {
+    let retained = (eligible && warm && supports(hwnd))
+        .then(|| RetainedTarget::current(hwnd)).flatten();
+    RESIDENT.with(|state| state.borrow_mut().target = eligible.then_some(HiddenTarget { hwnd, expect_maximized, retained, hidden_at: Instant::now() }));
+}
+
+pub(crate) fn invalidate_retained_target(hwnd: HWND) {
+    RESIDENT.with(|state| {
+        let mut state = state.borrow_mut();
+        if let Some(target) = state.target.as_mut().filter(|target| target.hwnd == hwnd) {
+            target.retained = None;
+        }
+        if let Some(pending) = state.pending.as_mut().filter(|p| p.target.hwnd == hwnd) {
+            pending.target.retained = None;
+        }
+    });
 }
 
 /// Keep the existing native shown/maximized state so the renderer may paint,
@@ -294,9 +338,46 @@ pub(crate) fn arm_resident(hwnd: HWND) -> bool {
     });
     if armed {
         eframe::egui_wgpu::winit::set_root_present_hook(Some(on_root_present));
+        let reusable = RESIDENT.with(|state| state.borrow().pending.as_ref().is_some_and(|p|
+            p.target.hidden_at.elapsed() <= RETAINED_WARM_LIMIT
+                && p.target.retained.is_some_and(|r| Some(r) == RetainedTarget::current(hwnd))
+        ));
+        if reusable {
+            eframe::egui_wgpu::winit::set_root_reuse_hook(Some(on_root_reuse));
+        } else {
+            log::info!("[OPENING] resident retained fallback reason=hidden_target_changed");
+        }
         eframe::egui_wgpu::winit::invalidate_presented_frames();
     }
     armed
+}
+
+// This hook is issued only after a normal root UI pass matches the existing
+// pixels and DXGI verifies the same surface has a completed display receipt.
+fn on_root_reuse(serial: u64, size: [u32; 2], receipt: &'static str) {
+    if receipt != "composed" {
+        log::info!("[OPENING] resident retained fallback reason={receipt}");
+        return;
+    }
+    let pending = RESIDENT.with(|state| state.borrow().pending.clone());
+    let Some(pending) = pending.filter(|p| p.submitted.is_none() && !p.expired(Instant::now())) else { return; };
+    let hwnd = pending.target.hwnd;
+    let Some(retained) = pending.target.retained else { return; };
+    if pending.target.hidden_at.elapsed() > RETAINED_WARM_LIMIT || pending.after_serial != Some(serial) || !retained.matches(RetainedTarget::current(hwnd), serial, size)
+        || !at_final_client(pending.target, size) || independent_surface_visible(hwnd) {
+        return;
+    }
+    // If motion was requested but cannot be committed, preserve the ordinary
+    // C250 gate, not an accidental snap at the end of the old close.
+    let wants_motion = system_animation_enabled();
+    let started = wants_motion && start(hwnd);
+    if wants_motion && !started { return; }
+    let Some(pending) = take_pending(hwnd) else { return; };
+    let released = release_cloak(&pending);
+    if !released { finish_visual(hwnd); }
+    log::info!("[OPENING] resident compositor_motion={} completed=true uncloak={released} ready_ms={} effect_ms={} retained=true",
+        started && released, pending.since.elapsed().as_millis(),
+        if started && released { eframe::wgpu::hal::dx12::OPENING_ANIMATION_MILLISECONDS } else { 0 });
 }
 
 fn at_final_client(target: HiddenTarget, presented: [u32; 2]) -> bool {
@@ -415,6 +496,7 @@ fn take_pending(hwnd: HWND) -> Option<Pending> {
     if let Some(pending) = &pending {
         if let Some(frame) = &pending.submitted { frame.status.store(CANCELLED, Ordering::Release); }
         eframe::egui_wgpu::winit::set_root_present_hook(None);
+        eframe::egui_wgpu::winit::set_root_reuse_hook(None);
         unsafe { let _ = KillTimer(Some(hwnd), TIMEOUT_TIMER_ID); }
     }
     pending
@@ -470,6 +552,7 @@ pub(crate) fn forget(hwnd: HWND) {
         if state.uncloak_retry == Some(hwnd) { state.uncloak_retry = None; }
     });
     eframe::egui_wgpu::winit::set_root_present_hook(None);
+    eframe::egui_wgpu::winit::set_root_reuse_hook(None);
 }
 
 #[cfg(test)]
@@ -487,7 +570,7 @@ mod tests {
     }
     #[test]
     fn resident_open_does_not_accept_the_old_frame_or_a_frame_before_arming() {
-        let mut p = Pending { target: HiddenTarget { hwnd: HWND::default(), expect_maximized: false },
+        let mut p = Pending { target: HiddenTarget { hwnd: HWND::default(), expect_maximized: false, retained: None, hidden_at: Instant::now() },
             generation: 3, since: Instant::now(), after_serial: None, submitted: None, previous_foreground: HWND::default(), last_input: None };
         assert!(!p.fresh(8));
         p.after_serial = Some(8);
@@ -496,10 +579,27 @@ mod tests {
         assert!(p.fresh(9));
     }
     #[test]
+    fn retained_frame_requires_exact_geometry_dpi_present_and_no_trim() {
+        let ready = RetainedTarget { serial: 7, size: [800, 600], dpi: 96, maximized: false, trim_count: 3 };
+        assert!(ready.matches(Some(ready), 7, [800, 600]));
+        assert!(!ready.matches(None, 7, [800, 600]));
+        assert!(!ready.matches(Some(ready), 8, [800, 600]));
+        assert!(!ready.matches(Some(ready), 7, [801, 600]));
+        for dirty in [
+            RetainedTarget { serial: 8, ..ready },
+            RetainedTarget { size: [801, 600], ..ready },
+            RetainedTarget { dpi: 144, ..ready },
+            RetainedTarget { maximized: true, ..ready },
+            RetainedTarget { trim_count: 4, ..ready },
+        ] {
+            assert!(!ready.matches(Some(dirty), 7, [800, 600]));
+        }
+    }
+    #[test]
     fn stale_generation_or_timer_cannot_complete_the_next_open() {
         let hwnd = HWND(1 as *mut _);
         let now = Instant::now();
-        let mut p = Pending { target: HiddenTarget { hwnd, expect_maximized: false },
+        let mut p = Pending { target: HiddenTarget { hwnd, expect_maximized: false, retained: None, hidden_at: now },
             generation: 9, since: now, after_serial: Some(3), submitted: None, previous_foreground: HWND::default(), last_input: None };
         assert!(!p.accepts_ready(hwnd, 9));
         let status = Arc::new(AtomicU8::new(0));

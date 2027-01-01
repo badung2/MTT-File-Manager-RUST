@@ -307,7 +307,7 @@ impl ImageViewerApp {
         crate::infrastructure::windows::system_tray::hide_window(hwnd);
         #[cfg(all(windows, feature = "argus-experiment"))]
         self.argus_tab.hide();
-        crate::ui::app::opening_motion::remember_hidden(self, hwnd);
+        crate::ui::app::opening_motion::remember_hidden(self, hwnd, true);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         self.sync_to_tab();
         self.save_preferences();

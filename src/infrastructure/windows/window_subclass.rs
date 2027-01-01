@@ -429,6 +429,9 @@ extern "system" fn borderless_subclass_proc(
     }
 
     if msg == super::app_instances::RESTORE_MESSAGE {
+        if wparam.0 != 0 {
+            log::info!("[OPENING] early launcher handoff elapsed_ms={}", wparam.0.saturating_sub(1));
+        }
         super::system_tray::request_open(hwnd);
         return LRESULT(1);
     }
