@@ -316,7 +316,9 @@ pub fn track_window_state(app: &mut ImageViewerApp, ctx: &egui::Context) {
     if backgrounded != app.was_backgrounded {
         app.was_backgrounded = backgrounded;
         if backgrounded {
-            app.begin_background_memory_trim();
+            if !(app.resident_hidden && eframe::egui_wgpu::winit::resident_hidden_probe_enabled()) {
+                app.begin_background_memory_trim();
+            }
         } else {
             app.cancel_background_memory_trim();
         }

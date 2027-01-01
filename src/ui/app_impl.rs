@@ -240,6 +240,13 @@ impl ImageViewerApp {
 
 impl eframe::App for ImageViewerApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if self.resident_hidden && eframe::egui_wgpu::winit::resident_hidden_probe_active() {
+            input.events.clear();
+            input.events.push(egui::Event::PointerGone);
+            input.modifiers=egui::Modifiers::default();
+            input.hovered_files.clear();input.dropped_files.clear();
+            input.focused=false;
+        }
         crate::ui::components::settings_window::cancel_pending_scroll(ctx, input);
         crate::ui::components::copy_progress_panel::filter_held_keys(ctx, input);
     }
@@ -302,12 +309,27 @@ impl eframe::App for ImageViewerApp {
             self.argus_tab.prepare_hidden(ctx, self.native_hwnd, &self.app_state_db);
             self.argus_tab.hide();
         }
+        if self.resident_hidden && eframe::egui_wgpu::winit::resident_hidden_probe_enabled() {
+            if self.resident_retained_content_dirty() {
+                if let Some(hwnd)=self.native_hwnd {crate::infrastructure::windows::opening_motion::note_hidden_probe_content_change(hwnd);}
+            }
+            if !app::opening_motion::hidden_probe_eligible(self) {
+                eframe::egui_wgpu::winit::set_resident_hidden_probe(None);
+                if self.was_backgrounded && !self.background_memory_trim_active { self.begin_background_memory_trim(); }
+                log::info!("[OPENING] resident hidden probe disabled reason=ineligible_or_pressure");
+            } else if let Some(delay)=eframe::egui_wgpu::winit::resident_hidden_probe_repaint_after() {
+                ctx.request_repaint_after(delay.max(std::time::Duration::from_millis(16)));
+            }
+        }
         let viewport_visible = ctx.input(|input| input.viewport().visible().unwrap_or(true));
         let minimized = is_minimized_for_updates(
             self.layout.saved_is_minimized,
             layout_phase() == WindowLayoutPhase::Minimized,
         );
-        if self.resident_hidden || should_run_hidden_updates(viewport_visible, minimized) {
+        if (self.resident_hidden || should_run_hidden_updates(viewport_visible, minimized))
+            && !(eframe::egui_wgpu::winit::resident_hidden_probe_active()
+                && !ctx.input(|i|i.pointer.any_down()))
+        {
             self.run_background_updates(ctx, false);
         } else {
             self.run_deferred_post_load_visual_work();
@@ -316,9 +338,10 @@ impl eframe::App for ImageViewerApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        if self.window_exit_committed || self.resident_hidden {
-            return;
-        }
+        let hidden_probe=self.resident_hidden && eframe::egui_wgpu::winit::resident_hidden_probe_active()
+            && app::opening_motion::hidden_probe_eligible(self)
+            && !ui.ctx().input(|i|i.pointer.any_down());
+        if self.window_exit_committed || (self.resident_hidden && !hidden_probe) { return; }
         app::opening_motion::finish_before_independent_surface(self);
         // Vulkan and Glow explicitly opt out of DWM blending at startup.
         let alpha = frame
@@ -339,12 +362,12 @@ impl eframe::App for ImageViewerApp {
         }
         // Properties windows are separate viewports: keep them alive (and
         // serve their requests) even while the main window is minimized.
-        self.process_properties_requests();
-        crate::ui::components::properties_window::render(
-            self,
-            ui.ctx(),
-            alpha.is_some_and(|alpha| alpha.supported()),
-        );
+        if !hidden_probe {
+            self.process_properties_requests();
+            crate::ui::components::properties_window::render(
+                self,ui.ctx(),alpha.is_some_and(|alpha| alpha.supported()),
+            );
+        }
         if is_minimized_for_updates(
             self.layout.saved_is_minimized,
             layout_phase() == WindowLayoutPhase::Minimized,
@@ -357,7 +380,7 @@ impl eframe::App for ImageViewerApp {
         let ctx = &ctx_owned;
         // Real gap between painted frames (catches a window that stops painting
         // while the event loop keeps ticking).
-        self.track_paint_interval();
+        if !hidden_probe { self.track_paint_interval(); }
         crate::ui::video_overlay::begin_frame(ctx);
         ui.set_style(ctx.global_style());
         let t_frame_start = std::time::Instant::now();
@@ -386,8 +409,15 @@ impl eframe::App for ImageViewerApp {
         let is_in_size_move = is_in_size_move();
 
         diagnostic_frame.checkpoint("frame_input_setup");
+        if hidden_probe && self.resident_retained_content_dirty() {
+            if let Some(hwnd)=self.native_hwnd {crate::infrastructure::windows::opening_motion::note_hidden_probe_content_change(hwnd);}
+        }
         self.run_background_updates(ctx, true);
+        if hidden_probe && self.resident_retained_content_dirty() {
+            if let Some(hwnd)=self.native_hwnd {crate::infrastructure::windows::opening_motion::note_hidden_probe_content_change(hwnd);}
+        }
         app::opening_motion::invalidate_known_dirty_content(self);
+        if hidden_probe && !app::opening_motion::hidden_probe_eligible(self) {return;}
         diagnostic_frame.checkpoint("frame_background_updates");
 
         crate::ui::fonts::selection::poll(ctx, &self.app_state_db);
@@ -409,7 +439,7 @@ impl eframe::App for ImageViewerApp {
         // actually took 200ms+ due to OS paging / GPU wake after inactivity).
         let effective_frame_ms = frame_ms.max(self.last_actual_frame_ms);
 
-        if frame_ms > 0.0 {
+        if frame_ms > 0.0 && !hidden_probe {
             if self.frame_time_avg_ms <= 0.0 {
                 self.frame_time_avg_ms = frame_ms;
             } else {
@@ -674,7 +704,7 @@ impl eframe::App for ImageViewerApp {
         let explorer_input = !self.argus_tab.selected;
         #[cfg(not(all(windows, feature = "argus-experiment")))]
         let explorer_input = true;
-        if !is_in_size_move && explorer_input {
+        if !hidden_probe && !is_in_size_move && explorer_input {
             app::input::handle_input(self, ctx);
         }
 
@@ -820,7 +850,7 @@ impl eframe::App for ImageViewerApp {
         }
 
         // 10. Operations: Context Menu (Rendering & Actions)
-        if !self.global_search.active
+        if !hidden_probe && !self.global_search.active
             && !palette_blocks_frame
             && !dialog_blocks_frame
             && !cleanup_blocks_frame
@@ -1047,11 +1077,11 @@ impl eframe::App for ImageViewerApp {
             self.execute_palette_command(command, ctx);
         }
 
-        app::sync_file_typeahead_ime(self, ctx);
+        if !hidden_probe { app::sync_file_typeahead_ime(self, ctx); }
         diagnostic_frame.checkpoint("frame_overlays_and_actions");
         // PERF: Log total frame time when slow (helps diagnose post-inactivity freezes)
         let frame_total_ms = t_frame_start.elapsed().as_secs_f32() * 1000.0;
-        self.last_actual_frame_ms = frame_total_ms;
+        if !hidden_probe { self.last_actual_frame_ms = frame_total_ms; }
 
         if !self.layout.saved_is_minimized && frame_total_ms > 100.0 {
             log::warn!(
@@ -1063,7 +1093,20 @@ impl eframe::App for ImageViewerApp {
         crate::ui::performance_diagnostics::record_context(self, ctx);
         crate::ui::repaint_diagnostics::record_idle_frame(self, ctx);
         diagnostic_frame.finish(self.is_loading_folder, self.items.len(), self.generation);
-        self.last_ui_exit = Some(std::time::Instant::now());
+        if hidden_probe {
+            // Keep the ordinary listing freshness gates. If updates scheduled
+            // a reload, do not present an incomplete/stale hidden frame.
+            if app::opening_motion::hidden_probe_eligible(self) && !self.is_loading_folder
+                && !self.resident_retained_content_dirty()
+            {
+                eframe::egui_wgpu::winit::mark_resident_hidden_probe_ready();
+                log::info!("[OPENING] resident hidden probe UI ready cpu_ms={:.2}",frame_total_ms);
+            } else {
+                log::info!("[OPENING] resident hidden probe UI skipped reason=dirty_or_loading");
+            }
+        } else {
+            self.last_ui_exit = Some(std::time::Instant::now());
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

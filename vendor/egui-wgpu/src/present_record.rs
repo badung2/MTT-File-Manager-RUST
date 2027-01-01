@@ -47,6 +47,7 @@ pub(crate) fn take_root_reuse_hook() -> Option<fn(u64, [u32; 2], &'static str)> 
 #[cfg(target_os = "windows")]
 pub fn set_root_resident_hidden_paint_hold(held: bool) {
     ROOT_RESIDENT_HIDDEN_PAINT_HOLD.set(held);
+    if !held { crate::resident_hidden_probe::set_resident_hidden_probe(None); }
 }
 
 #[cfg(target_os = "windows")]

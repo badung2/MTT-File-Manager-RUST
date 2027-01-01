@@ -1068,6 +1068,17 @@ function Complete-CadenceRowEvidence($entry){
         $entry|Add-Member NoteProperty CenteredFramesAfterActualMove $afterMove.Count
         $entry|Add-Member NoteProperty NativePrepareSkips @($events|Where-Object {$_.Line -match 'resident prepare skipped'})
         $entry|Add-Member NoteProperty ExactNativeEvents $events
+        $hiddenPresents=@(foreach($line in $snapshot.Lines){
+            if($line -notmatch 'resident hidden probe present valid=true'){continue}
+            $t=[regex]::Match($line,'captured_at_epoch_ms=(\d+)')
+            if($t.Success){
+                $relative=[long]$t.Groups[1].Value-$entry.MarkEpochMs
+                if($relative -ge ($entry.RawHiddenRelativeMs-20) -and $relative -lt 0){
+                    [pscustomobject]@{RelativeMs=$relative;Line=$line}
+                }
+            }
+        })
+        $entry|Add-Member NoteProperty HiddenProbePresents $hiddenPresents
         $copy=@($results.InputChecks|Where-Object {$_.Stage -eq $entry.Stage -and $_.ActualFileCopy})
         $entry|Add-Member NoteProperty CopyVerified ($copy.Count -eq 1 -and $copy[0].CopySentCount -eq 1 -and $copy[0].SelectionEvidence.SelectedPixels -ge 0.80)
         Write-Host ($entry|ConvertTo-Json -Depth 8 -Compress)
@@ -1080,7 +1091,9 @@ function Test-CadenceRowFailed($entry){
         if(-not $effect -or $cases.Count -ne 1){return $true}
         $ready=if($effect.Retained){
             if($row.DirtyWhileHidden){return $true}
-            $row.NativeCompletionCount -eq 0 -and $row.RequestedDwellMs -lt 5000 -and $row.NativeGateCount -eq 1 -and [math]::Abs($effect.ReleaseMs-$row.GateEnterMs-$effect.ReadyMs) -le 25
+            $freshWarm=@($row.HiddenProbePresents|Where-Object {$_.RelativeMs -gt -5000})
+            $ageProven=$row.RequestedDwellMs -lt 5000 -or ($env:MTT_RESIDENT_HIDDEN_RENDER_1HZ -eq '1' -and $freshWarm.Count -gt 0)
+            $row.NativeCompletionCount -eq 0 -and $ageProven -and $row.NativeGateCount -eq 1 -and [math]::Abs($effect.ReleaseMs-$row.GateEnterMs-$effect.ReadyMs) -le 25
         }else{$row.NativeCompletionCount -eq 1 -and $done -and $done.GpuReady -and $done.DwmReady -and $done.Chronological -and $done.ElapsedMs -lt 550}
         $case=$cases[0]
         $moveBad=$row.PassiveMove -and ($row.PassiveMoveMs -lt ($effect.ReleaseMs-20) -or $row.PassiveMoveMs -gt ($effect.ReleaseMs+250) -or $row.CenteredFramesAfterActualMove -lt 1)

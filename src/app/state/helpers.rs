@@ -1266,7 +1266,9 @@ impl ImageViewerApp {
             .as_ref()
             .is_some_and(|snapshot| snapshot.is_loading_folder);
 
-        if self.is_in_restore_burst() {
+        if self.resident_hidden && eframe::egui_wgpu::winit::resident_hidden_probe_enabled() {
+            Some("resident-hidden-probe")
+        } else if self.is_in_restore_burst() {
             Some("restore-burst")
         } else if include_activity_grace
             && self.last_user_activity.elapsed() < WORKING_SET_TRIM_ACTIVITY_GRACE

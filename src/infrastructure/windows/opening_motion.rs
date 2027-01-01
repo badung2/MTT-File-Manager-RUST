@@ -173,7 +173,7 @@ const FAILED: u8 = 2;
 const CANCELLED: u8 = 3;
 
 #[derive(Clone, Copy)]
-struct HiddenTarget { hwnd: HWND, expect_maximized: bool, retained: Option<RetainedTarget>, hidden_at: Instant }
+struct HiddenTarget { hwnd: HWND, expect_maximized: bool, retained: Option<RetainedTarget>, hidden_at: Instant, retained_invalidated: bool }
 
 const RETAINED_WARM_LIMIT: Duration = Duration::from_secs(5);
 
@@ -280,7 +280,30 @@ pub(crate) fn remember_hidden(hwnd: HWND, eligible: bool, expect_maximized: bool
     if warm {
         log::info!("[OPENING] resident hidden frame captured={retained:?}");
     }
-    RESIDENT.with(|state| state.borrow_mut().target = eligible.then_some(HiddenTarget { hwnd, expect_maximized, retained, hidden_at: Instant::now() }));
+    RESIDENT.with(|state| state.borrow_mut().target = eligible.then_some(HiddenTarget { hwnd, expect_maximized, retained, hidden_at: Instant::now(), retained_invalidated:false }));
+}
+
+pub(crate) fn on_hidden_probe_present(serial:u64,size:[u32;2],composed_at_submit:bool) {
+    let target=RESIDENT.with(|state| state.borrow().target);
+    let Some(target)=target else {return;};
+    if unsafe {IsWindowVisible(target.hwnd).as_bool()} || !super::resident_autostart::initial_visibility_held(target.hwnd) {return;}
+    let current=RetainedTarget::current(target.hwnd).filter(|r|r.serial==serial&&r.size==size && !target.retained_invalidated);
+    RESIDENT.with(|state| {
+        let mut state=state.borrow_mut();
+        if let Some(hidden)=state.target.as_mut().filter(|h|h.hwnd==target.hwnd) {
+            hidden.retained=current;
+            hidden.hidden_at=Instant::now();
+        }
+    });
+    log::info!("[OPENING] resident hidden probe present valid={} composed_at_submit={} width={} height={}",current.is_some(),composed_at_submit,size[0],size[1]);
+}
+
+pub(crate) fn note_hidden_probe_content_change(hwnd: HWND) {
+    let was_valid=RESIDENT.with(|state|state.borrow().target.is_some_and(|h|h.hwnd==hwnd && !h.retained_invalidated));
+    if was_valid {
+        invalidate_retained_target(hwnd);
+        log::info!("[OPENING] resident hidden probe invalidated known_content_change");
+    }
 }
 
 pub(crate) fn invalidate_dirty_retained_content(hwnd: HWND) {
@@ -307,9 +330,11 @@ pub(crate) fn invalidate_retained_target(hwnd: HWND) {
         let mut state = state.borrow_mut();
         if let Some(target) = state.target.as_mut().filter(|target| target.hwnd == hwnd) {
             target.retained = None;
+            target.retained_invalidated = true;
         }
         if let Some(pending) = state.pending.as_mut().filter(|p| p.target.hwnd == hwnd) {
             pending.target.retained = None;
+            pending.target.retained_invalidated = true;
         }
     });
 }
@@ -617,7 +642,7 @@ mod tests {
     }
     #[test]
     fn resident_open_does_not_accept_the_old_frame_or_a_frame_before_arming() {
-        let mut p = Pending { target: HiddenTarget { hwnd: HWND::default(), expect_maximized: false, retained: None, hidden_at: Instant::now() },
+        let mut p = Pending { target: HiddenTarget { hwnd: HWND::default(), expect_maximized: false, retained: None, hidden_at: Instant::now(), retained_invalidated:false },
             generation: 3, since: Instant::now(), after_serial: None, submitted: None, previous_foreground: HWND::default(), last_input: None };
         assert!(!p.fresh(8));
         p.after_serial = Some(8);
@@ -650,7 +675,7 @@ mod tests {
     fn stale_generation_or_timer_cannot_complete_the_next_open() {
         let hwnd = HWND(1 as *mut _);
         let now = Instant::now();
-        let mut p = Pending { target: HiddenTarget { hwnd, expect_maximized: false, retained: None, hidden_at: now },
+        let mut p = Pending { target: HiddenTarget { hwnd, expect_maximized: false, retained: None, hidden_at: now, retained_invalidated:false },
             generation: 9, since: now, after_serial: Some(3), submitted: None, previous_foreground: HWND::default(), last_input: None };
         assert!(!p.accepts_ready(hwnd, 9));
         let status = Arc::new(AtomicU8::new(0));

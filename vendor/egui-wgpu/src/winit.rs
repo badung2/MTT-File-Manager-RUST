@@ -33,6 +33,8 @@ struct SurfaceState {
     last_presented: std::cell::Cell<Option<(u64, u64)>>,
     #[cfg(target_os = "windows")]
     last_presented_texture_epoch: u64,
+    #[cfg(target_os = "windows")]
+    last_frame_diagnostic: std::cell::Cell<Option<crate::frame_skip::FrameDiagnostic>>,
 }
 
 /// Everything you need to paint egui with [`wgpu`] on [`winit`].
@@ -114,6 +116,8 @@ impl Painter {
         profiling::function_scope!();
         // Reconfiguring may discard the swapchain contents: repaint next frame.
         surface_state.last_presented.set(None);
+        #[cfg(target_os = "windows")]
+        surface_state.last_frame_diagnostic.set(None);
 
         let SurfaceConfig {
             present_mode,
@@ -311,6 +315,8 @@ impl Painter {
                 last_presented: std::cell::Cell::new(None),
                 #[cfg(target_os = "windows")]
                 last_presented_texture_epoch: 0,
+                #[cfg(target_os = "windows")]
+                last_frame_diagnostic: std::cell::Cell::new(None),
             },
         );
         let Some(width) = NonZeroU32::new(width) else {
@@ -362,6 +368,8 @@ impl Painter {
             // The HWND still has its previous extent. Defer the exact-size
             // configuration until the first regular paint after the drag.
             surface_state.last_presented.set(None);
+        #[cfg(target_os = "windows")]
+        surface_state.last_frame_diagnostic.set(None);
             surface_state.needs_reconfigure = true;
             return;
         }
@@ -526,7 +534,11 @@ impl Painter {
         );
         #[cfg(not(target_os = "windows"))]
         let hold_hidden_root = false;
-        let ready = !hold_hidden_root && self.prepare_surface(viewport_id, window);
+        #[cfg(target_os = "windows")]
+        let hidden_probe = hold_hidden_root && crate::resident_hidden_probe::resident_hidden_probe_ready();
+        #[cfg(not(target_os = "windows"))]
+        let hidden_probe = false;
+        let ready = (!hold_hidden_root || hidden_probe) && self.prepare_surface(viewport_id, window);
 
         // Apply any runtime changes requested via `RenderState::surface_config`.
         // We diff against the already-applied values in `self.config.surface`
@@ -571,6 +583,11 @@ impl Painter {
                 clipped_primitives,
             )
         });
+        #[cfg(target_os = "windows")]
+        let frame_diagnostic = if viewport_id == ViewportId::ROOT {
+            self.surfaces.get(&viewport_id).and_then(|state| crate::frame_skip::FrameDiagnostic::capture(
+                [state.width,state.height],pixels_per_point,clear_color,clipped_primitives))
+        } else { None };
         // The host may release a resident cloak early only after the current
         // UI pass proves it would draw identical pixels on the same surface.
         // Keep the normal forced Present below; do not bypass invalidation.
@@ -587,7 +604,12 @@ impl Painter {
                 else if let Some(state) = state {
                     if state.needs_reconfigure || state.recreate_at.is_some() { "surface_changed" }
                     else if state.last_presented_texture_epoch != crate::frame_skip::texture_epoch() { "textures_changed" }
-                    else if !frame_signature.is_some_and(|signature| state.last_presented.get().is_some_and(|(last, _)| signature == last)) { "pixels_changed" }
+                    else if !frame_signature.is_some_and(|signature| state.last_presented.get().is_some_and(|(last, _)| signature == last)) {
+                        crate::frame_skip::FrameDiagnostic::compare(state.last_frame_diagnostic.get(),frame_diagnostic,state.last_presented.get().is_some(),frame_signature.is_some());
+                        if frame_signature.is_none() { "current_signature_unavailable" }
+                        else if state.last_presented.get().is_none() { "previous_signature_unavailable" }
+                        else { "signature_changed" }
+                    }
                     else {
                         use wgpu::hal::api::Dx12;
                         let healthy = unsafe { render_state.device.as_hal::<Dx12>() }
@@ -605,7 +627,7 @@ impl Painter {
             .surfaces
             .get(&viewport_id)
             .is_some_and(|surface_state| {
-                !surface_state.needs_reconfigure
+                !hidden_probe && !surface_state.needs_reconfigure
                     && crate::frame_skip::can_skip_frame(
                         frame_signature,
                         present_epoch,
@@ -695,6 +717,8 @@ impl Painter {
             }
             other => {
                 surface_state.last_presented.set(None);
+        #[cfg(target_os = "windows")]
+        surface_state.last_frame_diagnostic.set(None);
                 match (*self.config.on_surface_status)(&other) {
                     SurfaceErrorAction::Reconfigure => {
                         Self::configure_surface(surface_state, render_state, &self.config.surface);
@@ -864,7 +888,18 @@ impl Painter {
             .last_presented
             .set(frame_signature.map(|signature| (signature, present_epoch)));
         #[cfg(target_os = "windows")]
-        { surface_state.last_presented_texture_epoch = crate::frame_skip::texture_epoch(); }
+        {
+            surface_state.last_presented_texture_epoch = crate::frame_skip::texture_epoch();
+            surface_state.last_frame_diagnostic.set(frame_diagnostic);
+            if hidden_probe {
+                use wgpu::hal::api::Dx12;
+                let composed=unsafe { surface_state.surface.as_hal::<Dx12>() }
+                    .is_some_and(|surface| surface.retained_composed_frame());
+                crate::resident_hidden_probe::record_hidden_probe_present(
+                    crate::present_record::last_normal_root_present_serial(),
+                    [surface_state.width,surface_state.height],composed);
+            }
+        }
 
         vsync_sec
     }
@@ -901,6 +936,12 @@ pub use crate::frame_skip::{invalidate_presented_frames, set_identical_frame_ski
 pub use crate::present_record::{last_root_present_size, last_root_present_serial, last_normal_root_present_serial, set_root_present_hook};
 #[cfg(target_os = "windows")]
 pub use crate::present_record::{set_root_reuse_hook, set_root_resident_hidden_paint_hold};
+#[cfg(target_os = "windows")]
+pub use crate::resident_hidden_probe::{
+    begin_resident_hidden_probe, end_resident_hidden_probe, mark_resident_hidden_probe_ready,
+    resident_hidden_probe_active, resident_hidden_probe_enabled, resident_hidden_probe_opt_in,
+    resident_hidden_probe_ready, resident_hidden_probe_repaint_after, set_resident_hidden_probe,
+};
 
 /// MTT patch: `MTT_WGPU_ROOT_ALPHA=1` restores upstream behavior (an
 /// alpha-composited root swapchain) for A/B measurements.
