@@ -196,9 +196,13 @@ impl ImageViewerApp {
         let mut startup_preferences = startup_preferences;
         let mut fixed_startup_path =
             startup_preferences.prepare_fixed_startup(startup_folder_path.as_deref());
-        if let Some(session) = crate::app::tab_transfer::startup_session()
-            .or_else(crate::app::instance_sessions::startup_session)
-        {
+        if let Some(session) = crate::app::tab_transfer::startup_session().or_else(|| {
+            if startup_preferences.remember_last_workspace {
+                crate::app::instance_sessions::startup_session()
+            } else {
+                None
+            }
+        }) {
             startup_preferences.saved_tab_session = Some(session);
             fixed_startup_path = None;
             startup_folder_path = None;
@@ -270,6 +274,7 @@ impl ImageViewerApp {
             column_preferences,
             startup_location,
             startup_custom_path,
+            remember_last_workspace: _,
             date_format,
             tab_preferences,
             global_search_engine,

@@ -70,6 +70,7 @@ pub(super) struct StartupPreferences {
     pub(super) explorer_preferences: crate::app::explorer_preferences::ExplorerPreferences,
     pub(super) column_preferences: crate::domain::list_columns::ColumnPreferences,
     pub(super) startup_location: crate::app::startup_location::StartupLocation,
+    pub(super) remember_last_workspace: bool,
     pub(super) startup_custom_path: String,
     pub(super) tab_preferences: crate::app::tab_preferences::TabPreferences,
     pub(super) date_format: crate::domain::date_format::DateFormat,
@@ -415,6 +416,10 @@ impl StartupPreferences {
                     .get("startup_location")
                     .map(String::as_str)
                     .unwrap_or_default(),
+            ),
+            remember_last_workspace: crate::app::startup_location::remembers_workspace(
+                prefs.get(crate::app::startup_location::REMEMBER_WORKSPACE_KEY)
+                    .map(String::as_str),
             ),
             startup_custom_path: prefs
                 .get("startup_custom_path")

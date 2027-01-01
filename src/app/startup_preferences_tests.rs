@@ -275,6 +275,46 @@ fn previous_session_preserves_tab_and_panel_preferences() {
 }
 
 #[test]
+fn remember_workspace_defaults_on_and_an_explicit_off_starts_fresh() {
+    use crate::app::startup_location::REMEMBER_WORKSPACE_KEY;
+    use crate::domain::special_paths::COMPUTER_VIEW_ID;
+
+    let db = AppStateDb::new_in_memory().unwrap();
+    assert!(StartupPreferences::load(&db).remember_last_workspace);
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().to_string_lossy();
+    db.set_preference(REMEMBER_WORKSPACE_KEY, "false").unwrap();
+    assert!(!StartupPreferences::load(&db).remember_last_workspace);
+
+    let mut prefs = saved_workspace_preferences();
+    prefs.remember_last_workspace = StartupPreferences::load(&db).remember_last_workspace;
+    assert_eq!(
+        prefs.prepare_fixed_startup(None).as_deref(),
+        Some(COMPUTER_VIEW_ID)
+    );
+    assert_eq!(prefs.startup_location, StartupLocation::PreviousSession);
+    assert!(prefs.saved_tab_session.is_none());
+    assert!(!prefs.dual_panel_enabled);
+    assert!(prefs.dual_panel_inactive_path.is_none());
+
+    prefs.startup_location = StartupLocation::Custom;
+    prefs.startup_custom_path = path.to_string();
+    assert_eq!(
+        prefs.prepare_fixed_startup(None).as_deref(),
+        Some(path.as_ref())
+    );
+    // An explicit shell activation still chooses the requested folder.
+    assert_eq!(
+        prefs.prepare_fixed_startup(Some(r"D:\Documents")).as_deref(),
+        Some(r"D:\Documents")
+    );
+
+    db.set_preference(REMEMBER_WORKSPACE_KEY, "true").unwrap();
+    assert!(StartupPreferences::load(&db).remember_last_workspace);
+}
+
+#[test]
 fn shell_folder_takes_priority_in_fixed_location_mode() {
     let mut prefs = saved_workspace_preferences();
     prefs.startup_location = StartupLocation::Computer;

@@ -64,6 +64,7 @@ Beyond conventional file management, MTT offers tabbed navigation, side-by-side 
 - **Reuse open tabs** — Enable this option in **Settings > General** to avoid opening the same location twice in one tab bar. Use `+`, `Ctrl+T`, or **Duplicate tab** when you want a separate tab
 - **System tray** — Optionally send the main window to the notification area when closing it. A shared icon with an instance-count badge provides a menu organized by instance, tab, and panel; restore a specific location, restore all instances, or exit all instances
 - **Single or multiple instances** — Choose whether to allow multiple application instances in **Settings > General**. When disabled, launching MTT again restores the existing window, including from the system tray
+- **Keep last workspace** — In **Settings > General**, turn this off to start with one Explorer tab at your chosen startup location after closing the window. If the startup location is set to the previous session, this opens This PC instead. Active file operations and pending decisions are protected.
 - **Always on top** — Enable **Keep the window on top of other windows** in **Settings > General**
 
 #### Views and controls

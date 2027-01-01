@@ -2,6 +2,7 @@ use crate::app::state::ImageViewerApp;
 use eframe::egui;
 
 mod snapshot;
+mod workspace;
 
 fn close_routes_to_tray(minimize_to_tray: bool, explicit_exit: bool) -> bool {
     minimize_to_tray && !explicit_exit
@@ -307,6 +308,7 @@ impl ImageViewerApp {
         crate::infrastructure::windows::system_tray::hide_window(hwnd);
         #[cfg(all(windows, feature = "argus-experiment"))]
         self.argus_tab.hide();
+        self.reset_hidden_workspace_if_requested(ctx);
         crate::ui::app::opening_motion::remember_hidden(self, hwnd);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         self.sync_to_tab();

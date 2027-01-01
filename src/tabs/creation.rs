@@ -1,6 +1,21 @@
 use super::{TabManager, TabState, MAX_TABS};
 
 impl TabManager {
+    pub(crate) fn reset_workspace(&mut self, path: &str) -> Option<&mut TabState> {
+        let id = self.next_id;
+        self.next_id = id.checked_add(1)?;
+        let tab = if path == crate::domain::special_paths::COMPUTER_VIEW_ID {
+            TabState::new_at_computer(id)
+        } else {
+            TabState::new_at_path(id, path)
+        };
+        self.tabs = vec![tab];
+        self.active_tab = 0;
+        self.closed_tabs.clear();
+        self.explorer_placeholder = false;
+        Some(self.active_mut())
+    }
+
     pub(crate) fn can_append_tabs(&self, count: usize) -> bool {
         count > 0
             && count <= MAX_TABS.saturating_sub(self.visible_tabs().len())
@@ -59,6 +74,42 @@ impl TabManager {
 mod tests {
     use super::*;
     use crate::tabs::MAX_TABS;
+
+    #[test]
+    fn reset_discards_open_and_closed_workspace_state_without_reusing_tab_ids() {
+        let mut tabs = TabManager::new_at_path(r"C:\Old");
+        assert!(tabs.new_tab_at(r"C:\Old\Closed"));
+        assert!(!tabs.close_tab(1));
+        assert!(tabs.has_closed_tabs());
+        assert!(tabs.new_tab_at(r"C:\Old\Working"));
+        let former_id = tabs.active().id;
+        tabs.active_mut().navigate_to(r"C:\Old\Newer");
+        tabs.active_mut().search_query = "old query".into();
+        tabs.active_mut().scroll_offset_y = 120.0;
+        tabs.active_mut()
+            .multi_selection
+            .insert(r"C:\Old\Newer\old.txt".into());
+
+        let startup = r"C:\Start";
+        let fresh = tabs.reset_workspace(startup).unwrap();
+        assert!(fresh.id > former_id);
+        assert_eq!(fresh.path, startup);
+        assert_eq!(
+            fresh.navigation.current_path().map(String::as_str),
+            Some(startup)
+        );
+        assert!(!fresh.navigation.can_go_back());
+        assert!(fresh.search_query.is_empty() && fresh.multi_selection.is_empty());
+        assert_eq!(fresh.scroll_offset_y, 0.0);
+        assert_eq!(tabs.visible_tabs().len(), 1);
+        assert!(!tabs.has_closed_tabs());
+
+        let repeated = tabs
+            .reset_workspace(crate::domain::special_paths::COMPUTER_VIEW_ID)
+            .unwrap();
+        assert!(repeated.is_computer_view);
+        assert!(repeated.id > former_id + 1);
+    }
 
     #[test]
     fn background_tabs_preserve_selection_scroll_and_active_index() {

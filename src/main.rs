@@ -821,11 +821,13 @@ fn main() -> eframe::Result<()> {
             return Ok(());
         }
     }
+    use mtt_file_manager::app::startup_location::{remembers_workspace, REMEMBER_WORKSPACE_KEY};
     let instance_prefs = read_early_preferences(&[
         mtt_file_manager::infrastructure::windows::app_instances::ALLOW_MULTIPLE_INSTANCES_KEY,
         mtt_file_manager::infrastructure::windows::app_instances::ALWAYS_RESIDENT_KEY,
         mtt_file_manager::app::instance_sessions::KEY,
         "startup_location",
+        REMEMBER_WORKSPACE_KEY,
         mtt_file_manager::app::startup_font_prefetch::PREFERENCE_KEY,
     ]);
     use mtt_file_manager::infrastructure::windows::app_instances;
@@ -869,7 +871,10 @@ fn main() -> eframe::Result<()> {
             return Ok(());
         }
     }
-    if !task_manager && startup_folder.is_none() {
+    if !task_manager
+        && startup_folder.is_none()
+        && remembers_workspace(instance_prefs.get(REMEMBER_WORKSPACE_KEY).map(String::as_str))
+    {
         mtt_file_manager::app::instance_sessions::prepare_startup(
             instance_prefs
                 .get(mtt_file_manager::app::instance_sessions::KEY)

@@ -46,6 +46,10 @@ pub(super) const GENERAL: &[Group] = &[
                 ],
             ),
             (
+                "settings.remember_last_workspace",
+                &["settings.remember_last_workspace_description"],
+            ),
+            (
                 "settings.new_tab_location",
                 &[
                     "settings.new_tab_current",

@@ -39,6 +39,7 @@ pub fn render_general_settings_section(
 
     let startup_tabs_changed = Group::new(&t!("settings.group_startup_tabs")).show(ui, |card| {
         let startup = card.row(|ui| super::startup_date_settings::render_startup_row(ui, app));
+        card.row(|ui| render_remember_workspace_row(ui, app));
         let prefs = &mut app.tab_preferences;
         let location = card.row(|ui| super::tab_settings::render_location_row(ui, prefs));
         let activate = card.row(|ui| super::tab_settings::render_activate_row(ui, prefs));
@@ -126,6 +127,32 @@ pub fn render_general_settings_section(
         minimize_to_tray_changed,
         default_file_manager_action: default_file_manager.folder_action,
         win_e_action: default_file_manager.win_e_action,
+    }
+}
+
+fn render_remember_workspace_row(ui: &mut egui::Ui, app: &mut ImageViewerApp) {
+    use crate::app::startup_location::{remembers_workspace, REMEMBER_WORKSPACE_KEY};
+    use crate::infrastructure::app_state_db::PreferenceWriteOutcome;
+
+    // Write independently of session snapshots so another open instance cannot
+    // roll back a preference made here when it saves its own workspace.
+    let value = app.app_state_db.get_preference(REMEMBER_WORKSPACE_KEY);
+    let mut remember = remembers_workspace(value.as_deref());
+    if SettingRow::new(&t!("settings.remember_last_workspace"))
+        .icon(SettingsIcon::Tabs)
+        .description(&t!("settings.remember_last_workspace_description"))
+        .toggle(ui, &mut remember)
+        && (!app.app_state_db.is_on_primary_path()
+            || !matches!(
+                app.app_state_db.try_set_preference(
+                    REMEMBER_WORKSPACE_KEY,
+                    if remember { "true" } else { "false" },
+                ),
+                PreferenceWriteOutcome::Persisted
+            ))
+    {
+        app.notifications
+            .error(t!("settings.remember_last_workspace_save_failed").to_string());
     }
 }
 

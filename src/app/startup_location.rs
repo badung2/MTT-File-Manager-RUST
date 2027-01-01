@@ -1,6 +1,12 @@
 use crate::app::init_preferences::StartupPreferences;
 use crate::domain::special_paths::COMPUTER_VIEW_ID;
 
+pub const REMEMBER_WORKSPACE_KEY: &str = "remember_last_workspace";
+
+pub fn remembers_workspace(value: Option<&str>) -> bool {
+    value != Some("false")
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StartupLocation {
     #[default]
@@ -45,6 +51,11 @@ impl StartupLocation {
                 .unwrap_or_else(|| COMPUTER_VIEW_ID.to_owned()),
         )
     }
+
+    pub(super) fn fresh_path(self, custom_path: &str) -> String {
+        self.resolve(custom_path)
+            .unwrap_or_else(|| COMPUTER_VIEW_ID.to_owned())
+    }
 }
 
 impl StartupPreferences {
@@ -53,16 +64,16 @@ impl StartupPreferences {
         &mut self,
         requested_folder: Option<&str>,
     ) -> Option<String> {
-        if self.startup_location == StartupLocation::PreviousSession {
+        if self.remember_last_workspace && self.startup_location == StartupLocation::PreviousSession {
             return None;
         }
         let path = requested_folder
             .map(str::to_owned)
-            .or_else(|| self.startup_location.resolve(&self.startup_custom_path));
+            .unwrap_or_else(|| self.startup_location.fresh_path(&self.startup_custom_path));
         self.saved_tab_session = None;
         self.dual_panel_enabled = false;
         self.dual_panel_inactive_path = None;
-        path
+        Some(path)
     }
 }
 
