@@ -165,8 +165,8 @@ try {
     $old+=Start-Process -FilePath $exe -ArgumentList $argsOld -WorkingDirectory $install -PassThru
     if($Fixture -eq 'multiple'){
         $null=Wait-Value { Find-Window $old[0] $true } 'first installed window' 55
-        $second=(New-Item -ItemType Directory -Path (Join-Path $proof 'SecondWindow')).FullName
-        $old+=Start-Process -FilePath $exe -ArgumentList @('--open-folder',('"{0}"' -f $second)) -WorkingDirectory $install -PassThru
+        # Shell folder requests always hand off; a normal no-argument launch honors the multi-instance option.
+        $old+=Start-Process -FilePath $exe -WorkingDirectory $install -PassThru
     }
     foreach($instance in $old) {
         $hwnd=Wait-Value { Find-Window $instance $true } 'visible installed window' 55
