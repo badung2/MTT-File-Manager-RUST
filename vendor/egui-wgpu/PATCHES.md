@@ -168,3 +168,15 @@ the display. A matching signature alone is not enough. This does not replace
 native present invalidation or skip the forced fresh paint on the normal
 resident-open path. Unknown receipts, live resize, changed textures or surface
 state preserve the existing fresh-Present readiness gate.
+
+# Local ordinary resident hide paint hold
+
+eframe 0.35.0 reads the root's visibility before app logic. If that logic
+handles ordinary resident X-close, its final UI is empty but the cached visible
+flag can still cause a Present, replacing the last complete frame. The host
+sets a thread-local hold only for the ordinary eligible native root hide and
+clears it on the actual Show or destruction. The painter checks the current
+native visibility as well; a cold cloak, unknown/visible root, or child
+viewport must not skip. Shared texture deltas still upload, texture epochs
+and surface configuration changes still invalidate reuse, and the native
+restore retains its normal forced Present/readiness fallback.

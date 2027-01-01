@@ -39,7 +39,7 @@ public sealed class OpenAnimationCapture {
     }
     public sealed class CenteredSample {
         public double Ms,CenterAlpha,LeftAlpha,RightAlpha,TopAlpha,BottomAlpha,MinimumEdgeBaseline,LeftBaseline,RightBaseline,TopBaseline,BottomBaseline;
-        public bool Centered,ExactRootGeometry;
+        public bool Centered,ExactRootGeometry,ColorGates;
         public int ScaledActualStructure,StructureWitnesses;
         public string Image;
     }
@@ -271,11 +271,21 @@ public sealed class OpenAnimationCapture {
                    GetAncestor(WindowFromPoint(target),2)!=hwnd||!PassiveKeysReleased()){
                     Thread.Sleep(2);continue;
                 }
-                if(!SetCursorPos(x,y)||!GetCursorPos(out after)||after.X!=x||after.Y!=y||
-                   (before.X==after.X&&before.Y==after.Y)||GetForegroundWindow()!=hwnd||
-                   GetAncestor(WindowFromPoint(after),2)!=hwnd||!PassiveKeysReleased())
-                    throw new InvalidOperationException("Actual single passive cursor action not verified.");
-                result.PassiveMoveMs=ElapsedSinceMark();return result;
+                // Reserve the sampler before moving. Capture a real desktop
+                // frame immediately afterward, with a timestamp AFTER the
+                // actual input. The regular worker cannot interleave a
+                // previous (pre-move) bitmap or consume the reserved sample.
+                lock(sampleGate){
+                    if(GetForegroundWindow()!=hwnd||Hold(hwnd)||Cloak(hwnd)!=0||!IsWindowVisible(hwnd)||
+                       GetAncestor(WindowFromPoint(target),2)!=hwnd||!PassiveKeysReleased())continue;
+                    if(!SetCursorPos(x,y)||!GetCursorPos(out after)||after.X!=x||after.Y!=y||
+                       (before.X==after.X&&before.Y==after.Y)||GetForegroundWindow()!=hwnd||
+                       GetAncestor(WindowFromPoint(after),2)!=hwnd||!PassiveKeysReleased())
+                        throw new InvalidOperationException("Actual single passive cursor action not verified.");
+                    result.PassiveMoveMs=ElapsedSinceMark();
+                    CaptureSampleLocked(true);
+                }
+                return result;
             }
             Thread.Sleep(2);
         }while(wait.ElapsedMilliseconds<5000);
@@ -400,6 +410,7 @@ public sealed class OpenAnimationCapture {
     }
     readonly int width,height,left,top;
     readonly string destination,stage;
+    readonly object sampleGate=new object();
     readonly List<Frame> frames=new List<Frame>();
     readonly List<Bitmap> savedFrames=new List<Bitmap>();
     readonly List<double> savedTimes=new List<double>();
@@ -531,23 +542,29 @@ public sealed class OpenAnimationCapture {
         }
         return residual<=40;
     }
+    // Caller holds sampleGate. Timestamp acquisition, not encoding or
+    // analysis. All pixels come from the same real GDI desktop capture.
+    private double CaptureSampleLocked(bool actualPostMove){
+        double t=watch.Elapsed.TotalMilliseconds;
+        using(var b=Capture()){
+            var pix=Read(b);var f=new Frame{Ms=t,Pixels=pix};ObserveRootGeometry(f);frames.Add(f);
+            if(marked&&t>=markMs&&(actualPostMove||saved<(stage.StartsWith("bd-cadence-")?24:16))){
+                int changes=0;for(int i=0;i<pix.Length;i++)if(Dist(pix[i],original[i])>60)changes++;
+                if(actualPostMove||changes>Math.Max(8,pix.Length/30)){
+                    // The one explicit post-input sample has a reserved
+                    // additional slot, even when prior captures filled the cap.
+                    savedFrames.Add((Bitmap)b.Clone());savedTimes.Add(t);savedNativeFrames.Add(f);saved++;
+                }
+            }
+        }
+        return t;
+    }
     private void Run(){
         try{
             SetThreadDpiAwarenessContext(new IntPtr(-4));
             while(running){
-                double t=watch.Elapsed.TotalMilliseconds;
-                using(var b=Capture()){
-                    var pix=Read(b);var f=new Frame{Ms=t,Pixels=pix};ObserveRootGeometry(f);frames.Add(f);
-                    // Save the first actual desktop frames with a substantial
-                    // change, not synthetic screenshots or reconstructed frames.
-                    if(marked&&saved<(stage.StartsWith("bd-cadence-")?24:16)){
-                        int changes=0;for(int i=0;i<pix.Length;i++)if(Dist(pix[i],original[i])>60)changes++;
-                        if(changes>Math.Max(8,pix.Length/30)){
-                            // Encode after capture; do not slow compositor sampling.
-                            savedFrames.Add((Bitmap)b.Clone());savedTimes.Add(t);savedNativeFrames.Add(f);saved++;
-                        }
-                    }
-                }
+                double t;
+                lock(sampleGate){t=CaptureSampleLocked(false);}
                 try{TryObserveLauncher(t);}catch(System.ComponentModel.Win32Exception){}catch(InvalidOperationException){}
                 Thread.Sleep(4);
             }
@@ -611,10 +628,22 @@ public sealed class OpenAnimationCapture {
                 string name=stage+"-frame-"+i.ToString("D2")+"-"+Math.Round(elapsed).ToString("00000")+"ms.png";
                 using(var actual=new Bitmap(System.IO.Path.Combine(destination,name))){
                     var center=ProjectRegion(original,final,actual,x+w*44/100,y+h*57/100,x+w*68/100,y+h*83/100,8,8);
-                    var le=ProjectRegion(original,final,actual,x+2,y+h/8,x+7,y+h*7/8,2,10);
-                    var ri=ProjectRegion(original,final,actual,x+w-7,y+h/8,x+w-2,y+h*7/8,2,10);
-                    var to=ProjectRegion(original,final,actual,x+w/10,y+2,x+w*9/10,y+7,10,2);
-                    var bo=ProjectRegion(original,final,actual,x+w/10,y+h-7,x+w*9/10,y+h-2,10,2);
+                    // At late intermediate scale, a fixed 7-pixel strip
+                    // crosses the moving window edge. For actual cadence
+                    // captures sample only pixels predicted OUTSIDE the
+                    // approved geometry, using the measured center alpha.
+                    // An inset too narrow to witness remains insufficient.
+                    int edgeX=7,edgeY=7,near=2,step=2,along=10;
+                    if(stage.StartsWith("bd-cadence-")&&!Double.IsNaN(center.Alpha)&&center.Alpha>.15&&center.Alpha<.92){
+                        double inset=(1-(.95+.05*center.Alpha))*.5;
+                        edgeX=Math.Min(7,(int)Math.Floor(w*inset));
+                        edgeY=Math.Min(7,(int)Math.Floor(h*inset));
+                        near=1;step=1;along=5;
+                    }
+                    var le=ProjectRegion(original,final,actual,x+near,y+h/8,x+edgeX,y+h*7/8,step,along);
+                    var ri=ProjectRegion(original,final,actual,x+w-edgeX,y+h/8,x+w-near,y+h*7/8,step,along);
+                    var to=ProjectRegion(original,final,actual,x+w/10,y+near,x+w*9/10,y+edgeY,along,step);
+                    var bo=ProjectRegion(original,final,actual,x+w/10,y+h-edgeY,x+w*9/10,y+h-near,along,step);
                     double edges=Math.Max(Math.Max(le.Alpha,ri.Alpha),Math.Max(to.Alpha,bo.Alpha));
                     double minBase=Math.Min(Math.Min(le.Baseline,ri.Baseline),Math.Min(to.Baseline,bo.Baseline));
                     bool geometry=f.RootUncloaked&&f.RootHwnd==root.ToInt64()&&SameRect(f.RootBounds,bounds)&&SameRect(f.ClientBounds,client);
@@ -624,16 +653,14 @@ public sealed class OpenAnimationCapture {
                     int scaledStructure=CountScaledStructure(original,final,actual,pairs,x,y,w,h,center.Alpha);
                     bool centered=geometry&&center.Alpha>.15&&center.Alpha<.92&&edges<.18&&center.Alpha-edges>.12&&minBase>=.65
                         &&scaledStructure>=Math.Max(3,pairs.Count*.15);
+                    // Preserve the color/black/final gates on the SAME
+                    // actual capture even for the cadence 3-edge witness.
+                    Sample sample=Array.Find(result.Samples,v=>v.Ms==elapsed);
+                    if(sample==null)throw new InvalidOperationException("Missing matching actual centered-frame sample.");
+                    bool colors=sample.CoherentMixed>=sample.DiscriminatingPixels*.15
+                        &&sample.Black<sample.DiscriminatingPixels*.90&&sample.Final<sample.DiscriminatingPixels*.90;
                     if(centered){
-                        // Use precisely this captured frame. The old fixed-coordinate
-                        // spatial test is not valid when the approved scale moves
-                        // text and icons. Preserve ALL its color/black/final gates;
-                        // replace only the spatial witness with the stronger real
-                        // transformed-content + four-edge + geometry evidence.
-                        Sample sample=Array.Find(result.Samples,v=>v.Ms==elapsed);
-                        if(sample==null)throw new InvalidOperationException("Missing matching actual centered-frame sample.");
-                        centered=sample.CoherentMixed>=sample.DiscriminatingPixels*.15
-                            &&sample.Black<sample.DiscriminatingPixels*.90&&sample.Final<sample.DiscriminatingPixels*.90;
+                        centered=colors;
                         if(centered){
                             sample.CenteredCoherent=true;
                             result.CenteredOpeningFrames++;
@@ -642,7 +669,7 @@ public sealed class OpenAnimationCapture {
                                 result.FirstNonblankContentMs=elapsed;
                         }
                     }
-                    observations.Add(new CenteredSample{Ms=elapsed,CenterAlpha=center.Alpha,LeftAlpha=le.Alpha,RightAlpha=ri.Alpha,TopAlpha=to.Alpha,BottomAlpha=bo.Alpha,MinimumEdgeBaseline=minBase,LeftBaseline=le.Baseline,RightBaseline=ri.Baseline,TopBaseline=to.Baseline,BottomBaseline=bo.Baseline,Centered=centered,ExactRootGeometry=geometry,ScaledActualStructure=scaledStructure,StructureWitnesses=pairs.Count,Image=name});
+                    observations.Add(new CenteredSample{Ms=elapsed,CenterAlpha=center.Alpha,LeftAlpha=le.Alpha,RightAlpha=ri.Alpha,TopAlpha=to.Alpha,BottomAlpha=bo.Alpha,MinimumEdgeBaseline=minBase,LeftBaseline=le.Baseline,RightBaseline=ri.Baseline,TopBaseline=to.Baseline,BottomBaseline=bo.Baseline,Centered=centered,ExactRootGeometry=geometry,ColorGates=colors,ScaledActualStructure=scaledStructure,StructureWitnesses=pairs.Count,Image=name});
                 }
             }
         }
@@ -1001,6 +1028,7 @@ function Complete-CadenceRowEvidence($entry){
             $newShape=@($case.CenteredSamples|Where-Object {
                 if(-not $_ -or -not $_.ExactRootGeometry -or $_.Ms -lt $releaseMs -or $_.Ms -gt ($releaseMs+250+2*$case.MedianIntervalMs)){return $false}
                 if($_.Centered){return $true}
+                if(-not $_.ColorGates){return $false}
                 # Three individually sampled edges PLUS real transformed text/file-list
                 # structure are evidence of a centered transition, even if the fourth
                 # edge has insufficient discriminating pixels. Preserve raw baselines.
@@ -1020,7 +1048,12 @@ function Complete-CadenceRowEvidence($entry){
         $entry|Add-Member NoteProperty PrematureNativeVisibleSamples $early
         $authentic=@($case.Samples|Where-Object {$_ -and $_.Ms -ge $releaseMs -and $_.Black -lt $_.DiscriminatingPixels*.90 -and
             ($_.Final -ge $_.DiscriminatingPixels*.9 -or $_.ActualStructure -ge [math]::Max(3,$case.StructureWitnesses*.15))}|Select-Object -First 1)
-        $entry|Add-Member NoteProperty PostReleaseFirstContentMs $(if($authentic.Count -eq 1){$authentic[0].Ms}else{-1})
+        # A true centered actual frame is also a valid first-content witness
+        # even when the fixed-coordinate structure moves with the scale.
+        $firstAuthentic=-1
+        if($authentic.Count -eq 1){$firstAuthentic=$authentic[0].Ms}
+        foreach($shape in $newShape){if($firstAuthentic -lt 0 -or $shape.Ms -lt $firstAuthentic){$firstAuthentic=$shape.Ms}}
+        $entry|Add-Member NoteProperty PostReleaseFirstContentMs $firstAuthentic
         $entry|Add-Member NoteProperty GateEnterMs $(if($gates.Count -eq 1){$gates[0].RelativeMs}else{-1})
         $entry|Add-Member NoteProperty EarlyHandoff @($events|Where-Object {$_.Line -match 'early launcher handoff'})
         $entry|Add-Member NoteProperty RetainedFallback @($events|Where-Object {$_.Line -match 'retained fallback'})

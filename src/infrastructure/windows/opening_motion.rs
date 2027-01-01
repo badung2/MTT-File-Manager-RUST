@@ -199,6 +199,17 @@ impl RetainedTarget {
         Some(Self { serial, size, dpi, maximized: unsafe { IsZoomed(hwnd).as_bool() },
             trim_count: crate::app::state::working_set_trim_api_count() })
     }
+    fn rejection(self, current: Option<Self>, serial: u64) -> Option<&'static str> {
+        if self.serial != serial { return Some("hidden_present_serial_changed"); }
+        let Some(current) = current else { return Some("current_present_unavailable"); };
+        if self.serial != current.serial { Some("hidden_present_serial_changed") }
+        else if self.size != current.size { Some("hidden_size_changed") }
+        else if self.dpi != current.dpi { Some("hidden_dpi_changed") }
+        else if self.maximized != current.maximized { Some("hidden_maximized_changed") }
+        else if self.trim_count != current.trim_count { Some("hidden_working_set_trimmed") }
+        else { None }
+    }
+
     fn matches(self, current: Option<Self>, serial: u64, size: [u32; 2]) -> bool {
         self.serial == serial && self.size == size && Some(self) == current
     }
@@ -261,7 +272,34 @@ fn last_input_tick() -> Option<u32> {
 pub(crate) fn remember_hidden(hwnd: HWND, eligible: bool, expect_maximized: bool, warm: bool) {
     let retained = (eligible && warm && supports(hwnd))
         .then(|| RetainedTarget::current(hwnd)).flatten();
+    // Cold login hides never claim an already presented frame. The explicit
+    // native visibility hold belongs only to the owning root.
+    eframe::egui_wgpu::winit::set_root_resident_hidden_paint_hold(
+        eligible && warm && super::resident_autostart::initial_visibility_held(hwnd)
+    );
+    if warm {
+        log::info!("[OPENING] resident hidden frame captured={retained:?}");
+    }
     RESIDENT.with(|state| state.borrow_mut().target = eligible.then_some(HiddenTarget { hwnd, expect_maximized, retained, hidden_at: Instant::now() }));
+}
+
+pub(crate) fn invalidate_dirty_retained_content(hwnd: HWND) {
+    // This is separate from the ordinary readiness gate. A known change
+    // that hasn't reached the visible listing yet cannot use old pixels.
+    let had_retained = RESIDENT.with(|state| {
+        let state = state.borrow();
+        state.pending.as_ref().is_some_and(|p| p.target.hwnd == hwnd && p.target.retained.is_some())
+    });
+    if had_retained {
+        invalidate_retained_target(hwnd);
+        eframe::egui_wgpu::winit::set_root_reuse_hook(None);
+        log::info!("[OPENING] resident retained fallback reason=known_pending_content_change");
+    }
+}
+
+pub(crate) fn retained_content_pending(hwnd: HWND) -> bool {
+    RESIDENT.with(|state| state.borrow().pending.as_ref().is_some_and(|p|
+        p.target.hwnd == hwnd && p.target.retained.is_some() && p.submitted.is_none()))
 }
 
 pub(crate) fn invalidate_retained_target(hwnd: HWND) {
@@ -338,14 +376,22 @@ pub(crate) fn arm_resident(hwnd: HWND) -> bool {
     });
     if armed {
         eframe::egui_wgpu::winit::set_root_present_hook(Some(on_root_present));
-        let reusable = RESIDENT.with(|state| state.borrow().pending.as_ref().is_some_and(|p|
-            p.target.hidden_at.elapsed() <= RETAINED_WARM_LIMIT
-                && p.target.retained.is_some_and(|r| Some(r) == RetainedTarget::current(hwnd))
-        ));
-        if reusable {
-            eframe::egui_wgpu::winit::set_root_reuse_hook(Some(on_root_reuse));
+        let rejection = RESIDENT.with(|state| {
+            let state = state.borrow();
+            let Some(p) = state.pending.as_ref() else { return Some("no_pending"); };
+            if p.target.hidden_at.elapsed() > RETAINED_WARM_LIMIT { return Some("hidden_expired"); }
+            let Some(old) = p.target.retained else { return Some("hidden_capture_unavailable_or_invalidated"); };
+            let current = RetainedTarget::current(hwnd);
+            let reason = old.rejection(current, eframe::egui_wgpu::winit::last_root_present_serial());
+            if reason.is_some() {
+                log::info!("[OPENING] resident retained hidden={old:?} current={current:?}");
+            }
+            reason
+        });
+        if let Some(reason) = rejection {
+            log::info!("[OPENING] resident retained fallback reason={reason}");
         } else {
-            log::info!("[OPENING] resident retained fallback reason=hidden_target_changed");
+            eframe::egui_wgpu::winit::set_root_reuse_hook(Some(on_root_reuse));
         }
         eframe::egui_wgpu::winit::invalidate_presented_frames();
     }
@@ -553,6 +599,7 @@ pub(crate) fn forget(hwnd: HWND) {
     });
     eframe::egui_wgpu::winit::set_root_present_hook(None);
     eframe::egui_wgpu::winit::set_root_reuse_hook(None);
+    eframe::egui_wgpu::winit::set_root_resident_hidden_paint_hold(false);
 }
 
 #[cfg(test)]
@@ -582,6 +629,10 @@ mod tests {
     fn retained_frame_requires_exact_geometry_dpi_present_and_no_trim() {
         let ready = RetainedTarget { serial: 7, size: [800, 600], dpi: 96, maximized: false, trim_count: 3 };
         assert!(ready.matches(Some(ready), 7, [800, 600]));
+        assert_eq!(ready.rejection(Some(ready), 7), None);
+        assert_eq!(ready.rejection(Some(ready), 8), Some("hidden_present_serial_changed"));
+        assert_eq!(ready.rejection(None, 7), Some("current_present_unavailable"));
+        assert_eq!(ready.rejection(Some(RetainedTarget { trim_count: 4, ..ready }), 7), Some("hidden_working_set_trimmed"));
         assert!(!ready.matches(None, 7, [800, 600]));
         assert!(!ready.matches(Some(ready), 8, [800, 600]));
         assert!(!ready.matches(Some(ready), 7, [801, 600]));

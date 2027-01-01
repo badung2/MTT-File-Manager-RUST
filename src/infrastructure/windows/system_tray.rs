@@ -146,6 +146,7 @@ fn show_window_inner(hwnd: HWND, prepare_opening: bool) {
     // readiness preparation (or its safe fallback). Applies to login-hidden
     // and ordinary tray-resident roots; an immediate child reveal also wins.
     super::resident_autostart::release_initial_visibility(hwnd);
+    eframe::egui_wgpu::winit::set_root_resident_hidden_paint_hold(false);
     unsafe {
         if windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);

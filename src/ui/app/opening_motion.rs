@@ -47,9 +47,20 @@ pub(crate) fn arm_after_open(app: &ImageViewerApp, hwnd: HWND, ctx: &eframe::egu
         opening_motion::finish(hwnd);
         return;
     }
+    invalidate_known_dirty_content(app);
     if opening_motion::arm_resident(hwnd) {
         // One existing egui repaint deadline is only a fail-open, not a fade
         // loop. The exact native completion waiter posts the ready message.
         ctx.request_repaint_after(opening_motion::MAX_REVEAL_WAIT);
+    }
+}
+
+/// A watcher message may arrive after the native restore was armed but before
+/// the visible listing's background updates. Reject only the retained path.
+pub(crate) fn invalidate_known_dirty_content(app: &ImageViewerApp) {
+    if let Some(hwnd) = app.native_hwnd.filter(|hwnd| opening_motion::retained_content_pending(*hwnd)) {
+        if app.resident_retained_content_dirty() {
+            opening_motion::invalidate_dirty_retained_content(hwnd);
+        }
     }
 }

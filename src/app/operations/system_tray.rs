@@ -121,10 +121,28 @@ impl ImageViewerApp {
         true
     }
 
+    pub(crate) fn resident_retained_content_dirty(&self) -> bool {
+        // Hidden notify events are deliberately deferred, and watcher reload
+        // can be debounced. An equal UI hash alone cannot prove freshness
+        // while either queue contains a known listing change.
+        #[cfg(feature = "notify-watcher")]
+        if !self.deferred_fs_events.is_empty() || !self.fs_event_receiver.is_empty()
+            || self.watcher_overflow_reload_for.is_some()
+            || self.watcher_overflow_reload_inactive_for.is_some()
+        {
+            return true;
+        }
+        self.pending_auto_reload.iter().any(Option::is_some)
+            || self.directory_dirty_registry.is_dirty(std::path::Path::new(&self.navigation_state.current_path))
+            || self.dual_panel_inactive_state.as_ref().filter(|_| self.dual_panel_enabled)
+                .is_some_and(|panel| self.directory_dirty_registry.is_dirty(std::path::Path::new(&panel.path)))
+    }
+
     pub(crate) fn reveal_resident_window_geometry(&mut self, ctx: &egui::Context) {
         if std::mem::take(&mut self.resident_hidden) {
             if let Some(hwnd) = self.native_hwnd {
                 crate::infrastructure::windows::resident_autostart::release_initial_visibility(hwnd);
+                eframe::egui_wgpu::winit::set_root_resident_hidden_paint_hold(false);
             }
             if self.layout.saved_is_maximized {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
