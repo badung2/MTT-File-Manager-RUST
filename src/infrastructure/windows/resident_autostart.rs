@@ -375,7 +375,7 @@ mod tests {
 
     #[test]
     fn embedded_login_helper_fits_bounded_windows_command_line() {
-        let encoded_len = SCRIPT.replace("\r\n", "\n").encode_utf16().count().saturating_mul(2).div_ceil(3) * 4;
+        let encoded_len = encoded_embedded_command().expect("compiled resident helper must fit the process argument limit").len();
         assert!(encoded_len <= 30_000);
     }
 }
