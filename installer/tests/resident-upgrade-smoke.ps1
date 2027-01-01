@@ -129,17 +129,18 @@ from pathlib import Path
 p=Path(os.environ['BD_UPGRADE_PROBE_STATE'])
 folder=os.environ['BD_UPGRADE_PROBE_PIN']
 multi='true' if os.environ['BD_UPGRADE_PROBE_MULTI']=='1' else 'false'
+resident='false' if multi=='true' else 'true'
 if os.environ['BD_UPGRADE_PROBE_SEED']=='1':
     p.parent.mkdir(parents=True,exist_ok=True)
     with sqlite3.connect(p) as db:
         db.execute('CREATE TABLE IF NOT EXISTS user_preferences (key TEXT PRIMARY KEY,value TEXT)')
         db.execute('CREATE TABLE IF NOT EXISTS pinned_folders (path TEXT PRIMARY KEY,display_name TEXT NOT NULL,position INTEGER NOT NULL DEFAULT 0)')
-        db.executemany('INSERT OR REPLACE INTO user_preferences VALUES (?,?)', [('minimize_to_tray','true'),('allow_multiple_instances',multi),('installer_upgrade_probe','keep-me')])
+        db.executemany('INSERT OR REPLACE INTO user_preferences VALUES (?,?)', [('minimize_to_tray',resident),('allow_multiple_instances',multi),('installer_upgrade_probe','keep-me')])
         db.execute('INSERT OR REPLACE INTO pinned_folders VALUES (?,?,?)',(folder,'Installer proof favorite',0))
 else:
     with sqlite3.connect(p.as_uri()+'?mode=ro',uri=True) as db:
         assert db.execute("SELECT value FROM user_preferences WHERE key='installer_upgrade_probe'").fetchone()==('keep-me',)
-        assert db.execute("SELECT value FROM user_preferences WHERE key='minimize_to_tray'").fetchone()==('true',)
+        assert db.execute("SELECT value FROM user_preferences WHERE key='minimize_to_tray'").fetchone()==(resident,)
         assert db.execute("SELECT display_name FROM pinned_folders WHERE path=?",(folder,)).fetchone()==('Installer proof favorite',)
 '@ | & python.exe '-'
     if($LASTEXITCODE){throw 'Existing user preferences/favorite were not preserved.'}
@@ -148,6 +149,7 @@ $folder=(New-Item -ItemType Directory -Path (Join-Path $proof 'ExistingFavorite'
 $old=@()
 $owned=@()
 $control=$null
+$other=$null
 $new=$null
 try {
     Quiet-Setup $PreviousInstaller 'install-previous'
@@ -156,6 +158,9 @@ try {
     $controlDir=(New-Item -ItemType Directory -Path (Join-Path $proof 'Standalone')).FullName
     Copy-Item -LiteralPath $argusExe -Destination $controlDir
     $control=Start-Process -FilePath (Join-Path $controlDir 'Argus.exe') -ArgumentList @('--identifier',('dev.argus.installerprobe.'+[Guid]::NewGuid().ToString('N')),'--opaque-window','--hidden') -WorkingDirectory $controlDir -PassThru
+    $unrelatedPath=Join-Path $controlDir 'mtt-file-manager.exe'
+    Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\ping.exe') -Destination $unrelatedPath
+    $other=Start-Process -FilePath $unrelatedPath -ArgumentList @('-t','127.0.0.1') -WindowStyle Hidden -PassThru
     $argsOld=if($Fixture -eq 'visible-argus'){@('--task-manager')}else{@('--open-folder',('"{0}"' -f $folder))}
     $old+=Start-Process -FilePath $exe -ArgumentList $argsOld -WorkingDirectory $install -PassThru
     if($Fixture -eq 'multiple'){
@@ -175,11 +180,11 @@ try {
             $null=Wait-Value { Find-Window $instance $false } 'same-PID resident hidden after X' 12
         }
     }
-    if($control.HasExited){throw 'Standalone Argus did not initialize; invalid positive control.'}
+    if($control.HasExited -or $other.HasExited){throw 'An unrelated-process positive control did not initialize.'}
     foreach($instance in $old+$owned){if($instance.HasExited){throw 'Existing app or owned Argus exited before upgrade.'}}
     $upgradeMs=Invoke-WizardUpgrade $Installer
     foreach($instance in $old+$owned){if(-not $instance.WaitForExit(5000)){throw "Existing owned process survived upgrade: $($instance.Id)"}}
-    if($control.HasExited){throw 'Upgrade closed unrelated standalone Argus.'}
+    if($control.HasExited -or $other.HasExited){throw 'Upgrade closed an unrelated process.'}
     foreach($name in @('mtt-file-manager.exe','mtt-search-service.exe','pdfium.dll')){
         if((Get-FileHash -LiteralPath (Join-Path $install $name)).Hash -ne
             (Get-FileHash -LiteralPath (Join-Path $ReleaseDirectory $name)).Hash){throw "New installed bytes mismatch: $name"}
@@ -199,13 +204,13 @@ try {
         throw 'Uninstall left app or search service.'
     }
     Assert-Prefs $false
-    if($control.HasExited){throw 'Standalone Argus did not survive installer lifecycle.'}
+    if($control.HasExited -or $other.HasExited){throw 'An unrelated process did not survive installer lifecycle.'}
     [ordered]@{Fixture=$Fixture;WizardMs=$upgradeMs;ExistingAppPids=@($old.Id);OwnedArgusPids=@($owned.Id);
         OldAppSha=$PreviousAppSha;NewAppSha=(Get-FileHash -LiteralPath (Join-Path $ReleaseDirectory 'mtt-file-manager.exe')).Hash;
-        StandaloneArgusSurvived=$true;PreferencesAndFavoritePreserved=$true;UninstallPassed=$true} |
+        StandaloneArgusSurvived=$true;UnrelatedSameNameSurvived=$true;PreferencesAndFavoritePreserved=$true;UninstallPassed=$true} |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $proof 'verified.json') -Encoding UTF8
 } finally {
-    foreach($p in @($old)+@($owned)+@($new,$control)){
+    foreach($p in @($old)+@($owned)+@($new,$control,$other)){
         if($p -and -not $p.HasExited){$p.Kill();$null=$p.WaitForExit(5000)}
     }
 }
