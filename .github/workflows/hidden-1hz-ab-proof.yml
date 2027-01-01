@@ -1,0 +1,124 @@
+name: BD Explorer exact 1Hz A/B proof-only with vendor diagnostics
+on:
+  push:
+    branches: [magi/20270101-hidden-1hz-ab-proof]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  one-hz-resident-ab:
+    name: Same-binary 1Hz A/B ${{ matrix.mode }} / ${{ matrix.pointer }}
+    runs-on: windows-2025
+    env:
+      BD_EXPLORER_EMBEDDED_ARGUS_SHA256: '9495514a9b65b47d75745a559a534586778f04a621d057ac6b96060af8831344'
+      MTT_RESIDENT_FRAME_DIAGNOSTIC: '1'
+      RUST_LOG: 'warn,wgpu_hal::vulkan::conv=error,mtt_file_manager=info,egui_wgpu::frame_skip=info'
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [max, normal]
+        pointer: [still, hover]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18381180183'
+          path: tested-release
+          run-id: 53084570962
+          github-token: ${{ github.token }}
+      - &setup_artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18381320035'
+          path: installer-output
+          run-id: 53084570962
+          github-token: ${{ github.token }}
+      - &verify_artifacts
+        name: Verify exact built release and packaged setup
+        run: |
+          $matches = @(Get-ChildItem -LiteralPath tested-release -Recurse -Filter mtt-file-manager.exe -File)
+          if ($matches.Count -ne 1) { throw 'Expected one candidate app.' }
+          $manifest = Get-Content -LiteralPath installer-output/sha256.json -Raw | ConvertFrom-Json
+          if ($manifest.commit -ne 'a1949d1409d87db9ffbfe7ae322ffe7ae0eab609') { throw 'Artifact candidate commit mismatch.' }
+          if ($manifest.argus_binary_sha256 -ne $env:BD_EXPLORER_EMBEDDED_ARGUS_SHA256) { throw 'Packaged Argus digest does not match the compiled-in build value.' }
+          foreach ($name in @('mtt-file-manager.exe','mtt-search-service.exe','pdfium.dll')) {
+            if ((Get-FileHash -LiteralPath (Join-Path $matches[0].Directory.FullName $name)).Hash -ne $manifest.binaries.$name) { throw "Candidate binary changed: $name" }
+          }
+          if ((Get-FileHash -LiteralPath installer-output/BD-Explorer-Setup-x64.exe).Hash -ne $manifest.setup) { throw 'Candidate Setup changed.' }
+          if($manifest.setup -ne '1671d1f4adf05b50311a1cc85d2960a8da57b59d3dd514bec397426023d3a1b1' -or $manifest.binaries.'mtt-file-manager.exe' -ne 'ad0736b18442ba172ac560d0496b2e4da6a6efcedfd06be54143d6ea1bf908d3'){throw 'Exact immutable artifact pin mismatch.'}
+          "BD_RELEASE_DIR=$($matches[0].Directory.FullName)" >> $env:GITHUB_ENV
+          Get-Content installer-output/sha256.json
+      - name: Run ON and OFF consecutively on the actual same Windows runner and binary
+        run: |
+          $m = '${{ matrix.mode }}'
+          $p = '${{ matrix.pointer }}'
+          $order = if (($m -eq 'normal') -xor ($p -eq 'hover')) { @('ON','OFF') } else { @('OFF','ON') }
+          # Only paths proven absent on this disposable CI VM may be moved.
+          # Uninstaller intentionally preserves its user profile and search cache.
+          $ErrorActionPreference='Stop'
+          if($env:GITHUB_ACTIONS -ne 'true' -or -not $env:RUNNER_TEMP){throw 'Disposable CI guard'}
+          $install=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'MTT File Manager'
+          $profile=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MTT-File-Manager'
+          $cache='C:\ProgramData\MTT-File-Manager'
+          $owned=@($install,$profile,$cache)
+          function Assert-NoProductProcesses {
+            if(@(Get-Process -Name 'mtt-file-manager','mtt-search-service','Argus' -ErrorAction SilentlyContinue).Count){throw 'Product process still active; cannot reset synthetic fixture'}
+            if(@(Get-CimInstance Win32_Service -Filter "Name='MTTFileManagerSearch'").Count){throw 'Product service still registered'}
+          }
+          function Reset-OwnFixture {
+            Assert-NoProductProcesses
+            if(Test-Path -LiteralPath (Join-Path $install 'mtt-file-manager.exe')){throw 'Uninstaller left executable'}
+            foreach($path in $owned){
+              if(Test-Path -LiteralPath $path){
+                $item=Get-Item -LiteralPath $path -Force
+                if(-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw "Unexpected fixture object: $path"}
+                $old=$path+'.bd-probe-'+[guid]::NewGuid().ToString('N')
+                Move-Item -LiteralPath $path -Destination $old
+                if(Test-Path -LiteralPath $path){throw "Synthetic fixture not isolated: $path"}
+                Write-Host "Quarantined our disposable fixture: $($item.Name)"
+              }
+            }
+          }
+          Assert-NoProductProcesses
+          foreach($path in $owned){if(Test-Path -LiteralPath $path){throw "VM was not clean before the first arm: $path"}}
+          $summary=@()
+          foreach($state in $order){
+            $env:MTT_RESIDENT_HIDDEN_RENDER_1HZ=if($state -eq 'ON'){'1'}else{'0'}
+            Write-Host "Exact same binary A/B mode=$m pointer=$p hidden_probe=$state"
+            $saved=$ErrorActionPreference;$ErrorActionPreference='Continue'
+            try {
+              & powershell.exe -NoProfile -Sta -File installer/tests/argus-installed-only.ps1 -Installer installer-output/BD-Explorer-Setup-x64.exe -ReleaseDirectory "$env:BD_RELEASE_DIR" -DisposableCi -ProofScope OpeningAnimation -RapidCadence -RapidCadenceMode $m -RapidCadencePointer $p
+              $code=$LASTEXITCODE
+            } finally { $ErrorActionPreference=$saved }
+            if(-not (Test-Path -LiteralPath opening-animation-proof/opening-animation.json)){throw "Missing actual $state proof"}
+            $r=Get-Content -LiteralPath opening-animation-proof/opening-animation.json -Raw|ConvertFrom-Json
+            $manifest=Get-Content -LiteralPath installer-output/sha256.json -Raw|ConvertFrom-Json
+            $summary+= [pscustomobject]@{State=$state;Exit=$code;CandidateSHA256=$r.CandidateSHA256;ExactCandidate=($r.CandidateSHA256 -eq $manifest.binaries.'mtt-file-manager.exe');SettingsRestored=$r.SettingsRestored;Rows=@($r.RapidCadenceMatrix).Count;Error=$r.Error}
+            Move-Item -LiteralPath opening-animation-proof -Destination "opening-animation-proof-$state"
+            if(-not $summary[-1].ExactCandidate -or -not $summary[-1].SettingsRestored){throw "Exact candidate or settings cleanup failed for $state"}
+            Reset-OwnFixture
+          }
+          $summary|ConvertTo-Json -Depth 5|Set-Content -LiteralPath "resident-ab-summary.json" -Encoding UTF8
+          Get-Content -LiteralPath "resident-ab-summary.json"
+          if(@($summary|Where-Object {$_.Rows -ne 6}).Count){throw 'Incomplete actual A/B fixture'}
+          # Diagnostic experiment records strict proof failures as failures,
+          # not as accepted screens. Both artifacts remain intact.
+          if(@($summary|Where-Object {$_.Exit -ne 0}).Count){throw 'Actual A/B strict proof failed; inspect actual evidence'}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-1Hz-AB-${{ matrix.mode }}-${{ matrix.pointer }}
+          path: |
+            opening-animation-proof-ON/
+            opening-animation-proof-OFF/
+            opening-animation-proof/
+            resident-ab-summary.json
+            ${{ runner.temp }}/mtt-installer-argus-*/
+          if-no-files-found: warn
+          retention-days: 7
