@@ -368,11 +368,143 @@ function Quiet-Setup([string]$Path,[string]$Label) {
     if(-not $proc.WaitForExit(180000)){ $proc.Kill(); throw "$Label Setup timed out." }
     if($proc.ExitCode -ne 0){Get-Content -LiteralPath $log -Tail 60 | Write-Host;throw "$Label exit=$($proc.ExitCode)"}
 }
+# Read-only Restart Manager witness for an unrelated CI file scanner. Never
+# invoke RmShutdown/RmRestart, and never select the automatic-close radio.
+Add-Type @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+using System.ComponentModel;
+public static class BdInstallerRmProof {
+    [StructLayout(LayoutKind.Sequential)] public struct Ft {public uint Low,High;}
+    [StructLayout(LayoutKind.Sequential)] public struct Unique {public uint Pid;public Ft Created;}
+    [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] public struct ProcessInfo {
+        public Unique Process;
+        [MarshalAs(UnmanagedType.ByValTStr,SizeConst=256)] public string Name;
+        [MarshalAs(UnmanagedType.ByValTStr,SizeConst=64)] public string Service;
+        public int ApplicationType;
+        public uint Status,Session;
+        [MarshalAs(UnmanagedType.Bool)] public bool Restartable;
+    }
+    public sealed class Witness {
+        public string File,Name,Service;
+        public uint Pid,Session;
+        public DateTime CreatedUtc;
+    }
+    [DllImport("rstrtmgr.dll",CharSet=CharSet.Unicode)] static extern int RmStartSession(out uint session,uint flags,StringBuilder key);
+    [DllImport("rstrtmgr.dll",CharSet=CharSet.Unicode)] static extern int RmRegisterResources(uint session,uint count,
+        [MarshalAs(UnmanagedType.LPArray,ArraySubType=UnmanagedType.LPWStr)] string[] files,uint applications,IntPtr app,uint services,IntPtr names);
+    [DllImport("rstrtmgr.dll")] static extern int RmGetList(uint session,out uint needed,ref uint count,[In,Out] ProcessInfo[] info,out uint reason);
+    [DllImport("rstrtmgr.dll")] static extern int RmEndSession(uint session);
+    public static Witness[] Read(string file) {
+        uint session,need=0,count=0,reason=0;
+        int code=RmStartSession(out session,0,new StringBuilder(33));
+        if(code!=0)throw new Win32Exception(code);
+        try {
+            code=RmRegisterResources(session,1,new string[]{file},0,IntPtr.Zero,0,IntPtr.Zero);
+            if(code!=0)throw new Win32Exception(code);
+            ProcessInfo[] data=null;
+            for(int n=0;n<4;n++){
+                count=data==null?0u:(uint)data.Length;
+                code=RmGetList(session,out need,ref count,data,out reason);
+                if(code==234){
+                    if(need==0||need>2048)throw new InvalidOperationException("Unbounded Restart Manager result");
+                    data=new ProcessInfo[need];continue;
+                }
+                if(code!=0)throw new Win32Exception(code);
+                if(reason!=0)throw new InvalidOperationException("Restart Manager reports required reboot: "+reason);
+                if(count>0&&(data==null||count>data.Length))throw new InvalidOperationException("Invalid Restart Manager count");
+                var results=new Witness[count];
+                for(int i=0;i<count;i++){
+                    var p=data[i];
+                    long ticks=((long)p.Process.Created.High<<32)|p.Process.Created.Low;
+                    results[i]=new Witness{File=file,Name=p.Name,Service=p.Service,Pid=p.Process.Pid,
+                        Session=p.Session,CreatedUtc=DateTime.FromFileTimeUtc(ticks)};
+                }
+                return results;
+            }
+            throw new InvalidOperationException("Restart Manager inventory changed repeatedly.");
+        } finally {RmEndSession(session);}
+    }
+}
+'@
+function Wait-ExactUpgradeFilesUnlocked([int]$Seconds=45) {
+    # Inno logs exactly three registered files. Search service image is
+    # excluded by installer CloseApplicationsFilterExcludes; it is stopped
+    # by the independently verified service guard at its normal stage.
+    $paths=@($previousExe,(Join-Path $previousInstall 'pdfium.dll'),$previousArgusExe)
+    if($paths.Count -ne 3){throw 'Expected three exact old package paths.'}
+    foreach($p in $paths){
+        $item=Get-Item -LiteralPath $p -Force
+        if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw "Unsafe proof path $p"}
+    }
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    $last=''
+    do {
+        $locks=@(foreach($p in $paths){[BdInstallerRmProof]::Read($p)})
+        $witness=@(foreach($l in $locks){
+            $proc=Get-CimInstance Win32_Process -Filter ("ProcessId="+$l.Pid) -ErrorAction SilentlyContinue
+            $owner='unverified or ended';$image=''
+            if($proc -and $proc.CreationDate -and [Math]::Abs(($proc.CreationDate.ToUniversalTime()-$l.CreatedUtc).TotalSeconds) -lt 1){
+                $image=$proc.ExecutablePath
+                try{$result=Invoke-CimMethod -InputObject $proc -MethodName GetOwnerSid;if($result.ReturnValue -eq 0){$owner=$result.Sid}}catch{}
+            }
+            [pscustomobject]@{LockedFile=$l.File;Pid=$l.Pid;CreatedUtc=$l.CreatedUtc;DisplayName=$l.Name;Session=$l.Session;Image=$image;Owner=$owner}
+        })
+        $blocked=@()
+        if(-not $locks.Count){
+            foreach($p in $paths){
+                $h=$null
+                try{$h=[IO.File]::Open($p,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)}
+                catch [IO.IOException] {$blocked+=@($p)}
+                finally{if($h){$h.Dispose()}}
+            }
+            if(-not $blocked.Count){
+                Write-Host 'Restart Manager exact three package files have no holders and non-writing exclusive handles succeeded.'
+                return
+            }
+        }
+        $state=[ordered]@{Locks=$witness;ExclusiveOpenBlocked=$blocked}|ConvertTo-Json -Depth 5 -Compress
+        if($state -cne $last){Write-Host ("Read-only Restart Manager lock evidence: "+$state);$last=$state}
+        if($Seconds -le 0){break}
+        Start-Sleep -Milliseconds 1500
+    }while($watch.Elapsed.TotalSeconds -lt $Seconds)
+    throw 'Unrelated file lock did not clear within bounded wait; did not close applications or proceed.'
+}
+function Resolve-VerifiedRestartManagerPage($Window,[bool]$AlreadyResolved) {
+    $radioCond=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::RadioButton)
+    $radios=@($Window.FindAll([Windows.Automation.TreeScope]::Descendants,$radioCond))
+    $dont=@($radios|Where-Object {($_.Current.Name -replace '&','') -eq 'Do not close the applications' -and $_.Current.IsEnabled -and -not $_.Current.IsOffscreen})
+    $auto=@($radios|Where-Object {($_.Current.Name -replace '&','') -eq 'Automatically close the applications' -and $_.Current.IsEnabled -and -not $_.Current.IsOffscreen})
+    if($dont.Count -eq 0 -and $auto.Count -eq 0){return $false}
+    if($AlreadyResolved){return $false} # Never repeat the action; wait for the wizard to advance.
+    if($dont.Count -ne 1 -or $auto.Count -ne 1){throw 'Ambiguous Restart Manager prompt; refusing automatic closure.'}
+    $pidExpected=$Window.Current.ProcessId
+    if($dont[0].Current.ProcessId -ne $pidExpected -or $auto[0].Current.ProcessId -ne $pidExpected){throw 'Restart Manager radio controls do not belong to exact wizard.'}
+    foreach($process in $old+$owned){if(-not $process.HasExited){throw 'A verified owned app/Argus is still alive at the unrelated-lock prompt.'}}
+    if($control.HasExited -or $other.HasExited -or $otherNewName.HasExited){throw 'Unrelated proof process unexpectedly exited.'}
+    Wait-ExactUpgradeFilesUnlocked
+    $select=$dont[0].GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern)
+    $automatic=$auto[0].GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern)
+    $select.Select()
+    if(-not $select.Current.IsSelected -or $automatic.Current.IsSelected){throw 'Cannot verify Do not close selection.'}
+    $buttons=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button)
+    $next=@($Window.FindAll([Windows.Automation.TreeScope]::Descendants,$buttons)|Where-Object {
+        ($_.Current.Name -replace '&','') -match '^Next\s*>?$' -and $_.Current.IsEnabled -and -not $_.Current.IsOffscreen -and $_.Current.ProcessId -eq $pidExpected})
+    if($next.Count -ne 1){throw 'Cannot identify exact safe Restart Manager Next button.'}
+    # Reconfirm zero locks immediately before moving forward, no force or reboot.
+    Wait-ExactUpgradeFilesUnlocked 0
+    if(-not $select.Current.IsSelected -or $automatic.Current.IsSelected){throw 'Restart Manager safe radio selection changed.'}
+    $next[0].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Write-Host 'Interactive Restart Manager: actual Do not close radio verified, exact files clear, Next invoked; no process closed.'
+    return $true
+}
 function Invoke-WizardUpgrade([string]$Path) {
     $log=Join-Path $proof 'interactive-upgrade.log'
     $setup=Start-Process -FilePath (Resolve-Path -LiteralPath $Path).Path -ArgumentList @('/LANG=english','/SP-','/NORESTART',('/LOG="{0}"' -f $log)) -PassThru
     $pressedInstall=$false
     $finished=$false
+    $restartManagerResolved=$false
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $diagnosticAt=0
     try {
@@ -397,6 +529,10 @@ function Invoke-WizardUpgrade([string]$Path) {
                     }
                     if($win.ProcessId -notin $family -or $win.ClassName -ne 'TWizardForm' -or $win.NativeWindowHandle -eq 0 -or
                         [BdInstallerWindowProof]::Pid([IntPtr]$win.NativeWindowHandle) -ne $win.ProcessId){continue}
+                    if($pressedInstall -and -not $finished -and (Resolve-VerifiedRestartManagerPage $window $restartManagerResolved)){
+                        $restartManagerResolved=$true
+                        continue
+                    }
                     $buttonCondition=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button)
                     $invoked=$false
                     foreach($button in $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,$buttonCondition)) {
@@ -439,6 +575,7 @@ function Invoke-WizardUpgrade([string]$Path) {
         if(-not $pressedInstall -or -not $finished -or $setup.ExitCode -ne 0){throw "Interactive wizard failed: Install=$pressedInstall Finish=$finished exit=$($setup.ExitCode)"}
         if(-not (Select-String -LiteralPath $log -SimpleMatch 'BD Explorer resident shutdown:' -Quiet)){throw 'No targeted resident shutdown evidence in Setup log.'}
         if(Select-String -LiteralPath $log -SimpleMatch 'forced verified unresponsive PID' -Quiet){throw 'Responsive resident upgrade unexpectedly forced an app.'}
+        if(-not (Select-String -LiteralPath $log -SimpleMatch 'Need to restart Windows? No' -Quiet)){throw 'Installer did not prove no restart.'}
         return [Math]::Round($clock.Elapsed.TotalMilliseconds)
     } finally {
         if(-not $setup.HasExited){$setup.Kill();$null=$setup.WaitForExit(5000)}
