@@ -8,7 +8,7 @@ param(
     [Alias('RapidCadenceDiagnostic')][switch]$RapidCadence,
     [ValidateSet('both','max','normal')][string]$RapidCadenceMode='both',
     [ValidateSet('both','still','hover')][string]$RapidCadencePointer='both',
-    [ValidateSet('Full','CloseAndTabs','ResidentOnly','ResidentStartupOnly','ConflictSetup','OpeningAnimation')][string]$ProofScope='Full'
+    [ValidateSet('Full','CloseAndTabs','ResidentOnly','ResidentStartupOnly','ConflictSetup','WorkspaceResetOnly','OpeningAnimation')][string]$ProofScope='Full'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
