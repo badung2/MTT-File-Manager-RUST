@@ -1,0 +1,64 @@
+name: Exact immutable navigation and pale native top proof
+on:
+  push:
+    branches: [magi/20270101-navigation-border-proof]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  actual-proof:
+    name: Exact raw binary ${{ matrix.proof }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        proof: [Backspace, Border]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18387404165'
+          path: tested-release
+          run-id: 53102937265
+          github-token: ${{ github.token }}
+      - name: Validate exact immutable binary and native fixture syntax
+        shell: powershell
+        run: |
+          $files=@(Get-ChildItem -LiteralPath tested-release -Recurse -Filter 'mtt-file-manager.exe' -File)
+          if($files.Count -ne 1 -or $files[0].Length -ne 88001536 -or (Get-FileHash -LiteralPath $files[0].FullName).Hash -ne 'e7bfdc69acd52b3869de32c6609e53febc418ceb127441cc87cbfdec331e2a5b'){throw 'Exact prior CI raw application mismatch'}
+          foreach($p in 'tools/windows-ui-check/backspace-navigation-smoke.ps1','tools/windows-ui-check/border-opening-smoke.ps1'){
+            $t=$null;$e=$null
+            $null=[Management.Automation.Language.Parser]::ParseFile((Join-Path $env:GITHUB_WORKSPACE $p),[ref]$t,[ref]$e)
+            if($e.Count){$e|Write-Error;throw "PowerShell parser failure: $p"}
+          }
+      - name: Verify actual native keyboard history
+        if: matrix.proof == 'Backspace'
+        run: |
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/backspace-navigation-smoke.ps1 -Candidate tested-release
+          if($LASTEXITCODE){throw 'Actual Backspace proof failed'}
+      - name: Verify exact centered opening pixels and pale native top classification
+        if: matrix.proof == 'Border'
+        run: |
+          python -m pip install --disable-pip-version-check Pillow
+          if($LASTEXITCODE){throw 'Pillow installation failed'}
+          $c=@(Get-ChildItem -LiteralPath tested-release -Recurse -Filter 'mtt-file-manager.exe' -File)
+          powershell.exe -NoProfile -Sta -File tools/windows-ui-check/border-opening-smoke.ps1 -Candidate $c[0].FullName -ExpectedSha256 'e7bfdc69acd52b3869de32c6609e53febc418ceb127441cc87cbfdec331e2a5b' -DisposableCi
+          if($LASTEXITCODE){throw 'Actual border proof failed'}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Immutable-${{ matrix.proof }}-Proof
+          path: |
+            backspace-navigation-proof/
+            border-opening-proof/
+          if-no-files-found: warn
+          retention-days: 7
