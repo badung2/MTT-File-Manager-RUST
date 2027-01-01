@@ -59,6 +59,24 @@ public static class BdInstallerWindowProof {
         return found;
     }
     [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr hwnd,Callback callback,IntPtr state);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string className,string title);
+    [StructLayout(LayoutKind.Sequential)] struct POINT { public int X,Y; }
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT point);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags,uint dx,uint dy,int data,UIntPtr extra);
+    [DllImport("user32.dll")] static extern void keybd_event(byte vk,byte scan,uint flags,UIntPtr extra);
+    public static bool ClickTaskbar(IntPtr taskbar,int x,int y,bool right) {
+        var target=WindowFromPoint(new POINT { X=x,Y=y });
+        if(target!=taskbar&&!IsChild(taskbar,target))return false;
+        if(!SetCursorPos(x,y))return false;
+        System.Threading.Thread.Sleep(80);
+        target=WindowFromPoint(new POINT { X=x,Y=y });
+        if(target!=taskbar&&!IsChild(taskbar,target))return false;
+        mouse_event(right?8u:2u,0,0,0,UIntPtr.Zero);
+        mouse_event(right?16u:4u,0,0,0,UIntPtr.Zero);
+        return true;
+    }
+    public static void Escape() {keybd_event(27,0,0,UIntPtr.Zero);keybd_event(27,0,2,UIntPtr.Zero);}
 }
 '@
 function Wait-Value([scriptblock]$Check,[string]$Label,[int]$Seconds=30) {
@@ -69,6 +87,192 @@ function Wait-Value([scriptblock]$Check,[string]$Label,[int]$Seconds=30) {
         Start-Sleep -Milliseconds 100
     } while($clock.Elapsed.TotalSeconds -lt $Seconds)
     throw "Timed out: $Label"
+}
+# All registry writes below are synthetic, current-user-only fixture rows.
+# Preserve the exact actual previous registry values even when a proof fails.
+$registryProbes=[Collections.Generic.List[object]]::new()
+$hkcu=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser,[Microsoft.Win32.RegistryView]::Registry64)
+function Probe-Value([string]$Text,[string]$Kind='String') {
+    [pscustomobject]@{Present=$true;Text=$Text;Kind=$Kind}
+}
+function Missing-ProbeValue {
+    [pscustomobject]@{Present=$false;Text=$null;Kind=$null}
+}
+function Read-ProbeValue([string]$Key,[string]$Name) {
+    $rk=$hkcu.OpenSubKey($Key)
+    if(-not $rk){return Missing-ProbeValue}
+    try {
+        if($Name -notin $rk.GetValueNames()){return Missing-ProbeValue}
+        [pscustomobject]@{Present=$true;Text=$rk.GetValue($Name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames);Kind=$rk.GetValueKind($Name).ToString()}
+    } finally {$rk.Dispose()}
+}
+function Write-ProbeValue([string]$Key,[string]$Name,$Value) {
+    $rk=if($Value.Present){$hkcu.CreateSubKey($Key)}else{$hkcu.OpenSubKey($Key,$true)}
+    if(-not $rk){return}
+    try {
+        if($Value.Present){$rk.SetValue($Name,$Value.Text,[Microsoft.Win32.RegistryValueKind]$Value.Kind)}
+        else{$rk.DeleteValue($Name,$false)}
+    } finally {$rk.Dispose()}
+}
+function Add-ProbeValue([string]$Key,[string]$Name,$Old,$Upgraded,$Restored) {
+    $registryProbes.Add([pscustomobject]@{Key=$Key;Name=$Name;ActualOriginal=(Read-ProbeValue $Key $Name);Old=$Old;Upgraded=$Upgraded;Restored=$Restored})
+    Write-ProbeValue $Key $Name $Old
+}
+function Assert-ProbeValues([ValidateSet('Old','Upgraded','Restored')][string]$Phase) {
+    foreach($row in $registryProbes){
+        $actual=Read-ProbeValue $row.Key $row.Name
+        $expected=$row.$Phase
+        if($actual.Present -ne $expected.Present -or ($actual.Present -and ($actual.Kind -cne $expected.Kind -or $actual.Text -cne $expected.Text))){
+            throw "Shell registry $Phase mismatch: $($row.Key) [$($row.Name)] expected=$($expected|ConvertTo-Json -Compress) actual=$($actual|ConvertTo-Json -Compress)"
+        }
+    }
+    Write-Host "Actual HKCU $Phase shell fixture: $($registryProbes.Count) exact value checks passed."
+}
+function Seed-LegacyShellIntegration {
+    $missing=Missing-ProbeValue
+    $statePrefix='Software\MTT-File-Manager\ShellIntegration\DefaultFolders'
+    $network='CLSID\{0AFACED1-E828-11D1-9187-B532F1E9575D}'
+    $winKey='Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command'
+    $winState='Software\MTT-File-Manager\ShellIntegration\WinE'
+    # Match the previous release's canonical native Open algorithm, including
+    # Had/Type backups, not merely a pathname in a synthetic custom registry key.
+    foreach($class in @('Directory','Drive',$network)){
+        $st=$statePrefix+'\'+$class
+        if((Read-ProbeValue $st 'OpenOwner').Present){throw "Unexpected preexisting shell owner: $class"}
+    }
+    if((Read-ProbeValue $winState 'Command').Present){throw 'Unexpected preexisting Win+E owner.'}
+    foreach($class in @('Directory','Drive',$network)){
+        $sh='Software\Classes\'+$class+'\shell';$op=$sh+'\open';$cmd=$op+'\command';$st=$statePrefix+'\'+$class
+        $oldCommand=if($class -eq $network){'"{0}" --open-network-location "%1"' -f $previousExe}else{'"{0}" --open-folder "%1\."' -f $previousExe}
+        $newCommand=if($class -eq $network){'"{0}" --open-network-location "%1"' -f $exe}else{'"{0}" --open-folder "%1\."' -f $exe}
+        $oldValue=Probe-Value $oldCommand;$newValue=Probe-Value $newCommand
+        $previousDefault=if($class -eq 'Drive'){$missing}else{Probe-Value 'explore'}
+        Add-ProbeValue $sh '' (Probe-Value 'open') (Probe-Value 'open') $previousDefault
+        $hadDefault=Probe-Value $(if($previousDefault.Present){'1'}else{'0'})
+        $previousDefaultBackup=Probe-Value $(if($previousDefault.Present){$previousDefault.Text}else{''})
+        Add-ProbeValue $st 'HadDefault' $hadDefault $hadDefault $missing
+        Add-ProbeValue $st 'PreviousDefault' $previousDefaultBackup $previousDefaultBackup $missing
+        Add-ProbeValue $st 'OpenOwner' $oldValue $newValue $missing
+        $originalDelegate=if($class -eq 'Drive'){$missing}else{Probe-Value '{11dbb47c-a525-400b-9e80-a54615a090c0}'}
+        $originalPosition=if($class -eq 'Directory'){Probe-Value 'Bottom'}else{$missing}
+        $originalIcon=if($class -eq 'Drive'){$missing}else{Probe-Value '%SystemRoot%\explorer.exe,0' 'ExpandString'}
+        foreach($v in @(
+            @{Key=$cmd;Name='';Backup='OpenCommand';Had='HadOpenCommand';Original=(Probe-Value '"%SystemRoot%\explorer.exe" "%1"' 'ExpandString');Old=$oldValue;New=$newValue},
+            @{Key=$cmd;Name='DelegateExecute';Backup='OpenDelegate';Had='HadOpenDelegate';Original=$originalDelegate;Old=(Probe-Value '');New=(Probe-Value '')},
+            @{Key=$op;Name='Icon';Backup='OpenIcon';Had='HadOpenIcon';Original=$originalIcon;Old=(Probe-Value $previousExe);New=(Probe-Value $exe)},
+            @{Key=$op;Name='MultiSelectModel';Backup='OpenSelection';Had='HadOpenSelection';Original=(Probe-Value 'Player');Old=(Probe-Value 'Document');New=(Probe-Value 'Document')},
+            @{Key=$op;Name='Position';Backup='OpenPosition';Had='HadOpenPosition';Original=$originalPosition;Old=(Probe-Value 'Top');New=(Probe-Value 'Top')}
+        )){
+            $had=Probe-Value $(if($v.Original.Present){'1'}else{'0'})
+            $back=Probe-Value $(if($v.Original.Present){$v.Original.Text}else{''})
+            $type=Probe-Value $(if($v.Original.Kind -eq 'ExpandString'){'expand'}else{'string'})
+            Add-ProbeValue $v.Key $v.Name $v.Old $v.New $v.Original
+            Add-ProbeValue $st $v.Backup $back $back $missing
+            Add-ProbeValue $st $v.Had $had $had $missing
+            Add-ProbeValue $st ('Type'+$v.Backup) $type $type $missing
+        }
+        $unrelated=Probe-Value ('unrelated-native-open-'+$class)
+        Add-ProbeValue $st 'BDUpgradeProofUnrelated' $unrelated $unrelated $unrelated
+        Add-ProbeValue $op 'BDUpgradeProofUnrelated' $unrelated $unrelated $unrelated
+    }
+    $oldWin=Probe-Value ('"{0}"' -f $previousExe);$newWin=Probe-Value ('"{0}"' -f $exe)
+    $originalWin=Probe-Value ('"{0}"' -f (Join-Path $env:SystemRoot 'explorer.exe'))
+    Add-ProbeValue $winKey '' $oldWin $newWin $originalWin
+    Add-ProbeValue $winKey 'DelegateExecute' (Probe-Value '') (Probe-Value '') $missing
+    Add-ProbeValue $winState 'Command' $oldWin $newWin $missing
+    Add-ProbeValue $winState 'PreviousDefault' $originalWin $originalWin $missing
+    Add-ProbeValue $winState 'HadDefault' (Probe-Value '1') (Probe-Value '1') $missing
+    Add-ProbeValue $winState 'PreviousDelegateExecute' (Probe-Value '') (Probe-Value '') $missing
+    Add-ProbeValue $winState 'HadDelegateExecute' (Probe-Value '0') (Probe-Value '0') $missing
+    $unrelated=Probe-Value 'unrelated-wine-keep-me'
+    Add-ProbeValue $winState 'BDUpgradeProofUnrelated' $unrelated $unrelated $unrelated
+    Add-ProbeValue $winKey 'BDUpgradeProofUnrelated' $unrelated $unrelated $unrelated
+    Assert-ProbeValues Old
+}
+function Assert-OneAppsEntry([string]$ExpectedDirectory,[string]$ExpectedUninstaller,[bool]$Gone=$false) {
+    $appId='{E3A9F1B2-7C4D-4E5F-8A1B-2C3D4E5F6A7B}_is1'
+    $entries=@()
+    foreach($scope in @(@('LocalMachine','Registry64'),@('LocalMachine','Registry32'),@('CurrentUser','Registry64'))){
+        $root=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]$scope[0],[Microsoft.Win32.RegistryView]$scope[1])
+        try {
+            $uninstallRoot=$root.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')
+            if(-not $uninstallRoot){continue}
+            try {
+                foreach($name in $uninstallRoot.GetSubKeyNames()){
+                    $item=$uninstallRoot.OpenSubKey($name)
+                    if(-not $item){continue}
+                    try {
+                        $display=[string]$item.GetValue('DisplayName','')
+                        $location=([string]$item.GetValue('InstallLocation','')).TrimEnd('\')
+                        if($name -ieq $appId -or $display -in @('BD Explorer','MTT File Manager') -or $location -in @($previousInstall,$install)){
+                            $entries+=[pscustomobject]@{Key=$name;Hive=$scope[0];View=$scope[1];Location=$location;Uninstall=[string]$item.GetValue('UninstallString','');Quiet=[string]$item.GetValue('QuietUninstallString','')}
+                        }
+                    } finally {$item.Dispose()}
+                }
+            } finally {$uninstallRoot.Dispose()}
+        } finally {$root.Dispose()}
+    }
+    if($Gone){if($entries.Count){throw 'An Apps entry survived uninstall.'};return}
+    $exact='"'+$ExpectedUninstaller+'"'
+    if($entries.Count -ne 1 -or $entries[0].Key -ine $appId -or $entries[0].Hive -ne 'LocalMachine' -or $entries[0].Location -ine $ExpectedDirectory -or
+        $entries[0].Uninstall -ine $exact -or -not $entries[0].Quiet.StartsWith($exact+' ',[StringComparison]::OrdinalIgnoreCase)){
+        throw "Expected one Apps entry and exact uninstall target: $($entries|ConvertTo-Json -Compress)"
+    }
+    Write-Host "One Apps entry, unchanged AppId, exact uninstall target: $ExpectedUninstaller"
+}
+function Find-TaskbarButton {
+    $hwnd=[BdInstallerWindowProof]::FindWindow('Shell_TrayWnd',$null)
+    if($hwnd -eq [IntPtr]::Zero){return}
+    $bar=[System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    $type=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button)
+    $buttons=@($bar.FindAll([System.Windows.Automation.TreeScope]::Descendants,$type) | Where-Object {-not $_.Current.IsOffscreen -and $_.Current.IsEnabled -and $_.Current.Name -match '^BD Explorer(?:$|\s*[-]|\s*,|\s+\d+\s+running)'})
+    if($buttons.Count -eq 1){[pscustomobject]@{Handle=$hwnd;Element=$buttons[0];ExplorerPid=$bar.Current.ProcessId}}
+}
+function Click-TaskbarButton($Button,[bool]$Right) {
+    $point=$Button.Element.GetClickablePoint()
+    [BdInstallerWindowProof]::ClickTaskbar($Button.Handle,[int]$point.X,[int]$point.Y,$Right)
+}
+function Attempt-ActualTaskbarPin {
+    # Optional optical/UIA route, only on the disposable English runner. Do
+    # not create an undocumented Taskband value or treat a synthetic link as
+    # proof of a real Taskbar pin. Require a unique GUI button and generated file.
+    $clicked=$false
+    try {
+        $before=@(Get-ChildItem -LiteralPath $pinDir -Filter '*.lnk' -File | ForEach-Object {$_.FullName})
+        $button=Wait-Value { Find-TaskbarButton } 'real old Taskbar product button' 8
+        if(-not (Click-TaskbarButton $button $true)){throw 'Taskbar button is not safely clickable.'}
+        $clicked=$true
+        $menu=Wait-Value {
+            $items=@()
+            foreach($window in [System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition)){
+                if($window.Current.ProcessId -ne $button.ExplorerPid -or $window.Current.IsOffscreen){continue}
+                $name=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,'Pin to taskbar')
+                foreach($item in $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,$name)){
+                    if($item.Current.IsEnabled -and -not $item.Current.IsOffscreen -and $item.Current.ControlType -in @([System.Windows.Automation.ControlType]::MenuItem,[System.Windows.Automation.ControlType]::Button)){$items+=@($item)}
+                }
+            }
+            if($items.Count -eq 1){$items[0]}
+        } 'actual Pin to taskbar menu action' 5
+        $menu.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+        $actual=Wait-Value {
+            $matches=@(Get-ChildItem -LiteralPath $pinDir -Filter '*.lnk' -File | Where-Object {$_.FullName -notin $before -and $wsh.CreateShortcut($_.FullName).TargetPath -ieq $previousExe})
+            if($matches.Count -eq 1){$matches[0].FullName}
+        } 'Taskbar-created legacy shortcut' 8
+        $taskbarProof.Pin='created-by-actual-taskbar-ui'
+        return $actual
+    } catch {
+        $taskbarProof.Pin='not-verified: '+$_.Exception.Message
+        Write-Host "Optional Taskbar UI pin proof unavailable: $($taskbarProof.Pin)"
+    } finally {if($clicked){[BdInstallerWindowProof]::Escape()}}
+}
+function Find-ExactNewProcess {
+    $matches=@(Get-Process -Name BDExplorer -ErrorAction SilentlyContinue | Where-Object {$_.Path -ieq $exe -and -not $_.HasExited})
+    if($matches.Count -eq 1){$matches[0]}
+}
+function Close-ProofApp([Diagnostics.Process]$Process) {
+    $guard=Join-Path $install 'search_service_guard.ps1'
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $guard -Phase CloseResident -InstallDirectory $install -ExpectedServiceSha256 (Get-FileHash -LiteralPath $serviceExe).Hash -ExpectedAppSha256 (Get-FileHash -LiteralPath $exe).Hash
+    if($LASTEXITCODE -ne 0 -or -not $Process.WaitForExit(5000)){throw 'Could not close the newly installed app for test cleanup.'}
 }
 function Find-Window([Diagnostics.Process]$Process,[bool]$Visible) {
     $hwnd=[BdInstallerWindowProof]::Root([uint32]$Process.Id)
@@ -162,6 +366,9 @@ $otherNewName=$null
 $pin=$null
 $unrelatedPin=$null
 $new=$null
+$uiPin=$null
+$uiProcess=$null
+$taskbarProof=[ordered]@{Pin='not-attempted';Click='not-attempted';Repointed=$false;ExactNewProcess=$false}
 try {
     Quiet-Setup $PreviousInstaller 'install-previous'
     if((Get-FileHash -LiteralPath $previousExe).Hash -ne $PreviousAppSha){throw 'Previous app identity mismatch.'}
@@ -169,6 +376,7 @@ try {
     if(([string]$previousReg.InstallLocation).TrimEnd('\') -ine $previousInstall){throw 'Legacy AppId registration path mismatch.'}
     $oldUninstaller=@(Get-ChildItem -LiteralPath $previousInstall -Filter 'unins*.exe' -File)
     if($oldUninstaller.Count -ne 1){throw 'Expected one previous uninstaller.'}
+    Assert-OneAppsEntry $previousInstall $oldUninstaller[0].FullName
     $oldService=Get-CimInstance Win32_Service -Filter "Name='MTTFileManagerSearch'"
     if($oldService.PathName -ine ('"'+$previousServiceExe+'"') -or $oldService.State -ne 'Running'){throw 'Legacy service not running at its exact previous path.'}
     $oldDacl=(& sc.exe sdshow MTTFileManagerSearch | Where-Object {$_.Trim() -match '^[OGDS]:'} | ForEach-Object {$_.Trim()}) -join ''
@@ -223,6 +431,7 @@ try {
             $null=Wait-Value { [BdInstallerWindowProof]::EmbeddedVisible($hwnd,[uint32]$argus.Id) } 'real visible Argus child' 20
         }
         if($Fixture -eq 'hidden') {
+            $uiPin=Attempt-ActualTaskbarPin
             if(-not [BdInstallerWindowProof]::PostMessage($hwnd,0x10,[IntPtr]::Zero,[IntPtr]::Zero)){throw 'Native X failed.'}
             $null=Wait-Value { Find-Window $instance $false } 'same-PID resident hidden after X' 12
         }
@@ -246,13 +455,18 @@ try {
         Set-Acl -LiteralPath $item -AclObject $acl
     }
     $sentinelSha=(Get-FileHash -LiteralPath $sentinel).Hash;$oldRuntimeSha=(Get-FileHash -LiteralPath $oldRuntime).Hash
+    if($Fixture -eq 'hidden'){Seed-LegacyShellIntegration}
     $upgradeMs=Invoke-WizardUpgrade $Installer
+    if($Fixture -eq 'hidden'){Assert-ProbeValues Upgraded}
     foreach($instance in $old+$owned){if(-not $instance.WaitForExit(5000)){throw "Existing owned process survived upgrade: $($instance.Id)"}}
     if($control.HasExited -or $other.HasExited -or $otherNewName.HasExited){throw 'Upgrade closed an unrelated process.'}
     foreach($pair in @(@('BDExplorer.exe','mtt-file-manager.exe'),@('BDExplorerSearchService.exe','mtt-search-service.exe'),@('pdfium.dll','pdfium.dll'))){
         if((Get-FileHash -LiteralPath (Join-Path $install $pair[0])).Hash -ne
             (Get-FileHash -LiteralPath (Join-Path $ReleaseDirectory $pair[1])).Hash){throw "New installed bytes mismatch: $($pair[0])"}
     }
+    $uninstall=@(Get-ChildItem -LiteralPath $install -Filter 'unins*.exe' -File)
+    if($uninstall.Count -ne 1){throw 'Expected one new uninstaller.'}
+    Assert-OneAppsEntry $install $uninstall[0].FullName
     $newReg=Get-ItemProperty -LiteralPath $entry
     if($newReg.InstallLocation.TrimEnd('\') -ine $install -or $newReg.Publisher -ne 'BD Explorer' -or
         ([string]$newReg.DisplayIcon).TrimStart('"') -notlike ($exe+'*')){throw 'New AppId registration/path/branding mismatch.'}
@@ -284,20 +498,39 @@ try {
     $startMenu=Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'BD Explorer\BD Explorer.lnk'
     if($wsh.CreateShortcut($startMenu).TargetPath -ine $exe){throw 'Start menu shortcut does not point to the renamed app.'}
     Assert-Prefs $false
-    # Shell launches the actual repointed .lnk and its preserved folder args.
-    $new=Start-Process -FilePath $pin -PassThru
-    if(-not $new){
-        $new=Wait-Value { @(Get-Process -Name BDExplorer -ErrorAction SilentlyContinue | Where-Object {$_.Path -ieq $exe}) | Select-Object -First 1 } 'actual shortcut app process' 20
+    if($uiPin){
+        if(-not (Test-Path -LiteralPath $uiPin) -or $wsh.CreateShortcut($uiPin).TargetPath -ine $exe){throw 'The Taskbar-created old pin did not migrate to the exact new app.'}
+        $taskbarProof.Repointed=$true
+        if(Find-ExactNewProcess){throw 'Unexpected new app already running before Taskbar click.'}
+        try {
+            $button=Wait-Value { Find-TaskbarButton } 'actual pinned Taskbar product button' 10
+            if(-not (Click-TaskbarButton $button $false)){throw 'Actual pinned button is not safely clickable.'}
+            $taskbarProof.Click='actual-left-click'
+            $uiProcess=Wait-Value { Find-ExactNewProcess } 'exact app process from actual Taskbar click' 20
+            $null=Wait-Value { Find-Window $uiProcess $true } 'visible root from actual Taskbar click' 30
+            $taskbarProof.ExactNewProcess=$true
+            $taskbarProof.Click='verified-new-window-and-executable'
+        } catch {
+            $taskbarProof.Click='not-verified: '+$_.Exception.Message
+            Write-Host "Optional actual Taskbar click did not prove a new window: $($taskbarProof.Click)"
+        }
+        # No process from the optional pin exercise may masquerade as the
+        # subsequent independent synthetic shortcut launch proof.
+        $uiProcess=Find-ExactNewProcess
+        if($uiProcess){Close-ProofApp $uiProcess}
     }
+    # Shell launches the actual repointed .lnk and its preserved folder args.
+    if(Find-ExactNewProcess){throw 'Unexpected new app running before shortcut launch.'}
+    Start-Process -FilePath $pin
+    $new=Wait-Value { Find-ExactNewProcess } 'actual shortcut app process' 20
     if($new.Path -ine $exe){throw 'Repointed shortcut launched the wrong executable.'}
     $null=Wait-Value { Find-Window $new $true } 'upgraded installed window' 55
     $null=Wait-Value { Get-OwnedArgus $new } 'upgraded pinned Argus' 25
-    $guard=Join-Path $install 'search_service_guard.ps1'
-    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $guard -Phase CloseResident -InstallDirectory $install -ExpectedServiceSha256 (Get-FileHash -LiteralPath $serviceExe).Hash -ExpectedAppSha256 (Get-FileHash -LiteralPath $exe).Hash
-    if($LASTEXITCODE -ne 0 -or -not $new.WaitForExit(5000)){throw 'Could not close the newly installed app for test cleanup.'}
-    $uninstall=@(Get-ChildItem -LiteralPath $install -Filter 'unins*.exe' -File)
-    if($uninstall.Count -ne 1){throw 'Expected one new uninstaller.'}
+    Close-ProofApp $new
+    if($Fixture -eq 'hidden'){Assert-ProbeValues Upgraded}
     Quiet-Setup $uninstall[0].FullName 'uninstall'
+    Assert-OneAppsEntry '' '' $true
+    if($Fixture -eq 'hidden'){Assert-ProbeValues Restored}
     if((Get-Service MTTFileManagerSearch -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $entry)){
         throw 'Uninstall left app or search service.'
     }
@@ -306,13 +539,19 @@ try {
     if((Get-FileHash -LiteralPath $sentinel).Hash -ne $sentinelSha -or (Get-FileHash -LiteralPath $hmac).Hash -ne $cacheHash){throw 'Unexpected old sentinel/cache change during uninstall.'}
     [ordered]@{Fixture=$Fixture;WizardMs=$upgradeMs;ExistingAppPids=@($old.Id);OwnedArgusPids=@($owned.Id);
         OldAppSha=$PreviousAppSha;NewAppSha=(Get-FileHash -LiteralPath (Join-Path $ReleaseDirectory 'mtt-file-manager.exe')).Hash;
-        StandaloneArgusSurvived=$true;UnrelatedBothBasenamesSurvived=$true;PreferencesAndFavoritePreserved=$true;LegacyExecutablesRemoved=$true;SameAppId=$true;CacheAndServiceAclPreserved=$true;UnknownSentinelAndOptionalRuntimePreserved=$true;ResidentTaskMigrated=$true;PinnedDirectoryLinkRepointedAndLaunched=$true;UnrelatedLinkPreserved=$true;UninstallPassed=$true} |
+        StandaloneArgusSurvived=$true;UnrelatedBothBasenamesSurvived=$true;PreferencesAndFavoritePreserved=$true;LegacyExecutablesRemoved=$true;SameAppId=$true;OneAppsEntryAndExactUninstallTarget=$true;ActualShellMigrationAndRestore=($Fixture -eq 'hidden');ShellValuesChecked=$registryProbes.Count;TaskbarUI=$taskbarProof;CacheAndServiceAclPreserved=$true;UnknownSentinelAndOptionalRuntimePreserved=$true;ResidentTaskMigrated=$true;PinnedDirectoryLinkRepointedAndLaunched=$true;UnrelatedLinkPreserved=$true;UninstallPassed=$true} |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $proof 'verified.json') -Encoding UTF8
 } finally {
-    foreach($p in @($old)+@($owned)+@($new,$control,$other,$otherNewName)){
+    foreach($p in @($old)+@($owned)+@($new,$uiProcess,$control,$other,$otherNewName)){
         if($p -and -not $p.HasExited){$p.Kill();$null=$p.WaitForExit(5000)}
     }
-    foreach($linkPath in @($pin,$unrelatedPin)){
+    foreach($linkPath in @($pin,$unrelatedPin,$uiPin)){
         if($linkPath -and (Test-Path -LiteralPath $linkPath)){Remove-Item -LiteralPath $linkPath -Force}
     }
+    try {
+        for($i=$registryProbes.Count-1;$i -ge 0;$i--){
+            $row=$registryProbes[$i]
+            Write-ProbeValue $row.Key $row.Name $row.ActualOriginal
+        }
+    } finally {$hkcu.Dispose()}
 }
