@@ -142,6 +142,18 @@ public static class ArgusDesktopProbe {
     public static string WindowClass(IntPtr hwnd) {
         var text=new StringBuilder(128); GetClassName(hwnd,text,text.Capacity); return text.ToString();
     }
+    [DllImport("user32.dll",EntryPoint="GetWindow")] private static extern IntPtr ConflictGetWindow(IntPtr hwnd,uint command);
+    public static string NativeTitle(IntPtr hwnd) {
+        var text=new StringBuilder(512); GetWindowText(hwnd,text,text.Capacity); return text.ToString();
+    }
+    public static IntPtr[] NativeOwnerChain(IntPtr hwnd) {
+        var chain=new List<IntPtr>(); var seen=new HashSet<IntPtr>();
+        IntPtr current=hwnd;
+        while(current!=IntPtr.Zero && chain.Count<16 && seen.Add(current)) {
+            chain.Add(current); current=ConflictGetWindow(current,4); // GW_OWNER
+        }
+        return chain.ToArray();
+    }
     public static bool Responds(IntPtr hwnd) {
         IntPtr result;
         return SendMessageTimeout(hwnd,0,IntPtr.Zero,IntPtr.Zero,2,120,out result)!=IntPtr.Zero;
@@ -1295,22 +1307,97 @@ function Capture-ActualDesktop([string]$Name) {
         $bm.Save((Join-Path $shots "$Name.png"),[Drawing.Imaging.ImageFormat]::Png)
     } finally { $bm.Dispose() }
 }
+# COM IFileOperation may display its native prompt in another process. Never
+# choose any dialog by coordinates/name alone: anchor ownership, foreground
+# HWND, actual synthetic source/destination/name, enabled UIA Skip, and the
+# current native hit target. Record the exact identity even on rejection.
+$script:conflictCandidateEvidence=$null
+function Normalize-ConflictName([string]$Text) {
+    if (-not $Text) { return '' }
+    return (($Text -replace '\s+',' ').Trim())
+}
 function Find-NativeConflictSkip {
     try {
-        $dialog=[ArgusDesktopProbe]::FindWindow($null,'Replace or Skip Files')
-        if ($dialog -eq [IntPtr]::Zero -or [ArgusDesktopProbe]::Pid($dialog) -ne $app.Id -or
-            -not [ArgusDesktopProbe]::IsWindowVisible($dialog)) { return }
+        if (-not $app -or $app.HasExited -or $hwnd -eq [IntPtr]::Zero -or
+            [ArgusDesktopProbe]::Pid($hwnd) -ne $app.Id) { return }
+        $dialog=[ArgusDesktopProbe]::GetForegroundWindow()
+        if ($dialog -eq [IntPtr]::Zero -or $dialog -eq $hwnd -or
+            [ArgusDesktopProbe]::GetAncestor($dialog,2) -ne $dialog -or
+            -not [ArgusDesktopProbe]::IsWindowVisible($dialog) -or
+            [ArgusDesktopProbe]::NativeTitle($dialog) -cne 'Replace or Skip Files') { return }
+        $dialogPid=[ArgusDesktopProbe]::Pid($dialog)
+        $rootOwner=[ArgusDesktopProbe]::GetAncestor($dialog,3)
+        $chain=@([ArgusDesktopProbe]::NativeOwnerChain($dialog))
+        $owns=($rootOwner -eq $hwnd -or ($chain -contains $hwnd))
+        $evidence=[ordered]@{appHwnd=$hwnd.ToInt64();appPid=$app.Id;foregroundDialogHwnd=$dialog.ToInt64();dialogPid=$dialogPid;
+            title=[ArgusDesktopProbe]::NativeTitle($dialog);dialogClass=[ArgusDesktopProbe]::WindowClass($dialog);
+            rootOwner=$rootOwner.ToInt64();ownerChain=@($chain|ForEach-Object{@{hwnd=$_.ToInt64();pid=[ArgusDesktopProbe]::Pid($_)}});ownedByExactRoot=$owns;
+            rootUiaPid=$null;rootNativeHwnd=$null;controls=@();sourceMatched=$false;destinationMatched=$false;fileMatched=$false;skipCandidates=0;status='ownership-check'}
+        $script:conflictCandidateEvidence=$evidence
+        if (-not $dialogPid) { return }
+
         $root=[Windows.Automation.AutomationElement]::FromHandle($dialog)
-        $cond=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'Skip this file')
-        foreach ($e in $root.FindAll([Windows.Automation.TreeScope]::Descendants,$cond)) {
-            if ($e.Current.ProcessId -eq $app.Id -and $e.Current.IsEnabled -and -not $e.Current.IsOffscreen) {
-                $rect=$e.Current.BoundingRectangle
-                if ($rect.Width -gt 2 -and $rect.Height -gt 2) {
-                    return [pscustomobject]@{Dialog=$dialog;Element=$e;Rect=$rect}
+        if (-not $root) { $evidence.status='missing-uia-root';return }
+        $evidence.rootUiaPid=$root.Current.ProcessId
+        $evidence.rootNativeHwnd=$root.Current.NativeWindowHandle
+        $evidence.status='uia-root-check'
+        if ([IntPtr]$root.Current.NativeWindowHandle -ne $dialog) { return }
+        $nativeRect=Rect $dialog
+        $controls=@(); $choices=@(); $labels=@()
+        foreach ($e in $root.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)) {
+            try {
+                $current=$e.Current
+                $name=Normalize-ConflictName $current.Name
+                $help=Normalize-ConflictName $current.HelpText
+                $value=''
+                $pattern=$null
+                if($e.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$pattern)){
+                    $value=Normalize-ConflictName $pattern.Current.Value
                 }
-            }
+                $r=$current.BoundingRectangle
+                $visible=(-not $current.IsOffscreen -and $r.Width -gt 0 -and $r.Height -gt 0)
+                $info=[ordered]@{name=$name;helpText=$help;value=$value;controlType=$current.ControlType.ProgrammaticName;
+                    automationId=$current.AutomationId;uiaPid=$current.ProcessId;nativeHwnd=$current.NativeWindowHandle;
+                    enabled=$current.IsEnabled;offscreen=$current.IsOffscreen;
+                    left=$r.Left;top=$r.Top;width=$r.Width;height=$r.Height}
+                $controls+= $info
+                if(-not $current.IsOffscreen) { foreach($v in @($name,$help,$value)){if($v){$labels+= $v}} }
+                $invoke=$null
+                $isAction=($current.ControlType -eq [Windows.Automation.ControlType]::Button -or
+                    $current.ControlType -eq [Windows.Automation.ControlType]::Hyperlink -or
+                    $e.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke))
+                if ($name -ceq 'Skip this file' -and $isAction -and $current.IsEnabled -and $visible -and
+                    $r.Width -gt 2 -and $r.Height -gt 2 -and
+                    $r.Left -ge $nativeRect.L -and $r.Top -ge $nativeRect.T -and
+                    $r.Right -le $nativeRect.Rt -and $r.Bottom -le $nativeRect.B) {
+                    $x=[int]($r.Left+$r.Width/2); $y=[int]($r.Top+$r.Height/2)
+                    $hit=[ArgusDesktopProbe]::At($x,$y)
+                    if([ArgusDesktopProbe]::GetAncestor($hit,2) -eq $dialog -and [ArgusDesktopProbe]::Pid($hit) -eq $dialogPid){
+                        $choices+= [pscustomobject]@{Element=$e;Rect=$r;UiaPid=$current.ProcessId;Hit=$hit;X=$x;Y=$y;Info=$info}
+                    }
+                }
+            } catch {}
         }
-    } catch {}
+        $evidence.controls=$controls
+        $payload=$labels -join ' '
+        # Neither a generic conflict title nor the Skip verb suffices. The
+        # actual fixture path labels and filename must come from visible UIA.
+        $evidence.sourceMatched=($payload -cmatch ('(?<![A-Za-z0-9_.-])'+[regex]::Escape($source.Name)+'(?![A-Za-z0-9_.-])'))
+        $evidence.destinationMatched=($payload -cmatch ('(?<![A-Za-z0-9_.-])'+[regex]::Escape($dest.Name)+'(?![A-Za-z0-9_.-])'))
+        $evidence.fileMatched=($payload -cmatch ('(?<![A-Za-z0-9_.-])'+[regex]::Escape([IO.Path]::GetFileName($from))+'(?![A-Za-z0-9_.-])'))
+        $evidence.skipCandidates=$choices.Count
+        $evidence.status='fixture-and-control-check'
+        if (-not $owns -or -not ($evidence.sourceMatched -and $evidence.destinationMatched -and $evidence.fileMatched) -or $choices.Count -ne 1) { return }
+        $choice=$choices[0]
+        $evidence.status='verified'
+        $evidence.skipUiaPid=$choice.UiaPid
+        $evidence.skip=$choice.Info
+        $evidence.hitHwnd=$choice.Hit.ToInt64()
+        $evidence.hitPid=[ArgusDesktopProbe]::Pid($choice.Hit)
+        return [pscustomobject]@{Dialog=$dialog;DialogPid=$dialogPid;Element=$choice.Element;Rect=$choice.Rect;X=$choice.X;Y=$choice.Y;Evidence=$evidence}
+    } catch {
+        if($script:conflictCandidateEvidence) { $script:conflictCandidateEvidence.status='uia-read-error';$script:conflictCandidateEvidence.error=$_.Exception.Message }
+    }
 }
 function Sample-ActualCloseHover([string]$Stage) {
     $target=[ArgusDesktopProbe]::MainClosePoint($hwnd)
@@ -1909,31 +1996,54 @@ if ($ProofScope -in @('ResidentOnly','ResidentStartupOnly','ConflictSetup','Work
             [Windows.Forms.Clipboard]::SetDataObject($data,$true)
             $seen=@([Windows.Forms.Clipboard]::GetFileDropList())
             if ($seen.Count -ne 1 -or $seen[0] -ine $from) { throw 'Exact fixture CF_HDROP readback failed.' }
+            $readback=[Windows.Forms.Clipboard]::GetDataObject()
+            $effect=$readback.GetData('Preferred DropEffect')
+            $effectBytes=if($effect -is [IO.MemoryStream]){$effect.ToArray()}elseif($effect -is [byte[]]){$effect}else{throw 'Unrecognized clipboard drop-effect representation.'}
+            if ($effectBytes.Count -lt 4 -or [BitConverter]::ToInt32([byte[]]$effectBytes,0) -ne 1) {
+                throw 'Verified CF_HDROP must request copy, not move.'
+            }
+            if ((Get-FileHash -LiteralPath $seen[0]).Hash -ne $fromHash -or (Get-FileHash -LiteralPath $to).Hash -ne $toHash) {
+                throw 'Source/destination hashes changed before paste.'
+            }
+            $telemetry.native_conflict_fixture=[ordered]@{source=$from;destination=$to;clipboardReadback=$seen;copyEffect=1;sourceSha256=$fromHash;destinationSha256=$toHash}
+            Write-Telemetry
             if ([ArgusDesktopProbe]::GetForegroundWindow() -ne $hwnd) { throw 'Refusing physical paste outside verified MTT.' }
             [ArgusDesktopProbe]::HeldCtrlPaste()
-            # Actual installed product uses the Windows shell's native
-            # top-level conflict dialog, not an egui root descendant.
-            $skip=Wait-Until { Find-NativeConflictSkip } 'actual same-PID native Replace or Skip Files dialog after held physical Ctrl+V' 20
+            # Actual installed product uses a native Shell-owned prompt; the
+            # foreground HWND's exact owner chain, not process equality, is
+            # the authorization boundary for this synthetic fixture.
+            $skip=Wait-Until { Find-NativeConflictSkip } 'actual owned native prompt with exact synthetic paths/name and enabled Skip' 20
             Capture-ActualDesktop 'conflict-setup-actual-prompt'
-            $r=$skip.Rect
-            $sx=[int]($r.Left+$r.Width/2);$sy=[int]($r.Top+$r.Height/2)
-            $dialog=$skip.Dialog
-            $fg=[ArgusDesktopProbe]::GetForegroundWindow()
-            $hit=[ArgusDesktopProbe]::At($sx,$sy)
-            if ($fg -ne $dialog -or [ArgusDesktopProbe]::GetAncestor($hit,2) -ne $dialog -or
-                [ArgusDesktopProbe]::Pid($hit) -ne $app.Id) { throw 'Refusing Skip click outside exact foreground same-PID native conflict.' }
-            if (-not [ArgusDesktopProbe]::SetCursorPos($sx,$sy)) { throw 'Could not place physical cursor on native Skip.' }
+            if ((Get-FileHash -LiteralPath $from).Hash -ne $fromHash -or (Get-FileHash -LiteralPath $to).Hash -ne $toHash) {
+                throw 'Synthetic files changed before the conflict decision.'
+            }
+            $sx=$skip.X;$sy=$skip.Y;$dialog=$skip.Dialog;$dialogPid=$skip.DialogPid
+            if (-not [ArgusDesktopProbe]::SetCursorPos($sx,$sy)) { throw 'Could not place physical cursor on verified Skip.' }
             Start-Sleep -Milliseconds 150
             $point=New-Object 'ArgusDesktopProbe+P'
             if (-not [ArgusDesktopProbe]::GetCursorPos([ref]$point) -or $point.X -ne $sx -or $point.Y -ne $sy) {
                 throw 'Native Skip cursor did not reach exact visible control.'
             }
-            Write-Host "Verified native conflict Skip HWND=$($dialog.ToInt64()) PID=$($app.Id), cursor=$sx,$sy"
+            # Revalidate ownership, visible fixture labels, current UIA
+            # rectangle and actual native hit immediately before click.
+            $checked=Find-NativeConflictSkip
+            $hit=[ArgusDesktopProbe]::At($sx,$sy)
+            if (-not $checked -or $checked.Dialog -ne $dialog -or $checked.DialogPid -ne $dialogPid -or
+                $checked.X -ne $sx -or $checked.Y -ne $sy -or
+                [ArgusDesktopProbe]::GetForegroundWindow() -ne $dialog -or
+                [ArgusDesktopProbe]::GetAncestor($hit,2) -ne $dialog -or
+                [ArgusDesktopProbe]::Pid($hit) -ne $dialogPid) {
+                throw 'Refusing click: exact owned native prompt or UIA target changed.'
+            }
+            $telemetry.native_conflict_observation=$checked.Evidence
+            Write-Telemetry
+            Write-Host "Verified native conflict Skip HWND=$($dialog.ToInt64()) dialog PID=$dialogPid app PID=$($app.Id), root owner=$($checked.Evidence.rootOwner), cursor=$sx,$sy"
             [ArgusDesktopProbe]::Click($sx,$sy)
             $null=Wait-Until { -not [ArgusDesktopProbe]::IsWindowVisible($dialog) } 'actual native conflict consumed Skip' 8
             Start-Sleep -Milliseconds 1200
-            if ((Get-FileHash -LiteralPath $from).Hash -ne $fromHash -or (Get-FileHash -LiteralPath $to).Hash -ne $toHash) { throw 'Synthetic files changed during skipped conflict.' }
-            $telemetry.file_operation_close_proof+= [ordered]@{input='setup-only-held-native-paste';actualConflictVisible=$true;resolvedWith='Skip';sourceUnchanged=$true;destinationUnchanged=$true;closeDuringConflictNotTested=$true}
+            $afterFrom=(Get-FileHash -LiteralPath $from).Hash;$afterTo=(Get-FileHash -LiteralPath $to).Hash
+            if ($afterFrom -ne $fromHash -or $afterTo -ne $toHash) { throw 'Synthetic files changed during skipped conflict.' }
+            $telemetry.file_operation_close_proof+= [ordered]@{input='setup-only-held-native-paste';actualConflictVisible=$true;resolvedWith='Skip';sourceUnchanged=$true;destinationUnchanged=$true;sourceSha256After=$afterFrom;destinationSha256After=$afterTo;appPid=$app.Id;dialogPid=$dialogPid;closeDuringConflictNotTested=$true}
             Write-Telemetry
             Write-Host 'PASS actual same-name copy conflict created from verified held physical Ctrl+V, Skip preserved both synthetic files. Close-during-conflict is not claimed by this setup-only check.'
         }
@@ -1945,6 +2055,10 @@ if ($ProofScope -in @('ResidentOnly','ResidentStartupOnly','ConflictSetup','Work
             $bm=[Drawing.Bitmap]::new($screen.Width,$screen.Height)
             try { $g=[Drawing.Graphics]::FromImage($bm);try{$g.CopyFromScreen($screen.Left,$screen.Top,0,0,$bm.Size)}finally{$g.Dispose()};$bm.Save((Join-Path $shots 'focused-proof-failed-screen.png'),[Drawing.Imaging.ImageFormat]::Png) } finally { $bm.Dispose() }
             $fg=[ArgusDesktopProbe]::GetForegroundWindow(); Write-Host "Failure foreground HWND=$($fg.ToInt64()) PID=$([ArgusDesktopProbe]::Pid($fg)) verified MTT HWND=$($hwnd.ToInt64())"
+            if($ProofScope -eq 'ConflictSetup' -and $script:conflictCandidateEvidence){
+                $telemetry.native_conflict_rejected_observation=$script:conflictCandidateEvidence
+                Write-Host ($script:conflictCandidateEvidence | ConvertTo-Json -Depth 8 -Compress)
+            }
         } catch { Write-Warning "Could not capture focused proof failure: $_" }
         Write-Telemetry
         throw
