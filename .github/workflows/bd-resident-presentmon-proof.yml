@@ -1,0 +1,43 @@
+name: BD Explorer exact resident PresentMon diagnostic (no build)
+on:
+  push:
+    branches: [magi/20270101-c250-presentmon-proof]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  exact-resident-presentmon:
+    name: Exact C250 normal/max PresentMon and real-pixel correlation
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      BD_EXPLORER_EMBEDDED_ARGUS_SHA256: '9495514a9b65b47d75745a559a534586778f04a621d057ac6b96060af8831344'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18381679697'
+          path: tested-release
+          run-id: 53088596544
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18382378158'
+          path: installer-output
+          run-id: 53088596544
+          github-token: ${{ github.token }}
+      - name: Measure exact existing binary via ETW and actual pixel witnesses
+        shell: powershell
+        run: '& ./.github/scripts/bd-resident-presentmon.ps1'
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Exact-C250-PresentMon
+          path: |
+            resident-presentmon-proof/
+            opening-animation-proof/
+            ${{ runner.temp }}/mtt-installer-argus-*/
+          if-no-files-found: warn
+          retention-days: 7

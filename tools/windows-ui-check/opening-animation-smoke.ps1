@@ -60,6 +60,7 @@ public sealed class OpenAnimationCapture {
     public sealed class Result {
         public string Stage;
         public long MarkEpochMs;
+        public long MarkQpc;
         public double MarkToFirstChangedMs=-1,MarkToFirstNearFinalMs=-1;
         public double NativeCallMs;
         public int LauncherPid;
@@ -449,6 +450,7 @@ public sealed class OpenAnimationCapture {
     volatile bool running=true;
     double markMs;
     DateTime markUtc;
+    long markQpc;
     volatile bool marked;
     int excludedPid=-1, launcherPid;
     double launcherObservedMs=-1,launcherCreatedMs=-1;
@@ -570,7 +572,7 @@ public sealed class OpenAnimationCapture {
             }
         }catch(Exception e){error=e;running=false;}
     }
-    public void Mark(){markUtc=DateTime.UtcNow;markMs=watch.Elapsed.TotalMilliseconds;marked=true;}
+    public void Mark(){markQpc=Stopwatch.GetTimestamp();markUtc=DateTime.UtcNow;markMs=watch.Elapsed.TotalMilliseconds;marked=true;}
     public double ElapsedSinceMark(){return watch.Elapsed.TotalMilliseconds-markMs;}
     public double CreatedSinceMark(DateTime created){return (created.ToUniversalTime()-markUtc).TotalMilliseconds;}
     private sealed class ProjectedRegion {public double Alpha,Baseline;public int Count;}
@@ -703,7 +705,7 @@ public sealed class OpenAnimationCapture {
         bool appOpening=!allowSame && stage.StartsWith("bd-") && !stage.StartsWith("bd-hide") && !stage.Contains("-hide");
         if(appOpening&&pairs.Count<20)throw new InvalidOperationException("Actual app fixture has fewer than 20 spatial content witnesses.");
         var observations=new List<Sample>();var gaps=new List<double>();
-        var result=new Result{Stage=stage,MarkEpochMs=(long)(markUtc-new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc)).TotalMilliseconds,NativeCallMs=nativeMs,DiscriminatingPixels=mask.Count,StructureWitnesses=pairs.Count,LauncherPid=launcherPid,LauncherObservedMs=launcherObservedMs,LauncherCreatedMs=launcherCreatedMs};
+        var result=new Result{Stage=stage,MarkEpochMs=(long)(markUtc-new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc)).TotalMilliseconds,MarkQpc=markQpc,NativeCallMs=nativeMs,DiscriminatingPixels=mask.Count,StructureWitnesses=pairs.Count,LauncherPid=launcherPid,LauncherObservedMs=launcherObservedMs,LauncherCreatedMs=launcherCreatedMs};
         double previous=-1;
         foreach(var f in frames){
             double elapsed=f.Ms-markMs;if(elapsed<0)continue;
@@ -1175,7 +1177,7 @@ function Rapid-CadenceAcceptance {
                 $endBounds=@($final.Left,$final.Top,$final.Right,$final.Bottom,$finalClient.Left,$finalClient.Top,$finalClient.Right,$finalClient.Bottom)
                 $matrix.Add([pscustomobject][ordered]@{
                     Stage=$stage;Mode=$mode;RequestedDwellMs=$dwell;ActualRawHiddenToLaunchMs=$actualDwell;RawHiddenRelativeMs=-$actualDwell;HiddenHeldSamples=$hiddenSamples;
-                    DirtyWhileHidden=$dirty;PassiveMove=$move;PassiveMoveMs=$new.PassiveMoveMs;ExactRootPid=$app.Id;ExactRootHwnd=$appWindow.ToInt64();MarkEpochMs=$case.MarkEpochMs;
+                    DirtyWhileHidden=$dirty;PassiveMove=$move;PassiveMoveMs=$new.PassiveMoveMs;ExactRootPid=$app.Id;ExactRootHwnd=$appWindow.ToInt64();MarkEpochMs=$case.MarkEpochMs;MarkQpc=$case.MarkQpc;
                     NativeReadyMs=$new.NativeReadyMs;NativeFirstUncloakedVisibleMs=$new.FirstUncloakedVisibleMs;NativePollSamples=$new.PollSamples;NativeCloakedSamples=$new.VisibleCloakedSamples;
                     ResponseMs=$responseMs;ActualMarkerMs=$markerMs;CoherentFrames=$case.CoherentOpeningFrames;CenteredFrames=$case.CenteredOpeningFrames;BlackFrames=$case.BlankChangedFrames;
                     ExactGeometry=($case.VisibleRootSamples -gt 0 -and $case.VisibleRootGeometryChanges -eq 0 -and $case.ObservedRootHwnd -eq $appWindow.ToInt64() -and [OpenAnimationCapture]::Pid($appWindow) -eq $app.Id -and [OpenAnimationCapture]::IsZoomed($appWindow) -eq $zoom -and ($initialBounds -join ',') -eq ($endBounds -join ',') -and -not [OpenAnimationCapture]::Hold($appWindow) -and [OpenAnimationCapture]::ClientStripsUncovered($appWindow,$work.Left,$work.Top,$work.Right,$work.Bottom))
