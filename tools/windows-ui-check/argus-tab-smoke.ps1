@@ -1,9 +1,9 @@
-param(
+﻿param(
     [Parameter(Mandatory=$true)][string]$Candidate,
     [ValidateSet('picker','preselected','installed')][string]$Mode='picker',
     [string]$BaselineCandidate,
     [switch]$CloseTimingDiagnostic,
-    [ValidateSet('Full','CloseAndTabs','ResidentOnly','ResidentStartupOnly','ConflictSetup')][string]$ProofScope='Full'
+    [ValidateSet('Full','CloseAndTabs','ResidentOnly','ResidentStartupOnly','ConflictSetup','WorkspaceResetOnly')][string]$ProofScope='Full'
 )
 $ErrorActionPreference='Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'This proof is only for a disposable GitHub Actions runner.' }
@@ -517,6 +517,7 @@ $telemetry=[ordered]@{
     argus_only_proof=@()
     file_operation_close_proof=@()
     resident_proof=@()
+    workspace_reset_proof=@()
     embedded_chrome_proof=@()
     embedded_search_proof=@()
     embedded_navigation_proof=@()
@@ -1616,7 +1617,172 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
         Write-Telemetry
         Write-Host 'PASS hidden installed startup; Explorer-only actual stationary repeated X and client hover; actual settings OFF exits both owned processes.'
 }
-if ($ProofScope -in @('ResidentOnly','ResidentStartupOnly','ConflictSetup')) {
+$workspaceResetProof={
+    $start=New-Item -ItemType Directory -Path (Join-Path $fixture.FullName 'BD-Workspace-Start') -Force
+    $work=New-Item -ItemType Directory -Path (Join-Path $fixture.FullName 'BD-Workspace-Work') -Force
+    $startupMarker='startup-workspace-marker.txt';$workMarker='old-workspace-marker.txt'
+    Set-Content -LiteralPath (Join-Path $start.FullName $startupMarker) -Value 'startup marker'
+    Set-Content -LiteralPath (Join-Path $work.FullName $workMarker) -Value 'working marker'
+    $env:BD_WORKSPACE_START=$start.FullName
+    $env:BD_WORKSPACE_SAVED=Join-Path $fixture.FullName 'old-workspace.json'
+    @'
+import os,sqlite3
+with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
+    db.execute("DELETE FROM user_preferences WHERE key='remember_last_workspace'")
+    db.executemany("INSERT OR REPLACE INTO user_preferences VALUES (?,?)",[
+        ("minimize_to_tray","true"),("startup_location","custom"),
+        ("startup_custom_path",os.environ["BD_WORKSPACE_START"]),("activate_new_tabs","true")])
+'@ | & python.exe '-'
+    if ($LASTEXITCODE) { throw 'Could not seed isolated workspace fixture.' }
+
+    function Read-WorkspacePreference {
+        $value=@'
+import os,sqlite3
+with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"],timeout=2) as db:
+    row=db.execute("SELECT value FROM user_preferences WHERE key='remember_last_workspace'").fetchone()
+    print(row[0] if row else 'missing')
+'@ | & python.exe '-'
+        if ($LASTEXITCODE) { throw 'Could not read actual workspace preference.' }
+        $value -join ''
+    }
+    function Get-WorkspaceToggle {
+        $toggle=Find-Name 'Keep last workspace'
+        if ($toggle -and $toggle.Current.IsEnabled -and
+            $toggle.Current.ControlType -eq [Windows.Automation.ControlType]::CheckBox) { $toggle }
+        else {
+            $root=[Windows.Automation.AutomationElement]::FromHandle($hwnd)
+            $match=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'Keep last workspace')
+            $root.FindAll([Windows.Automation.TreeScope]::Descendants,$match) | Where-Object {
+                $_.Current.IsEnabled -and -not $_.Current.IsOffscreen -and
+                $_.Current.ControlType -eq [Windows.Automation.ControlType]::CheckBox
+            } | Select-Object -First 1
+        }
+    }
+    function Set-WorkspacePreference([string]$Value) {
+        Ensure-Foreground
+        [Windows.Forms.SendKeys]::SendWait('^,')
+        $null=Wait-Until { Find-Name 'Search settings' } 'real settings search' 8
+        Click-Name 'Search settings'
+        [Windows.Forms.SendKeys]::SendWait('Keep last workspace')
+        Start-Sleep -Milliseconds 750
+        [Windows.Forms.SendKeys]::SendWait('{ENTER}')
+        $toggle=Wait-Until { Get-WorkspaceToggle } 'visible workspace checkbox after settings search' 10
+        Capture "workspace-setting-before-$Value"
+        $b=$toggle.Current.BoundingRectangle;$f=Rect $hwnd
+        Click-Client ([int]($b.Left+$b.Width/2-$f.L)) ([int]($b.Top+$b.Height/2-$f.T))
+        $null=Wait-Until { (Read-WorkspacePreference) -ceq $Value } "actual checkbox saved $Value" 12
+        Capture "workspace-setting-after-$Value"
+        [Windows.Forms.SendKeys]::SendWait('{ESC}')
+        $null=Wait-Until { -not (Find-Name 'Search settings') } 'settings dismissed before actual X' 8
+    }
+    function Open-WorkFolder {
+        $handoff=Start-Process -FilePath $Candidate -ArgumentList @('--open-folder',('"{0}"' -f $work.FullName)) -WorkingDirectory (Split-Path $Candidate) -PassThru
+        if (-not $handoff.WaitForExit(6000) -or $handoff.ExitCode -ne 0) { throw 'Shell folder activation failed to hand off.' }
+        $null=Wait-Until { @(Explorer-Closes).Count -eq 2 -and (Find-Name $workMarker) } 'two actual tabs and visible working folder marker' 15
+        Ensure-Foreground
+    }
+    function Open-WorkingSearch {
+        $mode=Wait-Until { Find-Name 'Name search (includes subfolders). Click to search text contents.' } 'visible recursive search mode' 12
+        $r=$mode.Current.BoundingRectangle;$f=Rect $hwnd
+        Click-Client ([int]($r.Left-100-$f.L)) ([int]($r.Top+$r.Height/2-$f.T))
+        Start-Sleep -Milliseconds 250
+        [Windows.Forms.SendKeys]::SendWait('^a')
+        Start-Sleep -Milliseconds 250
+        [Windows.Forms.Clipboard]::SetText($workMarker)
+        [Windows.Forms.SendKeys]::SendWait('^v')
+        $null=Wait-Until { (Find-Name "Search results in $($work.Name)") -and (Find-Name $workMarker) } 'actual search result in the working tab before X' 15
+        Capture 'workspace-off-working-search'
+    }
+    function Hide-WorkspaceWindow {
+        Ensure-Foreground
+        $release=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
+        $null=Assert-ResidentHide $release $hidden $owned.Id
+    }
+    function Assert-FreshWorkspace([string]$Stage) {
+        $null=Wait-Until {
+            @(Explorer-Closes).Count -eq 1 -and (Find-Name $startupMarker) -and
+                -not (Find-Name $workMarker) -and -not (Find-Name "Search results in $($work.Name)")
+        } 'fresh startup location, one Explorer tab, no working marker or search view' 15
+        Ensure-Foreground
+        Capture $Stage
+        $telemetry.workspace_reset_proof+= [ordered]@{stage=$Stage;mainPid=$app.Id;hwnd=$hwnd.ToInt64();workspaceTabs=1;startupMarker=$true;oldWorkMarker=$false}
+        Write-Telemetry
+    }
+
+    $app=Start-Process -FilePath $Candidate -WorkingDirectory (Split-Path $Candidate) -PassThru
+    $hwnd=Wait-Until { [ArgusDesktopProbe]::FindMtt([uint32]$app.Id) } 'visible configured startup window' 55
+    $hidden=Wait-Until { [ArgusDesktopProbe]::EmbeddedArgus($hwnd) } 'owned prewarmed Argus' 20
+    $owned=Get-Process -Id ([ArgusDesktopProbe]::Pid($hidden))
+    Ensure-FullyOnscreenResident
+    if ((Read-WorkspacePreference) -cne 'missing') { throw 'Legacy default fixture unexpectedly has a workspace setting.' }
+    Open-WorkFolder
+    Hide-WorkspaceWindow
+    $null=Reopen-Resident $owned.Id
+    $null=Wait-Until { @(Explorer-Closes).Count -eq 2 -and (Find-Name $workMarker) } 'missing preference preserves actual workspace' 15
+    @'
+import os,sqlite3
+from pathlib import Path
+with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"],timeout=2) as db:
+    row=db.execute("SELECT value FROM user_preferences WHERE key='tab_session'").fetchone()
+    assert row and 'BD-Workspace-Work' in row[0], "Missing actual legacy work session"
+    Path(os.environ["BD_WORKSPACE_SAVED"]).write_text(row[0],encoding="utf-8")
+'@ | & python.exe '-'
+    if ($LASTEXITCODE) { throw 'Could not capture the actual saved multi-tab workspace.' }
+    Ensure-Foreground
+    Capture 'workspace-default-on-two-tabs'
+    $telemetry.workspace_reset_proof+= [ordered]@{stage='legacy-default-on';mainPid=$app.Id;hwnd=$hwnd.ToInt64();workspaceTabs=2;oldWorkMarker=$true}
+    Write-Telemetry
+
+    Set-WorkspacePreference 'false'
+    foreach ($pass in 1..2) {
+        Hide-WorkspaceWindow
+        $null=Reopen-Resident $owned.Id
+        Assert-FreshWorkspace "workspace-off-reopen-$pass"
+        if ($pass -eq 1) { Open-WorkFolder; Open-WorkingSearch }
+    }
+
+    # An explicit task-manager command still takes its own route after X.
+    Hide-WorkspaceWindow
+    $handoff=Start-Process -FilePath $Candidate -ArgumentList '--task-manager' -WorkingDirectory (Split-Path $Candidate) -PassThru
+    if (-not $handoff.WaitForExit(6000) -or $handoff.ExitCode -ne 0) { throw 'Task Manager did not hand off.' }
+    $child=Wait-Until { Probe-Child } 'explicit Task Manager reveals real embedded child' 12
+    if ([ArgusDesktopProbe]::Pid($child) -ne $owned.Id) { throw 'Task Manager shortcut replaced the owned child.' }
+    Capture 'workspace-off-task-manager-shortcut'
+    Hide-WorkspaceWindow
+    Invoke-ExactMttTrayExit
+    if (-not $app.WaitForExit(12000) -or -not $owned.WaitForExit(10000)) { throw 'Workspace fixture did not exit normally.' }
+
+    # Prove cold startup bypasses a real stale snapshot even if the selected
+    # startup policy is still Continue previous session.
+    @'
+import os,sqlite3
+from pathlib import Path
+with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"]) as db:
+    db.executemany("INSERT OR REPLACE INTO user_preferences VALUES (?,?)",[
+        ("startup_location","previous_session"),
+        ("tab_session",Path(os.environ["BD_WORKSPACE_SAVED"]).read_text(encoding="utf-8"))])
+'@ | & python.exe '-'
+    if ($LASTEXITCODE) { throw 'Could not restore isolated stale-session fixture.' }
+    $app=Start-Process -FilePath $Candidate -WorkingDirectory (Split-Path $Candidate) -PassThru
+    $hwnd=Wait-Until { [ArgusDesktopProbe]::FindMtt([uint32]$app.Id) } 'new cold application HWND' 55
+    $hidden=Wait-Until { [ArgusDesktopProbe]::EmbeddedArgus($hwnd) } 'cold owned Argus' 20
+    $owned=Get-Process -Id ([ArgusDesktopProbe]::Pid($hidden))
+    Ensure-FullyOnscreenResident
+    $null=Wait-Until {
+        @(Explorer-Closes).Count -eq 1 -and (Find-Name 'This PC') -and
+            -not (Find-Name $workMarker) -and -not (Find-Name $startupMarker)
+    } 'cold OFF ignores the actual saved old workspace, opens This PC' 15
+    if ((Read-WorkspacePreference) -cne 'false') { throw 'The OFF selection did not survive a full exit.' }
+    Capture 'workspace-off-cold-this-pc'
+    $telemetry.workspace_reset_proof+= [ordered]@{stage='cold-off';mainPid=$app.Id;hwnd=$hwnd.ToInt64();workspaceTabs=1;thisPC=$true;oldWorkMarker=$false}
+    Set-WorkspacePreference 'true'
+    Hide-WorkspaceWindow
+    Invoke-ExactMttTrayExit
+    if (-not $app.WaitForExit(12000) -or -not $owned.WaitForExit(10000)) { throw 'Final fixture exit failed.' }
+    Write-Telemetry
+    Write-Host 'PASS actual default ON, settings OFF and two resident X/open cycles, Task Manager route, true exit and cold OFF with stale workspace, settings ON again.'
+}
+if ($ProofScope -in @('ResidentOnly','ResidentStartupOnly','ConflictSetup','WorkspaceResetOnly')) {
     if ($Mode -ne 'installed' -or -not $BaselineCandidate -or
         (Get-FileHash -LiteralPath $BaselineCandidate -Algorithm SHA256).Hash -ne $telemetry.binarySha256) {
         throw 'Focused proof requires exact installed release and identical unbundled candidate.'
@@ -1629,6 +1795,8 @@ if ($ProofScope -in @('ResidentOnly','ResidentStartupOnly','ConflictSetup')) {
             $externalWindow=Wait-Until { [ArgusDesktopProbe]::VisibleStandaloneArgus([uint32]$externalFixture.Process.Id) } 'independent Argus control visible'
             [ArgusDesktopProbe]::ShowWindowAsync($externalWindow,0) | Out-Null
             if ($ProofScope -eq 'ResidentOnly') { . $residentProof } else { . $residentStartupProof }
+        } elseif ($ProofScope -eq 'WorkspaceResetOnly') {
+            . $workspaceResetProof
         } else {
             # Independent setup-only check. Synthetic files; physical held
             # Ctrl+V instead of a microsecond SendKeys pulse, and exact CF_HDROP.
