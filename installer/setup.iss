@@ -65,6 +65,8 @@ SetupLogging=yes
 MinVersion=10.0
 DisableProgramGroupPage=yes
 DisableDirPage=yes
+; The dedicated protected-service guard handles this exact service before copying.
+CloseApplicationsFilterExcludes={#MySearchSvc}
 
 [Languages]
 Name: "english";    MessagesFile: "compiler:Default.isl"
@@ -228,7 +230,7 @@ begin
     ExpandConstant('{autopf}\{#MyInstallDirectory}')) = 0;
 end;
 
-procedure RunSearchServiceGuard(Phase: String; Installed: Boolean);
+function SearchServiceGuardResult(Phase: String; Installed: Boolean): Integer;
 var
   GuardPath: String;
   ResultCode: Integer;
@@ -251,8 +253,50 @@ begin
     '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + GuardPath +
     '" -Phase ' + Phase + ' -InstallDirectory "' + ExpandConstant('{app}') +
     '" -ExpectedServiceSha256 {#MySearchSvcHash}',
-    ExpandConstant('{sys}'), SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode, nil) or (ResultCode <> 0) then
+    ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, ResultCode, nil) then
     RaiseException(CustomMessage('SearchServiceGuardError'));
+  Result := ResultCode;
+end;
+
+procedure RunSearchServiceGuard(Phase: String; Installed: Boolean);
+begin
+  if SearchServiceGuardResult(Phase, Installed) <> 0 then
+    RaiseException(CustomMessage('SearchServiceGuardError'));
+end;
+
+// Restart Manager tries ordinary WM_CLOSE, which normally hides a resident
+// window. Finish the application's real exit before that application scan.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ExitCode: Integer;
+begin
+  Result := CheckVCRedistPrerequisite;
+  if Result <> '' then
+    Exit;
+  if not IsSecureInstallDirectory then
+  begin
+    Result := CustomMessage('SecureInstallDirectoryError');
+    Exit;
+  end;
+  if not FileExists(ExpandConstant('{app}\{#MyAppExeName}')) then
+    Exit;
+
+  try
+    ExitCode := SearchServiceGuardResult('CloseResident', False);
+    if (ExitCode = 42) and not WizardSilent then
+    begin
+      if MsgBox(CustomMessage('ResidentCloseForceQuestion'), mbConfirmation,
+        MB_YESNO or MB_DEFBUTTON2) = IDYES then
+        ExitCode := SearchServiceGuardResult('CloseResidentForce', False);
+    end;
+    if ExitCode = 41 then
+      Result := CustomMessage('ResidentCloseBusyError')
+    else if ExitCode <> 0 then
+      Result := CustomMessage('ResidentCloseError');
+  except
+    Log(GetExceptionMessage);
+    Result := CustomMessage('ResidentCloseError');
+  end;
 end;
 
 // Invoke only the installed binary that this guarded Setup just validated.
@@ -410,6 +454,9 @@ english.SearchServiceGuardError=Setup could not safely validate or manage the MT
 english.SearchServiceStopTimeout=The search service did not stop within 30 seconds. Setup was stopped before updating any files.
 english.ResidentStartupRegistrationError=Setup could not configure Windows login startup for this administrator. The application is installed; you can retry Always resident in Settings.
 english.ResidentStartupRemovalError=Setup could not safely remove BD Explorer login startup. Uninstall was stopped before the executable was removed.
+english.ResidentCloseBusyError=BD Explorer is still finishing work. Complete or cancel that work, then retry Setup. No files have been replaced.
+english.ResidentCloseError=Setup could not safely close the installed BD Explorer. Exit it in this Windows session and retry. No files have been replaced.
+english.ResidentCloseForceQuestion=BD Explorer did not respond to the shutdown request. Forcing it to close can interrupt file operations. Force it to close and continue?
 
 korean.InstallSearchService=검색 서비스 설치 중...
 korean.StartSearchService=검색 서비스 시작 중...
@@ -418,6 +465,9 @@ korean.SearchServiceGuardError=MTT 검색 서비스의 설치 또는 확인을 �
 korean.SearchServiceStopTimeout=검색 서비스가 30초 안에 중지되지 않았습니다. 파일을 변경하기 전에 설치를 중단했습니다.
 korean.ResidentStartupRegistrationError=현재 관리자 계정의 Windows 로그인 자동 실행을 설정하지 못했습니다. 프로그램 설치는 완료되었으며 설정의 항상 상주 옵션에서 다시 시도할 수 있습니다.
 korean.ResidentStartupRemovalError=BD Explorer의 로그인 자동 실행을 안전하게 제거하지 못했습니다. 실행 파일을 삭제하기 전에 제거를 중단했습니다.
+korean.ResidentCloseBusyError=BD Explorer가 작업을 마치는 중입니다. 작업을 완료하거나 취소한 뒤 설치를 다시 시도해 주세요. 설치 파일은 교체되지 않았습니다.
+korean.ResidentCloseError=설치된 BD Explorer를 안전하게 종료하지 못했습니다. 이 Windows 세션에서 BD Explorer를 종료한 뒤 다시 시도해 주세요. 설치 파일은 교체되지 않았습니다.
+korean.ResidentCloseForceQuestion=BD Explorer가 종료 요청에 응답하지 않았습니다. 강제로 종료하면 진행 중인 파일 작업이 중단될 수 있습니다. 강제 종료한 뒤 설치를 계속할까요?
 
 portuguese.InstallSearchService=Instalando o serviço de busca...
 portuguese.StartSearchService=Iniciando o serviço de busca...
