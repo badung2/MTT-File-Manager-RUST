@@ -154,6 +154,11 @@ public static class ArgusDesktopProbe {
         }
         return chain.ToArray();
     }
+    public static IntPtr[] NativeTopLevelHandles() {
+        var handles=new List<IntPtr>();
+        EnumWindows((hwnd,_)=> { handles.Add(hwnd); return true; },IntPtr.Zero);
+        return handles.ToArray();
+    }
     public static bool Responds(IntPtr hwnd) {
         IntPtr result;
         return SendMessageTimeout(hwnd,0,IntPtr.Zero,IntPtr.Zero,2,120,out result)!=IntPtr.Zero;
@@ -1312,6 +1317,7 @@ function Capture-ActualDesktop([string]$Name) {
 # HWND, actual synthetic source/destination/name, enabled UIA Skip, and the
 # current native hit target. Record the exact identity even on rejection.
 $script:conflictCandidateEvidence=$null
+$script:conflictBaselineHandles=$null
 function Normalize-ConflictName([string]$Text) {
     if (-not $Text) { return '' }
     return (($Text -replace '\s+',' ').Trim())
@@ -1329,10 +1335,15 @@ function Find-NativeConflictSkip {
         $rootOwner=[ArgusDesktopProbe]::GetAncestor($dialog,3)
         $chain=@([ArgusDesktopProbe]::NativeOwnerChain($dialog))
         $owns=($rootOwner -eq $hwnd -or ($chain -contains $hwnd))
+        $observedNew=($null -ne $script:conflictBaselineHandles -and
+            $script:conflictBaselineHandles.Count -gt 0 -and -not ($script:conflictBaselineHandles -contains $dialog))
+        $unownedNative=($rootOwner -eq $dialog -and $chain.Count -eq 1 -and $chain[0] -eq $dialog)
         $evidence=[ordered]@{appHwnd=$hwnd.ToInt64();appPid=$app.Id;foregroundDialogHwnd=$dialog.ToInt64();dialogPid=$dialogPid;
             title=[ArgusDesktopProbe]::NativeTitle($dialog);dialogClass=[ArgusDesktopProbe]::WindowClass($dialog);
             rootOwner=$rootOwner.ToInt64();ownerChain=@($chain|ForEach-Object{@{hwnd=$_.ToInt64();pid=[ArgusDesktopProbe]::Pid($_)}});ownedByExactRoot=$owns;
-            rootUiaPid=$null;rootNativeHwnd=$null;controls=@();sourceMatched=$false;destinationMatched=$false;fileMatched=$false;skipCandidates=0;status='ownership-check'}
+            nativeUnowned=$unownedNative;newSincePasteBaseline=$observedNew;baselineHwndCount=@($script:conflictBaselineHandles).Count;
+            rootUiaPid=$null;rootNativeHwnd=$null;controls=@();sourceMatched=$false;destinationMatched=$false;fileMatched=$false;
+            sourcePathExact=$false;destinationPathExact=$false;fileQuestionExact=$false;skipCandidates=0;authorization=$null;status='ownership-check'}
         $script:conflictCandidateEvidence=$evidence
         if (-not $dialogPid) { return }
 
@@ -1361,7 +1372,26 @@ function Find-NativeConflictSkip {
                     enabled=$current.IsEnabled;offscreen=$current.IsOffscreen;
                     left=$r.Left;top=$r.Top;width=$r.Width;height=$r.Height}
                 $controls+= $info
-                if(-not $current.IsOffscreen) { foreach($v in @($name,$help,$value)){if($v){$labels+= $v}} }
+                if(-not $current.IsOffscreen) {
+                    foreach($v in @($name,$help,$value)){if($v){$labels+= $v}}
+                    if($current.ProcessId -eq $app.Id -and $visible -and $current.IsEnabled) {
+                        if($current.ControlType -eq [Windows.Automation.ControlType]::Hyperlink -and
+                            $current.AutomationId -ceq 'eltFirstLocation' -and $name -ceq $source.Name -and
+                            $current.HelpText -ieq $source.FullName) {
+                            $evidence.sourcePathExact=$true
+                        }
+                        if($current.ControlType -eq [Windows.Automation.ControlType]::Hyperlink -and
+                            $current.AutomationId -ceq 'eltSecondLocation' -and $name -ceq $dest.Name -and
+                            $current.HelpText -ieq $dest.FullName) {
+                            $evidence.destinationPathExact=$true
+                        }
+                        if($current.ControlType -eq [Windows.Automation.ControlType]::Text -and
+                            $current.AutomationId -ceq 'eltConflictInterruptDescription' -and
+                            $name -ceq ('The destination already has a file named "{0}"' -f [IO.Path]::GetFileName($from))) {
+                            $evidence.fileQuestionExact=$true
+                        }
+                    }
+                }
                 $invoke=$null
                 $isAction=($current.ControlType -eq [Windows.Automation.ControlType]::Button -or
                     $current.ControlType -eq [Windows.Automation.ControlType]::Hyperlink -or
@@ -1387,8 +1417,21 @@ function Find-NativeConflictSkip {
         $evidence.fileMatched=($payload -cmatch ('(?<![A-Za-z0-9_.-])'+[regex]::Escape([IO.Path]::GetFileName($from))+'(?![A-Za-z0-9_.-])'))
         $evidence.skipCandidates=$choices.Count
         $evidence.status='fixture-and-control-check'
-        if (-not $owns -or -not ($evidence.sourceMatched -and $evidence.destinationMatched -and $evidence.fileMatched) -or $choices.Count -ne 1) { return }
+        if (-not ($evidence.sourceMatched -and $evidence.destinationMatched -and $evidence.fileMatched) -or $choices.Count -ne 1) { return }
         $choice=$choices[0]
+        # Observed Windows Shell OperationStatusWindow can be native-unowned
+        # despite IFileOperation::SetOwnerWindow. Never accept a generic
+        # same-title prompt: the alternate authorization is limited to the
+        # newly created exact same-process fixture window with the full
+        # accessible synthetic paths, exact question/control IDs, and hit PID.
+        $sameProcessUnowned=($unownedNative -and $observedNew -and
+            $dialogPid -eq $app.Id -and $evidence.rootUiaPid -eq $app.Id -and
+            $choice.UiaPid -eq $app.Id -and [ArgusDesktopProbe]::Pid($choice.Hit) -eq $app.Id -and
+            $evidence.dialogClass -ceq 'OperationStatusWindow' -and
+            $evidence.sourcePathExact -and $evidence.destinationPathExact -and $evidence.fileQuestionExact -and
+            $choice.Info.automationId -ceq 'IdTileKeepDest' -and $choice.Info.controlType -ceq 'ControlType.Button')
+        if (-not ($owns -or $sameProcessUnowned)) { return }
+        $evidence.authorization=if($owns){'exact-native-owner-chain'}else{'new-unowned-same-process-exact-uia-fixture'}
         $evidence.status='verified'
         $evidence.skipUiaPid=$choice.UiaPid
         $evidence.skip=$choice.Info
@@ -2007,12 +2050,22 @@ if ($ProofScope -in @('ResidentOnly','ResidentStartupOnly','ConflictSetup','Work
             }
             $telemetry.native_conflict_fixture=[ordered]@{source=$from;destination=$to;clipboardReadback=$seen;copyEffect=1;sourceSha256=$fromHash;destinationSha256=$toHash}
             Write-Telemetry
-            if ([ArgusDesktopProbe]::GetForegroundWindow() -ne $hwnd) { throw 'Refusing physical paste outside verified MTT.' }
+            if ([ArgusDesktopProbe]::GetForegroundWindow() -ne $hwnd -or [ArgusDesktopProbe]::Pid($hwnd) -ne $app.Id) {
+                throw 'Refusing physical paste outside verified MTT.'
+            }
+            $script:conflictBaselineHandles=@([ArgusDesktopProbe]::NativeTopLevelHandles())
+            if ($script:conflictBaselineHandles.Count -eq 0 -or -not ($script:conflictBaselineHandles -contains $hwnd)) {
+                throw 'Could not capture the actual pre-paste native top-level baseline.'
+            }
+            $telemetry.native_conflict_fixture.prePasteHwndBaseline=@($script:conflictBaselineHandles|ForEach-Object{$_.ToInt64()})
+            $telemetry.native_conflict_fixture.prePasteRoot=$hwnd.ToInt64()
+            $telemetry.native_conflict_fixture.prePasteRootPid=$app.Id
+            Write-Telemetry
             [ArgusDesktopProbe]::HeldCtrlPaste()
-            # Actual installed product uses a native Shell-owned prompt; the
-            # foreground HWND's exact owner chain, not process equality, is
-            # the authorization boundary for this synthetic fixture.
-            $skip=Wait-Until { Find-NativeConflictSkip } 'actual owned native prompt with exact synthetic paths/name and enabled Skip' 20
+            # The native prompt may be owned or newly created unowned in the
+            # exact same app process. Both require live fixture-specific UIA
+            # identity and the actual current hit target, never coordinates.
+            $skip=Wait-Until { Find-NativeConflictSkip } 'actual native prompt with verified root relationship, exact fixture and enabled Skip' 20
             Capture-ActualDesktop 'conflict-setup-actual-prompt'
             if ((Get-FileHash -LiteralPath $from).Hash -ne $fromHash -or (Get-FileHash -LiteralPath $to).Hash -ne $toHash) {
                 throw 'Synthetic files changed before the conflict decision.'
@@ -2043,7 +2096,10 @@ if ($ProofScope -in @('ResidentOnly','ResidentStartupOnly','ConflictSetup','Work
             Start-Sleep -Milliseconds 1200
             $afterFrom=(Get-FileHash -LiteralPath $from).Hash;$afterTo=(Get-FileHash -LiteralPath $to).Hash
             if ($afterFrom -ne $fromHash -or $afterTo -ne $toHash) { throw 'Synthetic files changed during skipped conflict.' }
-            $telemetry.file_operation_close_proof+= [ordered]@{input='setup-only-held-native-paste';actualConflictVisible=$true;resolvedWith='Skip';sourceUnchanged=$true;destinationUnchanged=$true;sourceSha256After=$afterFrom;destinationSha256After=$afterTo;appPid=$app.Id;dialogPid=$dialogPid;closeDuringConflictNotTested=$true}
+            Ensure-Foreground
+            $null=Wait-Until { Find-Name 'same-name.txt' } 'unchanged actual destination row after Skip' 8
+            Capture-ActualDesktop 'conflict-setup-after-verified-skip'
+            $telemetry.file_operation_close_proof+= [ordered]@{input='setup-only-held-native-paste';actualConflictVisible=$true;resolvedWith='Skip';sourceUnchanged=$true;destinationUnchanged=$true;sourceSha256After=$afterFrom;destinationSha256After=$afterTo;appPid=$app.Id;dialogPid=$dialogPid;authorization=$checked.Evidence.authorization;closeDuringConflictNotTested=$true}
             Write-Telemetry
             Write-Host 'PASS actual same-name copy conflict created from verified held physical Ctrl+V, Skip preserved both synthetic files. Close-during-conflict is not claimed by this setup-only check.'
         }
