@@ -1,0 +1,72 @@
+name: Exact installer multiple-instance proof
+on:
+  push:
+    branches: [magi/20270101-resident-proof-only]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  multiple:
+    name: 'Existing immutable installer: ${{ matrix.build }}'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build: stable
+            setup_run: 53073632474
+            setup_artifact: 18374927056
+            setup_sha: F6C5BAD468668220172784F18E20FC0CFBDA9DDF6D17A12CE94CBF08A4CC7D6B
+            raw_run: 53023392105
+            raw_artifact: 18355041788
+            raw_sha: 5CC937912FF75F5431282104F6780FC660CA3765C4466DAFAB042C2C0FDA6D02
+          - build: warm
+            setup_run: 53073669094
+            setup_artifact: 18374382473
+            setup_sha: 6FCB97589B2205787DC500CC6464A672CFB388B5DFF1A3449513FB4FB223A635
+            raw_run: 53068731685
+            raw_artifact: 18374745995
+            raw_sha: EE2A920F5BF9E1F238791553934BBB08EE7B28AA9567E72748D1EC3D7248B8F2
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.setup_run }}
+          artifact-ids: ${{ matrix.setup_artifact }}
+          path: verified-setup
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ matrix.raw_run }}
+          artifact-ids: ${{ matrix.raw_artifact }}
+          path: verified-raw
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53023392105
+          artifact-ids: 18354713090
+          path: verified-old
+      - name: Upgrade over two actually running installed C250 Explorer instances
+        shell: pwsh
+        env:
+          SETUP_SHA: ${{ matrix.setup_sha }}
+          APP_SHA: ${{ matrix.raw_sha }}
+        run: |
+          $setup=@(Get-ChildItem -LiteralPath verified-setup -Recurse -Filter 'BD-Explorer-Setup-x64.exe' -File)
+          $raw=@(Get-ChildItem -LiteralPath verified-raw -Recurse -Filter 'mtt-file-manager.exe' -File)
+          $old=@(Get-ChildItem -LiteralPath verified-old -Recurse -Filter 'BD-Explorer-Setup-x64.exe' -File)
+          if($setup.Count -ne 1 -or $raw.Count -ne 1 -or $old.Count -ne 1){throw 'Expected unique immutable Setup, app and old installer.'}
+          if((Get-FileHash -LiteralPath $setup[0].FullName).Hash -ne $env:SETUP_SHA -or (Get-FileHash -LiteralPath $raw[0].FullName).Hash -ne $env:APP_SHA -or (Get-FileHash -LiteralPath $old[0].FullName).Hash -ne '209BACB161C4DC2558CEE1806A63520CA69EAF0BC02737E71ECD8CF7D6488072'){throw 'Immutable artifact digest mismatch.'}
+          powershell.exe -NoProfile -Sta -File installer/tests/resident-upgrade-smoke.ps1 -Installer $setup[0].FullName -PreviousInstaller $old[0].FullName -PreviousAppSha '5CC937912FF75F5431282104F6780FC660CA3765C4466DAFAB042C2C0FDA6D02' -ReleaseDirectory $raw[0].Directory.FullName -Fixture multiple
+          if($LASTEXITCODE){throw 'Exact interactive multi-instance upgrade failed.'}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Resident-Multiple-${{ matrix.build }}
+          path: ${{ runner.temp }}/resident-upgrade-proof-multiple/
+          if-no-files-found: ignore
+          retention-days: 7
