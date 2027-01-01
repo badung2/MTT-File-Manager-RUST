@@ -8,7 +8,7 @@ param(
     [Alias('RapidCadenceDiagnostic')][switch]$RapidCadence,
     [ValidateSet('both','max','normal')][string]$RapidCadenceMode='both',
     [ValidateSet('both','still','hover')][string]$RapidCadencePointer='both',
-    [ValidateSet('Full','CloseAndTabs','ResidentOnly','ResidentStartupOnly','ConflictSetup','WorkspaceResetOnly','OpeningAnimation')][string]$ProofScope='Full'
+    [ValidateSet('Full','CloseAndTabs','ResidentOnly','ResidentStartupOnly','ConflictSetup','WorkspaceResetOnly','OpeningAnimation','BorderOpening')][string]$ProofScope='Full'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -58,6 +58,10 @@ try {
         $openingProof = Join-Path $PSScriptRoot '../../tools/windows-ui-check/opening-animation-smoke.ps1'
         $sha = (Get-FileHash -LiteralPath (Join-Path $release 'mtt-file-manager.exe') -Algorithm SHA256).Hash
         & $openingProof -Candidate $install -DisposableCi -ExpectedSha256 $sha -RapidCadence:$RapidCadence -RapidCadenceMode $RapidCadenceMode -RapidCadencePointer $RapidCadencePointer
+    } elseif ($ProofScope -eq 'BorderOpening') {
+        $borderProof = Join-Path $PSScriptRoot '../../tools/windows-ui-check/border-opening-smoke.ps1'
+        $sha = (Get-FileHash -LiteralPath (Join-Path $release 'mtt-file-manager.exe') -Algorithm SHA256).Hash
+        & $borderProof -Candidate (Join-Path $install 'BDExplorer.exe') -DisposableCi -ExpectedSha256 $sha
     } else {
         $argusProof = Join-Path $PSScriptRoot '../../tools/windows-ui-check/argus-tab-smoke.ps1'
         & $argusProof -Candidate (Join-Path $install 'BDExplorer.exe') -Mode installed -BaselineCandidate (Join-Path $release 'mtt-file-manager.exe') -CloseTimingDiagnostic:$CloseTimingDiagnostic -ProofScope $ProofScope

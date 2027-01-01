@@ -4,25 +4,28 @@ param(
     [Parameter(Mandatory=$true)][string]$PreviousInstaller,
     [Parameter(Mandatory=$true)][string]$PreviousAppSha,
     [Parameter(Mandatory=$true)][string]$ReleaseDirectory,
-    [Parameter(Mandatory=$true)][ValidateSet('hidden','visible-argus','multiple')][string]$Fixture
+    [Parameter(Mandatory=$true)][ValidateSet('hidden','visible-argus','multiple')][string]$Fixture,
+    [ValidateSet('Legacy','Branded')][string]$PreviousLayout='Legacy'
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 if($env:GITHUB_ACTIONS -ne 'true'){throw 'Use only a clean disposable Windows runner.'}
 $programFiles=[Environment]::GetFolderPath('ProgramFiles')
-$previousInstall=Join-Path $programFiles 'MTT File Manager'
-$previousExe=Join-Path $previousInstall 'mtt-file-manager.exe'
-$previousServiceExe=Join-Path $previousInstall 'mtt-search-service.exe'
-$previousArgusExe=Join-Path $previousInstall 'argus\Argus.exe'
+$legacyInstall=Join-Path $programFiles 'MTT File Manager'
 $install=Join-Path $programFiles 'BD Explorer'
 $exe=Join-Path $install 'BDExplorer.exe'
 $serviceExe=Join-Path $install 'BDExplorerSearchService.exe'
+$fromLegacy=$PreviousLayout -eq 'Legacy'
+$previousInstall=if($fromLegacy){$legacyInstall}else{$install}
+$previousExe=if($fromLegacy){Join-Path $previousInstall 'mtt-file-manager.exe'}else{$exe}
+$previousServiceExe=if($fromLegacy){Join-Path $previousInstall 'mtt-search-service.exe'}else{$serviceExe}
+$previousArgusExe=Join-Path $previousInstall 'argus\Argus.exe'
 $entry='HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E3A9F1B2-7C4D-4E5F-8A1B-2C3D4E5F6A7B}_is1'
 $cache='C:\ProgramData\MTT-File-Manager'
 $hmac=Join-Path $cache 'hmac_key.bin'
 $proof=(New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('resident-upgrade-proof-'+$Fixture))).FullName
 $state=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MTT-File-Manager\state\app_state.db'
-if((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $previousInstall) -or (Test-Path -LiteralPath $entry) -or (Test-Path -LiteralPath $state) -or
+if((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $legacyInstall) -or (Test-Path -LiteralPath $entry) -or (Test-Path -LiteralPath $state) -or
     (Test-Path -LiteralPath 'C:\ProgramData\MTT-File-Manager') -or
     (Get-Service MTTFileManagerSearch -ErrorAction SilentlyContinue)){throw 'Expected a clean Windows fixture.'}
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
@@ -469,6 +472,7 @@ $taskbarProof=[ordered]@{Pin='not-attempted';Click='not-attempted';Repointed=$fa
 try {
     Quiet-Setup $PreviousInstaller 'install-previous'
     if((Get-FileHash -LiteralPath $previousExe).Hash -ne $PreviousAppSha){throw 'Previous app identity mismatch.'}
+    if((Get-FileHash -LiteralPath (Join-Path $ReleaseDirectory 'mtt-file-manager.exe')).Hash -eq $PreviousAppSha){throw 'Expected a distinct exact old application for the upgrade proof.'}
     $previousReg=Get-ItemProperty -LiteralPath $entry
     if(([string]$previousReg.InstallLocation).TrimEnd('\') -ine $previousInstall){throw 'Legacy AppId registration path mismatch.'}
     $oldUninstaller=@(Get-ChildItem -LiteralPath $previousInstall -Filter 'unins*.exe' -File)
@@ -535,7 +539,7 @@ try {
             $null=Wait-Value { [BdInstallerWindowProof]::EmbeddedVisible($hwnd,[uint32]$argus.Id) } 'real visible Argus child' 20
         }
         if($Fixture -eq 'hidden') {
-            $uiPin=Attempt-ActualTaskbarPin
+            if($fromLegacy){$uiPin=Attempt-ActualTaskbarPin}else{$taskbarProof.Pin='not-attempted: already branded same-path upgrade'}
             if(-not [BdInstallerWindowProof]::PostMessage($hwnd,0x10,[IntPtr]::Zero,[IntPtr]::Zero)){throw 'Native X failed.'}
             $null=Wait-Value { Find-Window $instance $false } 'same-PID resident hidden after X' 12
         }
@@ -559,9 +563,9 @@ try {
         Set-Acl -LiteralPath $item -AclObject $acl
     }
     $sentinelSha=(Get-FileHash -LiteralPath $sentinel).Hash;$oldRuntimeSha=(Get-FileHash -LiteralPath $oldRuntime).Hash
-    if($Fixture -eq 'hidden'){Seed-LegacyShellIntegration}
+    if($fromLegacy -and $Fixture -eq 'hidden'){Seed-LegacyShellIntegration}
     $upgradeMs=Invoke-WizardUpgrade $Installer
-    if($Fixture -eq 'hidden'){Assert-ProbeValues Upgraded}
+    if($fromLegacy -and $Fixture -eq 'hidden'){Assert-ProbeValues Upgraded}
     foreach($instance in $old+$owned){if(-not $instance.WaitForExit(5000)){throw "Existing owned process survived upgrade: $($instance.Id)"}}
     if($control.HasExited -or $other.HasExited -or $otherNewName.HasExited){throw 'Upgrade closed an unrelated process.'}
     foreach($pair in @(@('BDExplorer.exe','mtt-file-manager.exe'),@('BDExplorerSearchService.exe','mtt-search-service.exe'),@('pdfium.dll','pdfium.dll'))){
@@ -574,10 +578,13 @@ try {
     $newReg=Get-ItemProperty -LiteralPath $entry
     if($newReg.InstallLocation.TrimEnd('\') -ine $install -or $newReg.Publisher -ne 'BD Explorer' -or
         ([string]$newReg.DisplayIcon).TrimStart('"') -notlike ($exe+'*')){throw 'New AppId registration/path/branding mismatch.'}
-    if((Test-Path -LiteralPath $previousExe) -or (Test-Path -LiteralPath $previousServiceExe) -or
-        (Test-Path -LiteralPath $oldUninstaller[0].FullName) -or (Test-Path -LiteralPath $oldRuntime) -or
-        (Test-Path -LiteralPath (Join-Path $install 'mtt-file-manager.exe')) -or
-        (Test-Path -LiteralPath (Join-Path $install 'mtt-search-service.exe'))){throw 'Legacy installed executable or uninstaller remained.'}
+    if($fromLegacy -and ((Test-Path -LiteralPath $previousExe) -or (Test-Path -LiteralPath $previousServiceExe) -or
+        (Test-Path -LiteralPath $oldUninstaller[0].FullName) -or (Test-Path -LiteralPath $oldRuntime))){
+        throw 'Legacy installed executable or uninstaller remained.'
+    }
+    if((Test-Path -LiteralPath (Join-Path $install 'mtt-file-manager.exe')) -or
+        (Test-Path -LiteralPath (Join-Path $install 'mtt-search-service.exe')) -or
+        (-not $fromLegacy -and (Test-Path -LiteralPath $legacyInstall))){throw 'Upgrade exposed an unexpected legacy layout.'}
     if((Get-FileHash -LiteralPath $sentinel).Hash -ne $sentinelSha -or
         (Get-FileHash -LiteralPath $newRuntime).Hash -ne $oldRuntimeSha){throw 'Unknown old data or optional runtime bytes not preserved.'}
     Remove-Item -LiteralPath $newRuntime -Force # synthetic test DLL only
@@ -598,8 +605,9 @@ try {
     $unrelatedReadback=Read-PinWitness $unrelatedPin
     $pinChecks=[ordered]@{Target=($newLink.TargetPath -ieq $exe);WorkingDirectory=($newLink.WorkingDirectory -ieq $install);
         Arguments=($newLink.Arguments -ceq $pinArgs);Description=($newLink.Description -ceq $pinDescription);
-        Icon=(Test-PinIcon $newLink.IconLocation $exe 0);UnrelatedHash=($unrelatedReadback.Sha -eq $unrelatedPinSha)}
-    $pinEvidence=[ordered]@{Fixture=$Fixture;UserSid=$sid;PinDirectory=$pinDir;Old=$oldPinReadback;New=$pinReadback;
+        Icon=(Test-PinIcon $newLink.IconLocation $exe 0);Owner=($oldPinReadback.Owner -eq $pinReadback.Owner);
+        ExistingBrandedPinBytesUnchanged=($fromLegacy -or $oldPinReadback.Sha -eq $pinReadback.Sha);UnrelatedHash=($unrelatedReadback.Sha -eq $unrelatedPinSha)}
+    $pinEvidence=[ordered]@{Fixture=$Fixture;PreviousLayout=$PreviousLayout;UserSid=$sid;PinDirectory=$pinDir;Old=$oldPinReadback;New=$pinReadback;
         UnrelatedOld=$oldUnrelatedReadback;UnrelatedNew=$unrelatedReadback;ExpectedTarget=$exe;ExpectedWorkingDirectory=$install;
         ExpectedArgs=$pinArgs;ExpectedDescription=$pinDescription;ExpectedIconPath=$exe;ExpectedIconIndex=0;Checks=$pinChecks}
     $pinEvidence|ConvertTo-Json -Depth 5|Set-Content (Join-Path $proof 'pin-metadata-proof.json') -Encoding UTF8
@@ -639,19 +647,19 @@ try {
     $null=Wait-Value { Find-Window $new $true } 'upgraded installed window' 55
     $null=Wait-Value { Get-OwnedArgus $new } 'upgraded pinned Argus' 25
     Close-ProofApp $new
-    if($Fixture -eq 'hidden'){Assert-ProbeValues Upgraded}
+    if($fromLegacy -and $Fixture -eq 'hidden'){Assert-ProbeValues Upgraded}
     Quiet-Setup $uninstall[0].FullName 'uninstall'
     Assert-OneAppsEntry '' '' $true
-    if($Fixture -eq 'hidden'){Assert-ProbeValues Restored}
+    if($fromLegacy -and $Fixture -eq 'hidden'){Assert-ProbeValues Restored}
     if((Get-Service MTTFileManagerSearch -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $entry)){
         throw 'Uninstall left app or search service.'
     }
     Assert-Prefs $false
     if($control.HasExited -or $other.HasExited -or $otherNewName.HasExited){throw 'An unrelated process did not survive installer lifecycle.'}
     if((Get-FileHash -LiteralPath $sentinel).Hash -ne $sentinelSha -or (Get-FileHash -LiteralPath $hmac).Hash -ne $cacheHash){throw 'Unexpected old sentinel/cache change during uninstall.'}
-    [ordered]@{Fixture=$Fixture;WizardMs=$upgradeMs;ExistingAppPids=@($old.Id);OwnedArgusPids=@($owned.Id);
+    [ordered]@{Fixture=$Fixture;PreviousLayout=$PreviousLayout;WizardMs=$upgradeMs;ExistingAppPids=@($old.Id);OwnedArgusPids=@($owned.Id);
         OldAppSha=$PreviousAppSha;NewAppSha=(Get-FileHash -LiteralPath (Join-Path $ReleaseDirectory 'mtt-file-manager.exe')).Hash;
-        StandaloneArgusSurvived=$true;UnrelatedBothBasenamesSurvived=$true;PreferencesAndFavoritePreserved=$true;LegacyExecutablesRemoved=$true;SameAppId=$true;OneAppsEntryAndExactUninstallTarget=$true;ActualShellMigrationAndRestore=($Fixture -eq 'hidden');ShellValuesChecked=$registryProbes.Count;TaskbarUI=$taskbarProof;CacheAndServiceAclPreserved=$true;UnknownSentinelAndOptionalRuntimePreserved=$true;ResidentTaskMigrated=$true;PinnedDirectoryLinkRepointedAndLaunched=$true;UnrelatedLinkPreserved=$true;UninstallPassed=$true} |
+        StandaloneArgusSurvived=$true;UnrelatedBothBasenamesSurvived=$true;PreferencesAndFavoritePreserved=$true;LegacyExecutablesRemoved=$fromLegacy;BrandedAppReplaced=(-not $fromLegacy);SameAppId=$true;OneAppsEntryAndExactUninstallTarget=$true;ActualShellMigrationAndRestore=($fromLegacy -and $Fixture -eq 'hidden');ShellValuesChecked=$registryProbes.Count;TaskbarUI=$taskbarProof;CacheAndServiceAclPreserved=$true;UnknownSentinelAndOptionalRuntimePreserved=$true;ResidentTaskMigrated=$true;PinnedDirectoryLinkRepointedAndLaunched=$true;UnrelatedLinkPreserved=$true;UninstallPassed=$true} |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $proof 'verified.json') -Encoding UTF8
 } finally {
     foreach($p in @($old)+@($owned)+@($new,$uiProcess,$control,$other,$otherNewName)){
