@@ -1,0 +1,133 @@
+name: BD Explorer C250 resident installer proof
+on:
+  push:
+    branches: [magi/20270101-stable-resident-installer-ci]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: c250-resident-setup-${{ github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: pwsh
+env:
+  BD_EXPLORER_EMBEDDED_ARGUS_SHA256: '9495514A9B65B47D75745A559A534586778F04A621D057AC6B96060AF8831344'
+  C_RELEASE_SHA: '5CC937912FF75F5431282104F6780FC660CA3765C4466DAFAB042C2C0FDA6D02'
+  C_APP_SHA: '5CC937912FF75F5431282104F6780FC660CA3765C4466DAFAB042C2C0FDA6D02'
+jobs:
+  package:
+    name: Package exact existing Windows release (no Cargo)
+    runs-on: windows-2025
+    timeout-minutes: 12
+    outputs:
+      setup_sha: ${{ steps.setup.outputs.sha256 }}
+    steps:
+      - &checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - &warm
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53023392105
+          artifact-ids: 18355041788
+          path: exact-warm
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53023392105
+          artifact-ids: 18354630096
+          path: exact-argus
+      - id: setup
+        name: Parse the proof and compile the guarded installer
+        run: |
+          foreach ($script in @('installer/search_service_guard.ps1','installer/tests/resident-upgrade-smoke.ps1')) {
+            $tokens = $null; $errors = $null
+            $null = [Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script),[ref]$tokens,[ref]$errors)
+            if($errors.Count){throw "$script parse failure: $($errors | Out-String)"}
+          }
+          $app=@(Get-ChildItem -LiteralPath exact-warm -Recurse -Filter 'mtt-file-manager.exe' -File)
+          $argus=@(Get-ChildItem -LiteralPath exact-argus -Recurse -Filter 'Argus.exe' -File)
+          if($app.Count -ne 1 -or $argus.Count -ne 1){throw 'Expected a unique release and Argus bundle.'}
+          $root=$app[0].Directory.FullName
+          foreach($item in @(
+            @{Name='mtt-file-manager.exe';Sha=$env:C_RELEASE_SHA},
+            @{Name='pdfium.dll';Sha='1E87882FD4E480FC1CED12D6FB5C1B39F0D920F00A228832422CC8BBC128CB8F'}
+          )) { if((Get-FileHash -LiteralPath (Join-Path $root $item.Name)).Hash -ne $item.Sha){throw "Release payload digest mismatch: $($item.Name)"} }
+          if((Get-FileHash -LiteralPath (Join-Path $argus[0].Directory.FullName 'Argus-0.10.1-source.zip')).Hash -ne 'D2CA735E17BD2F2E8F6607BCDFB42EECB8C187A48E47F3B723EBEF11198A5D42'){
+            throw 'Exact Argus corresponding-source digest mismatch.'
+          }
+          ./installer/package-release.ps1 -ReleaseDirectory $root -ArgusBundleDirectory $argus[0].Directory.FullName -OutputDirectory installer-output
+          "sha256=$((Get-FileHash -LiteralPath 'installer-output/BD-Explorer-Setup-x64.exe').Hash)" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: BD-Explorer-C250-Setup-x64-Resident-Upgrade
+          path: installer-output/BD-Explorer-Setup-x64.exe
+          if-no-files-found: error
+          retention-days: 7
+  upgrade:
+    name: 'Actual interactive upgrade: ${{ matrix.fixture }}'
+    runs-on: windows-2025
+    needs: package
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [hidden, visible-argus, multiple]
+    steps:
+      - *checkout
+      - *warm
+      - &setup
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: BD-Explorer-C250-Setup-x64-Resident-Upgrade
+          path: exact-setup
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53023392105
+          artifact-ids: 18354713090
+          path: exact-old
+      - name: Upgrade while installed processes remain open
+        env:
+          FIXTURE: ${{ matrix.fixture }}
+          SETUP_SHA: ${{ needs.package.outputs.setup_sha }}
+        run: |
+          $setup=(Resolve-Path 'exact-setup/BD-Explorer-Setup-x64.exe').Path
+          if((Get-FileHash -LiteralPath $setup).Hash -ne $env:SETUP_SHA){throw 'Pinned Setup hash mismatch.'}
+            $old=@(Get-ChildItem -LiteralPath exact-old -Recurse -Filter 'BD-Explorer-Setup-x64.exe' -File)
+            if($old.Count -ne 1 -or (Get-FileHash -LiteralPath $old[0].FullName).Hash -ne '209BACB161C4DC2558CEE1806A63520CA69EAF0BC02737E71ECD8CF7D6488072'){throw 'Exact C250 Setup digest mismatch.'}
+            $previous=$old[0].FullName
+          $previousSha=$env:C_APP_SHA
+          $app=@(Get-ChildItem -LiteralPath exact-warm -Recurse -Filter 'mtt-file-manager.exe' -File)
+          if($app.Count -ne 1 -or (Get-FileHash -LiteralPath $app[0].FullName).Hash -ne $env:C_RELEASE_SHA){throw 'Exact warm release digest mismatch.'}
+          powershell.exe -NoProfile -Sta -File installer/tests/resident-upgrade-smoke.ps1 -Installer $setup -PreviousInstaller $previous -PreviousAppSha $previousSha -ReleaseDirectory $app[0].Directory.FullName -Fixture $env:FIXTURE
+          if($LASTEXITCODE){throw 'Interactive resident upgrade verification failed.'}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-C250-Resident-Upgrade-${{ matrix.fixture }}
+          path: ${{ runner.temp }}/resident-upgrade-proof-${{ matrix.fixture }}/
+          if-no-files-found: ignore
+          retention-days: 7
+  service-lifecycle:
+    name: Verify exact revised Setup search protection and uninstall
+    runs-on: windows-2025
+    needs: package
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *warm
+      - *setup
+      - name: Verify no unrelated changes, real installed search, cache and profile preservation
+        env:
+          SETUP_SHA: ${{ needs.package.outputs.setup_sha }}
+        run: |
+          $setup=(Resolve-Path 'exact-setup/BD-Explorer-Setup-x64.exe').Path
+          $app=@(Get-ChildItem -LiteralPath exact-warm -Recurse -Filter 'mtt-file-manager.exe' -File)
+          if((Get-FileHash -LiteralPath $setup).Hash -ne $env:SETUP_SHA -or $app.Count -ne 1 -or (Get-FileHash -LiteralPath $app[0].FullName).Hash -ne $env:C_RELEASE_SHA){throw 'Exact installation inputs mismatch.'}
+          powershell.exe -NoProfile -Sta -File installer/tests/smoke-installed.ps1 -Installer $setup -ReleaseDirectory $app[0].Directory.FullName -DisposableCi -LifecycleOnly
+          if($LASTEXITCODE){throw 'Installer service lifecycle verification failed.'}
