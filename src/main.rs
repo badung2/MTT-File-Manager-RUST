@@ -511,12 +511,14 @@ fn main() -> eframe::Result<()> {
             ) || !app_instances::allows_multiple_instances(
                 prefs.get(app_instances::ALLOW_MULTIPLE_INSTANCES_KEY).map(String::as_str),
             );
-            if single && let Some(hwnd) = app_instances::find_main_window() {
-                let elapsed = startup_start.elapsed().as_millis().min(u32::MAX as u128) as u32;
-                if !app_instances::restore_main_window_early(hwnd, elapsed) {
-                    eprintln!("[INSTANCES] Existing instance did not respond; no duplicate was opened");
+            if single {
+                if let Some(hwnd) = app_instances::find_main_window() {
+                    let elapsed = startup_start.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    if !app_instances::restore_main_window_early(hwnd, elapsed) {
+                        eprintln!("[INSTANCES] Existing instance did not respond; no duplicate was opened");
+                    }
+                    return Ok(());
                 }
-                return Ok(());
             }
             drop(lock);
         }
