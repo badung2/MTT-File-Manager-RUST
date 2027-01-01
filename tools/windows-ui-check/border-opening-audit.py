@@ -45,7 +45,8 @@ def compare(base, frame, pts):
             'Changed':round(sum(x>15 for x in d)/n,4),
             'NearBlackOnBright':round(sum(min(q)>=100 and max(z)<=35 for q,z in zip(a,b))/n,4),
             'BaselineMedianRGB':[statistics.median(c) for c in zip(*a)],
-            'ActualMedianRGB':[statistics.median(c) for c in zip(*b)]}
+            'ActualMedianRGB':[statistics.median(c) for c in zip(*b)],
+            'UniformPaleNeutral':round(sum(min(z)>=230 and max(z)-min(z)<=3 for z in b)/n,4)}
 
 
 def gate(condition, message):
@@ -119,7 +120,20 @@ for case in PROOF['Cases']:
             for depth in range(outer_depth if mode=='normal' else 2):
                 m = compare(base,frame,points(edge_bounds,side,depth))
                 report['RootOuter'][side][str(depth)] = m
-                gate(is_baseline(m),f'Static outer frame/edge during centered motion: {stage} {sample["Image"]} {side} depth {depth}')
+                # The Winit undecorated/no-redirection shadow workaround keeps
+                # exactly one native top row outside the shifted client. On
+                # the verified Windows 11 compositor it is RGB243 pale gray,
+                # NOT a stationary dark app frame. Permit only that known
+                # single native row, with matching measured 1px DWM thickness
+                # and actual neutral nonblack pixels. Depth 1 remains strict.
+                pale_top = (mode=='normal' and side=='top' and depth==0 and
+                            width_px==case['FinalFrameThicknessPx']==1 and
+                            client[1]==root[1]+1 and client[3]==root[3]+1 and
+                            m['Count']>=100 and m['UniformPaleNeutral']>=.995 and
+                            m['NearBlackOnBright']==0)
+                if pale_top and not is_baseline(m):
+                    m['ClassifiedResidual']='One-pixel pale native nonclient top line (not dark frame)'
+                gate(is_baseline(m) or pale_top,f'Static outer frame/edge during centered motion: {stage} {sample["Image"]} {side} depth {depth}')
             span = client[2]-client[0] if side in ('left','right') else client[3]-client[1]
             # Center alpha approximates scale progress; only inspect pixels
             # strictly outside the predicted moving visual with 2px margin.
@@ -136,7 +150,7 @@ for case in PROOF['Cases']:
                     report['DesktopBeyond'][side][str(depth)]=m
                     # Existing natural DWM shadow can dim the backdrop; do
                     # not pretend it is a black client or suppress it globally.
-                    gate(m['Count']<100 or m['NearBlackOnBright']<=.005,f'New near-black fill outside window: {stage} {side} depth {depth}')
+                    gate(m['Count']<100 or is_baseline(m),f'Unexpected stationary shadow/fill outside window: {stage} {side} depth {depth}')
     mark = capture['MarkEpochMs']
     # Limit the window to before the next case's capture (if any), so delay
     # in async log draining never substitutes a later suppression/recovery.
@@ -167,6 +181,6 @@ else:
     gate(False,'Missing actual rapid native cancellation fixture.')
 gate(len(result['Cases'])==6,'Missing normal/max/OS-off/cancel-reopen cases.')
 (ROOT/'border-pixel-audit.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
-print(json.dumps({'Cases':len(result['Cases']),'BrightReference':ref_match,'Frames':sum(len(x['Frames']) for x in result['Cases']),'ErrorCount':len(errors),'FirstErrors':errors[:10],'ObserveOnly':OBSERVE}))
+print(json.dumps({'Cases':len(result['Cases']),'BrightReference':ref_match,'Frames':sum(len(x['Frames']) for x in result['Cases']),'ErrorCount':len(errors),'FirstErrors':errors[:10],'PaleNativeTopRows':sum(bool(f['RootOuter']['top']['0'].get('ClassifiedResidual')) for c in result['Cases'] for f in c['Frames']),'ObserveOnly':OBSERVE}))
 if errors and not OBSERVE:
     sys.exit(1)

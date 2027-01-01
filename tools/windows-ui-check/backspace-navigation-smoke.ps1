@@ -309,9 +309,35 @@ function Wait-Row([string]$Name,[int]$Milliseconds=18000) {
     }while($clock.ElapsedMilliseconds -lt $Milliseconds)
     throw "Actual visible row '$Name' not found."
 }
+function Wait-PaintedRow([string]$Name,[int]$Milliseconds=18000) {
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        Assert-Foreground $hwnd
+        try {$row=Find-Visible $Name} catch {$row=$null}
+        if($row){
+            $b=$row.Current.BoundingRectangle
+            $x=[int]($b.Left+24);$y=[int]($b.Top+3)
+            $w=[Math]::Min(140,[int]$b.Width-24);$h=[int]$b.Height-6
+            if($w -ge 30 -and $h -ge 6 -and [TypeaheadNative]::OwnPoint($hwnd,$x,$y)){
+                $bmp=[Drawing.Bitmap]::new($w,$h);$g=[Drawing.Graphics]::FromImage($bmp)
+                try {
+                    $null=[TypeaheadNative]::DwmFlush()
+                    $g.CopyFromScreen($x,$y,0,0,$bmp.Size)
+                    $glyphs=0
+                    for($py=0;$py -lt $h;$py++){for($px=0;$px -lt $w;$px++){
+                        $c=$bmp.GetPixel($px,$py);if([Math]::Max([Math]::Max($c.R,$c.G),$c.B) -lt 165){$glyphs++}
+                    }}
+                    if($glyphs -ge 20){return $row}
+                } finally {$g.Dispose();$bmp.Dispose()}
+            }
+        }
+        Start-Sleep -Milliseconds 80
+    }while($clock.ElapsedMilliseconds -lt $Milliseconds)
+    throw "Actual painted row '$Name' not found."
+}
 function Assert-Folder([string]$Expected,[string]$Phase) {
     $marker=switch($Expected){'A'{'Anchor.txt'}'Branch'{'ChildOnly.txt'}'B'{'SiblingOnly.txt'}default{throw 'Unexpected fixture folder.'}}
-    $null=Wait-Row $marker
+    $null=Wait-PaintedRow $marker
     foreach($otherMarker in @('Anchor.txt','ChildOnly.txt','SiblingOnly.txt') | Where-Object {$_ -ne $marker}){
         if(Find-Visible $otherMarker){throw "Stale or wrong folder marker $otherMarker in $Phase"}
     }
@@ -448,6 +474,29 @@ try {
     Assert-Folder 'Branch' '09-real-toolbar-back-same-history'
     Send-Alt 0x27
     Assert-Folder 'B' '10-alt-right-after-toolbar'
+    Click-BlankFileView
+    # Issue multiple real key-downs with no intervening key-up. Egui/Winit
+    # see the held physical key, so only the first press can navigate.
+    Assert-Foreground $hwnd
+    Key-Down 0x08
+    try {
+        $null=Wait-PaintedRow 'ChildOnly.txt'
+        if(([TypeaheadNative]::GetAsyncKeyState(0x08) -band 0x8000) -eq 0){throw 'Backspace was not held during repeat proof.'}
+        for($i=0;$i -lt 8;$i++){Assert-Foreground $hwnd;Key-Down 0x08;Start-Sleep -Milliseconds 100}
+    }finally{Key-Up 0x08}
+    Assert-Folder 'Branch' '10b-held-repeat-one-step'
+    $proof.steps['10b-held-repeat-one-step']['RepeatedDownsWithoutRelease']=8
+    Send-Key 0x08
+    Assert-Folder 'A' '10c-next-independent-press'
+    Send-Key 0x08
+    Assert-Folder 'A' '10d-no-history-again'
+    Assert-Address $folderA.FullName
+    Click-BlankFileView
+    Send-Alt 0x27
+    Assert-Folder 'Branch' '10e-forward-after-repeat'
+    Send-Alt 0x27
+    Assert-Folder 'B' '10f-forward-to-search-fixture'
+    Assert-Address $folderB.FullName
     # Current, unexpired filename-prefix editing still consumes Backspace.
     Click-Verified (Wait-Row 'SiblingOnly.txt');Start-Sleep -Milliseconds 1600
     Send-Key 0x41;Send-Key 0x42;Send-Key 0x43
@@ -476,11 +525,31 @@ try {
     if((Read-Editor) -cne 'abc'){throw 'Actual local search did not contain abc.'}
     Send-Key 0x23;Send-Key 0x08
     if((Read-Editor) -cne 'ab'){throw 'Backspace did not edit local search to ab.'}
-    $null=Wait-Row 'ab0-prefix.txt'
-    Save-Screen '15-search-backspace-edit'
-    $proof.steps['15-search-backspace-edit']='abc -> ab, actual prefix result visible'
-    Send-Key 0x1B
+    $hit=Wait-PaintedRow 'ab0-prefix.txt'
+    Click-Verified $hit
+    Wait-Selected 'ab0-prefix.txt' '15-search-backspace-edit'
+    Assert-SelectedPath (Join-Path $folderB.FullName 'ab0-prefix.txt')
+    $proof.steps['15-search-backspace-edit']='abc -> ab, real selected and copied search hit'
+    # Clearing the actual search is a navigation back to its containing B.
+    # It leaves this valid search view in history. Do not rely on Escape or
+    # assume that the previous location must be a filesystem folder.
+    Click-Verified (Wait-Row 'Clear search')
     Assert-Folder 'B' '16-search-clear-same-folder'
+    Assert-Address $folderB.FullName
+    Click-BlankFileView
+    Send-Key 0x08
+    $hit=Wait-PaintedRow 'ab0-prefix.txt'
+    Click-Verified $hit
+    Wait-Selected 'ab0-prefix.txt' '16b-backspace-restores-search-view'
+    if(Find-Visible 'SiblingOnly.txt'){throw 'Search history restored unfiltered filesystem folder.'}
+    Assert-SelectedPath (Join-Path $folderB.FullName 'ab0-prefix.txt')
+    Click-Verified (Find-SearchEditor)
+    if((Read-Editor) -cne 'ab'){throw 'Previous search history did not restore the exact real query.'}
+    $proof.steps['16b-backspace-restores-search-view']='previous Search results in B, exact ab query, copied real hit'
+    Click-BlankFileView
+    Send-Alt 0x27
+    Assert-Folder 'B' '16c-forward-restores-folder'
+    Assert-Address $folderB.FullName
     # Inline rename editing: cancel, do not rename any fixture file.
     Click-Verified (Wait-Row 'SiblingOnly.txt');Send-Key 0x71
     $rename=Read-Editor
@@ -493,23 +562,6 @@ try {
     Send-Key 0x1B
     Assert-Folder 'B' '18-rename-cancel-same-folder'
     Assert-Address $folderB.FullName
-    Click-BlankFileView
-    # Issue multiple real key-downs with no intervening key-up. Egui/Winit
-    # see the held physical key, so only the first press can navigate.
-    Assert-Foreground $hwnd
-    Key-Down 0x08
-    try {
-        $null=Wait-Row 'ChildOnly.txt'
-        if(([TypeaheadNative]::GetAsyncKeyState(0x08) -band 0x8000) -eq 0){throw 'Backspace was not held during repeat proof.'}
-        for($i=0;$i -lt 8;$i++){Assert-Foreground $hwnd;Key-Down 0x08;Start-Sleep -Milliseconds 100}
-    }finally{Key-Up 0x08}
-    Assert-Folder 'Branch' '19-held-repeat-one-step'
-    $proof.steps['19-held-repeat-one-step']['RepeatedDownsWithoutRelease']=8
-    Send-Key 0x08
-    Assert-Folder 'A' '20-next-independent-press'
-    Send-Key 0x08
-    Assert-Folder 'A' '21-no-history-again'
-    Assert-Address $folderA.FullName
     $afterFiles=@(Get-ChildItem -LiteralPath $fixture.FullName -Recurse -File | Sort-Object FullName | ForEach-Object { $_.FullName+'|'+(Get-FileHash -LiteralPath $_.FullName).Hash })
     if(@(Compare-Object $beforeFiles $afterFiles).Count){throw 'Synthetic file names or contents changed.'}
     $proof.steps['fileDataUnchanged']=$true
