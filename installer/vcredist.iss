@@ -104,7 +104,7 @@ begin
   end;
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function CheckVCRedistPrerequisite: String;
 begin
   Result := '';
   // Also protects silent installs and a prerequisite removed after page checks.
