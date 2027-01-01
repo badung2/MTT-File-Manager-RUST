@@ -1,0 +1,69 @@
+name: Verify exact C250 workspace candidate repeated native cadence with independently validated pixel oracle
+on:
+  push:
+    branches: [magi/20270101-workspace-cadence-proof]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  actual-cadence:
+    name: Actual same-HWND C250 cadence ${{ matrix.mode }} / ${{ matrix.pointer }}
+    runs-on: windows-2025
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [max, normal]
+        pointer: [still, hover]
+    env:
+      BD_EXPLORER_EMBEDDED_ARGUS_SHA256: '9495514a9b65b47d75745a559a534586778f04a621d057ac6b96060af8831344'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18381679697'
+          path: tested-release
+          run-id: 53088596544
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18382378158'
+          path: installer-output
+          run-id: 53088596544
+          github-token: ${{ github.token }}
+      - name: Pin exact compiled release artifacts and verify proof script syntax
+        run: |
+          $ErrorActionPreference='Stop'
+          $matches=@(Get-ChildItem -LiteralPath tested-release -Recurse -Filter mtt-file-manager.exe -File)
+          if($matches.Count -ne 1){throw 'Expected one candidate exe'}
+          $manifest=Get-Content -LiteralPath installer-output/sha256.json -Raw|ConvertFrom-Json
+          if($manifest.commit -ne '58a5108bc36125151014e8b569556f07b0b75206' -or $manifest.argus_binary_sha256 -ne $env:BD_EXPLORER_EMBEDDED_ARGUS_SHA256 -or $manifest.setup -ne 'cc827d77fb8de7cd945944772d78f0d66ed5199589fbf216ec8c86b8f9c574f8' -or $manifest.binaries.'mtt-file-manager.exe' -ne '1b19dca26990214d2236b9afba43ae8956881a2b589667fa19c7a10e15b74121'){throw 'Immutable product manifest mismatch'}
+          foreach($name in @('mtt-file-manager.exe','mtt-search-service.exe','pdfium.dll')){
+            if((Get-FileHash -LiteralPath (Join-Path $matches[0].Directory.FullName $name)).Hash -ne $manifest.binaries.$name){throw "Exact candidate file mismatch $name"}
+          }
+          if((Get-FileHash -LiteralPath installer-output/BD-Explorer-Setup-x64.exe).Hash -ne $manifest.setup){throw 'Exact Setup mismatch'}
+          foreach($script in @('tools/windows-ui-check/opening-animation-smoke.ps1','installer/tests/argus-installed-only.ps1')){
+            $tokens=$null;$errors=$null
+            $null=[System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script),[ref]$tokens,[ref]$errors)
+            if($errors.Count){throw "Proof file syntax error $script : $($errors|Out-String)"}
+          }
+          "BD_RELEASE_DIR=$($matches[0].Directory.FullName)" >> $env:GITHUB_ENV
+          Get-Content installer-output/sha256.json
+      - name: Verify actual repeated physical X, native completion, true centered pixels and passive pointer movement
+        run: |
+          powershell.exe -NoProfile -Sta -File installer/tests/argus-installed-only.ps1 -Installer installer-output/BD-Explorer-Setup-x64.exe -ReleaseDirectory "$env:BD_RELEASE_DIR" -DisposableCi -ProofScope OpeningAnimation -RapidCadence -RapidCadenceMode '${{ matrix.mode }}' -RapidCadencePointer '${{ matrix.pointer }}'
+          if($LASTEXITCODE){throw 'Exact repeated native C250 cadence proof failed'}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Verified-Cadence-${{ matrix.mode }}-${{ matrix.pointer }}
+          path: |
+            opening-animation-proof/
+            ${{ runner.temp }}/mtt-installer-argus-*/
+          if-no-files-found: warn
+          retention-days: 7
