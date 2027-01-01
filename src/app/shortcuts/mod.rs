@@ -71,6 +71,12 @@ impl ShortcutBindings {
     pub fn label(&self, action: ShortcutAction) -> String {
         self.get(action).to_string()
     }
+    /// Explorer's secondary Back key never overrides an explicit navigation binding.
+    pub(crate) fn backspace_is_back_alias(&self) -> bool {
+        [ShortcutAction::GoBack, ShortcutAction::GoForward, ShortcutAction::GoUp]
+            .into_iter()
+            .all(|action| self.get(action) != ShortcutBinding::plain(egui::Key::Backspace))
+    }
     pub fn is_default(&self, action: ShortcutAction) -> bool {
         self.get(action) == action.default_binding()
     }

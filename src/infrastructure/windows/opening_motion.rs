@@ -6,7 +6,8 @@
 use windows::core::BOOL;
 use std::{cell::{Cell, RefCell}, sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering}}, time::{Duration, Instant}};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MK_MBUTTON, MK_XBUTTON1, MK_XBUTTON2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -92,21 +93,127 @@ fn mouse_move_is_drag(wparam: WPARAM) -> bool {
 
 #[derive(Clone, Copy)]
 struct VisualMotion { hwnd: HWND, client: [u32; 2], started: Instant }
+// The DComp transform moves the client visual, not the DWM's fixed native
+// window outline. Hide only that outline during the normal-window effect.
+// The root never sets a custom border; DEFAULT is the documented restoration
+// when the setter-only Windows 11 attribute cannot be queried.
+const BORDER_COLOR_NONE: u32 = 0xffff_fffe;
+const BORDER_COLOR_DEFAULT: u32 = 0xffff_ffff;
+const BORDER_TIMER_ID: usize = 0x4D54543B;
+const BORDER_DURATION: Duration = Duration::from_millis(eframe::wgpu::hal::dx12::OPENING_ANIMATION_MILLISECONDS);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BorderLease { hwnd: HWND, previous: u32, since: Instant, restore_after: Instant }
+impl BorderLease {
+    fn due(self, hwnd: HWND, now: Instant) -> bool {
+        self.hwnd == hwnd && now >= self.restore_after
+    }
+}
+
 thread_local! {
     static VISUAL_MOTION: Cell<Option<VisualMotion>> = const { Cell::new(None) };
+    static BORDER_LEASE: Cell<Option<BorderLease>> = const { Cell::new(None) };
+    static BORDER_RESTORING: Cell<bool> = const { Cell::new(false) };
+}
+
+fn valid_border_color(value: u32) -> bool {
+    value <= 0x00ff_ffff || matches!(value, BORDER_COLOR_NONE | BORDER_COLOR_DEFAULT)
+}
+
+fn previous_border_color(hwnd: HWND) -> Option<u32> {
+    let mut color = BORDER_COLOR_DEFAULT;
+    // Some DWM versions accept this getter even though BORDER_COLOR is
+    // documented as a setter only. Never infer a color from an error.
+    unsafe { DwmGetWindowAttribute(hwnd, DWMWA_BORDER_COLOR,
+        std::ptr::from_mut(&mut color).cast(), std::mem::size_of_val(&color) as u32) }
+        .is_ok().then_some(color).filter(|value| valid_border_color(*value))
+}
+
+fn set_border_color(hwnd: HWND, color: u32) -> bool {
+    unsafe { DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR,
+        std::ptr::from_ref(&color).cast(), std::mem::size_of_val(&color) as u32) }.is_ok()
+}
+
+fn restore_border(hwnd: HWND) {
+    let Some(lease) = BORDER_LEASE.get().filter(|lease| lease.hwnd == hwnd) else { return; };
+    if BORDER_RESTORING.replace(true) { return; }
+    let restored = set_border_color(hwnd, lease.previous);
+    BORDER_RESTORING.set(false);
+    if restored {
+        // Do not touch a newer lease if a native call dispatched reentrantly.
+        if BORDER_LEASE.get() == Some(lease) {
+            BORDER_LEASE.set(None);
+            unsafe { let _ = KillTimer(Some(hwnd), BORDER_TIMER_ID); }
+        }
+        log::info!("[OPENING] native border restored hwnd={} previous=0x{:08X} age_ms={}",
+            hwnd.0 as isize, lease.previous, lease.since.elapsed().as_millis());
+    } else if BORDER_LEASE.get() == Some(lease) {
+        // Keep the original value and retry on the existing owner timer/tick,
+        // never claim success or overwrite recovery state on the next open.
+        BORDER_LEASE.set(Some(BorderLease { restore_after: Instant::now() + BORDER_DURATION, ..lease }));
+        log::warn!("[OPENING] native border restore failed; owner retry pending");
+    }
+}
+
+fn expire_border(hwnd: HWND) {
+    if BORDER_LEASE.get().is_some_and(|lease| lease.due(hwnd, Instant::now())) {
+        restore_border(hwnd);
+    }
+}
+
+unsafe extern "system" fn border_timer(hwnd: HWND, _: u32, id: usize, _: u32) {
+    if id != BORDER_TIMER_ID { return; }
+    if BORDER_LEASE.get().is_some_and(|lease| lease.hwnd == hwnd) {
+        // A posted timer from an older rapid close/reopen cannot restore a
+        // newer lease before its own animation deadline.
+        expire_border(hwnd);
+    } else {
+        unsafe { let _ = KillTimer(Some(hwnd), BORDER_TIMER_ID); }
+    }
+}
+
+fn suppress_border(hwnd: HWND) {
+    let mut pid = 0;
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid != std::process::id() || thread != unsafe { GetCurrentThreadId() }
+        || unsafe { IsZoomed(hwnd).as_bool() } || BORDER_LEASE.get().is_some() { return; }
+    let queried = previous_border_color(hwnd);
+    let previous = queried.unwrap_or(BORDER_COLOR_DEFAULT);
+    if previous == BORDER_COLOR_NONE { return; }
+    // Arm the exact owner HWND timer before modifying anything. A failed
+    // timer or unsupported DWM attribute leaves the original motion intact.
+    let since = Instant::now();
+    if unsafe { SetTimer(Some(hwnd), BORDER_TIMER_ID, BORDER_DURATION.as_millis() as u32, Some(border_timer)) } == 0 { return; }
+    if !set_border_color(hwnd, BORDER_COLOR_NONE) {
+        unsafe { let _ = KillTimer(Some(hwnd), BORDER_TIMER_ID); }
+        return;
+    }
+    BORDER_LEASE.set(Some(BorderLease { hwnd, previous, since, restore_after: since + BORDER_DURATION }));
+    log::info!("[OPENING] native border suppressed hwnd={} previous=0x{previous:08X} queried={} duration_ms={}",
+        hwnd.0 as isize, queried.is_some(), BORDER_DURATION.as_millis());
+    // No lease may outlive a cancellation dispatched inside DWM.
+    if !VISUAL_MOTION.get().is_some_and(|motion| motion.hwnd == hwnd)
+        || !eframe::wgpu::hal::dx12::opening_animation_active(hwnd.0 as isize) { restore_border(hwnd); }
 }
 
 pub(crate) fn start(hwnd: HWND) -> bool {
+    // Finish any prior exact-root lease before accepting another opening.
+    if VISUAL_MOTION.get().is_some_and(|motion| motion.hwnd == hwnd)
+        || BORDER_LEASE.get().is_some_and(|lease| lease.hwnd == hwnd) { finish_visual(hwnd); }
     if !supports(hwnd) || !system_animation_enabled() || independent_surface_visible(hwnd) { return false; }
     let Some(client) = client_size(hwnd) else { return false; };
     if !eframe::wgpu::hal::dx12::animate_opening_for_window(hwnd.0 as isize, client) { return false; }
     VISUAL_MOTION.set(Some(VisualMotion { hwnd, client, started: Instant::now() }));
+    // The callers already hold the final-size root cloaked until start returns.
+    // No additional reveal gate, geometry change or client alpha is needed.
+    suppress_border(hwnd);
     true
 }
 
 fn finish_visual(hwnd: HWND) {
     if VISUAL_MOTION.get().is_some_and(|motion| motion.hwnd == hwnd) { VISUAL_MOTION.set(None); }
     eframe::wgpu::hal::dx12::finish_opening_for_window(hwnd.0 as isize);
+    restore_border(hwnd);
 }
 
 // Hit testing remains at final Win32 geometry. End the decorative scale
@@ -117,6 +224,7 @@ pub(crate) fn observe_visual_input(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     let Some(motion) = VISUAL_MOTION.get().filter(|motion| motion.hwnd == hwnd) else { return; };
     if !eframe::wgpu::hal::dx12::opening_animation_active(hwnd.0 as isize) {
         VISUAL_MOTION.set(None);
+        restore_border(hwnd);
         return;
     }
     let cancel = match msg {
@@ -440,6 +548,7 @@ fn release_cloak(pending: &Pending) -> bool {
 /// GPU submission or DWM flush never returns. A later open cannot use a stale
 /// waiter, and a release failure is retried on the existing coordinator.
 pub(crate) fn expire(hwnd: HWND) {
+    expire_border(hwnd);
     let retry = RESIDENT.with(|state| state.borrow().uncloak_retry == Some(hwnd));
     if retry && super::window_cloak::set_window_cloaked(hwnd, false) {
         RESIDENT.with(|state| state.borrow_mut().uncloak_retry = None);
@@ -464,6 +573,11 @@ pub(crate) fn handle_timeout(hwnd: HWND) {
 
 pub(crate) fn forget(hwnd: HWND) {
     finish(hwnd);
+    // A disappearing HWND must never leave a retry for a reused handle.
+    if BORDER_LEASE.get().is_some_and(|lease| lease.hwnd == hwnd) {
+        BORDER_LEASE.set(None);
+        unsafe { let _ = KillTimer(Some(hwnd), BORDER_TIMER_ID); }
+    }
     RESIDENT.with(|state| {
         let mut state = state.borrow_mut();
         if state.target.is_some_and(|target| target.hwnd == hwnd) { state.target = None; }
@@ -475,6 +589,30 @@ pub(crate) fn forget(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn border_lease_uses_exact_owner_and_new_deadline() {
+        let owner = HWND(11usize as *mut _);
+        let other = HWND(12usize as *mut _);
+        let now = Instant::now();
+        let first = BorderLease { hwnd: owner, previous: BORDER_COLOR_DEFAULT, since: now,
+            restore_after: now + BORDER_DURATION };
+        assert!(!first.due(owner, now));
+        assert!(!first.due(other, now + BORDER_DURATION));
+        assert!(first.due(owner, now + BORDER_DURATION));
+        let restarted = BorderLease { since: now + Duration::from_millis(200),
+            restore_after: first.restore_after + Duration::from_millis(200), ..first };
+        assert!(!restarted.due(owner, first.restore_after)); // stale old timer
+        assert!(restarted.due(owner, restarted.restore_after));
+        assert_eq!(restarted.previous, BORDER_COLOR_DEFAULT);
+    }
+    #[test]
+    fn border_colors_preserve_explicit_or_system_values_only() {
+        for color in [0, 0x0056_3412, 0x00ff_ffff, BORDER_COLOR_NONE, BORDER_COLOR_DEFAULT] {
+            assert!(valid_border_color(color));
+        }
+        assert!(!valid_border_color(0xff00_0000));
+        assert!(!valid_border_color(0xffff_fffd));
+    }
     #[test]
     fn only_a_held_mouse_button_makes_client_motion_an_intentional_drag() {
         use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};

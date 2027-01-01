@@ -60,6 +60,7 @@ fn folder_typing_starts_search_only_for_text_in_the_active_window() {
         vec![text(" ")],
         vec![text("\r")],
         vec![backspace()],
+        vec![backspace(), text("a")],
         vec![egui::Event::Paste("file".into())],
         vec![key(egui::Key::Enter, egui::Modifiers::NONE), text("a")],
         vec![key(egui::Key::B, egui::Modifiers::SHIFT), text("B")],
@@ -77,14 +78,11 @@ fn backspace_edits_unicode_and_consumes_the_last_character_before_navigation() {
         let mut buffer = query.to_owned();
         let mut last = Instant::now();
         let now = last + Duration::from_millis(10);
-        let mut shortcuts = ShortcutBindings::default();
-        shortcuts.set(
-            ShortcutAction::GoBack,
-            ShortcutBinding::plain(egui::Key::Backspace),
-        );
+        let shortcuts = ShortcutBindings::default();
         let _ = ctx.run_ui(frame(vec![backspace()], true), |ui| {
             assert!(consume_backspace(ui.ctx(), &mut buffer, &mut last, now));
-            assert!(!shortcuts.is_triggered(ShortcutAction::GoBack, ui.ctx()));
+            assert!(shortcuts.backspace_is_back_alias());
+            assert!(ui.input(|input| input.events.is_empty()));
         });
         let mut expected = query.to_owned();
         expected.pop();
@@ -149,6 +147,27 @@ fn typing_frame(buffer: &mut String, ime: &mut Composition, last: &mut Instant, 
         changed = ui.input(|input| collect_typing(buffer, ime, last, &input.events, input.modifiers, shortcuts, now));
     });
     changed
+}
+
+#[test]
+fn same_frame_prefix_text_and_backspace_are_edits_in_order() {
+    let shortcuts = ShortcutBindings::default();
+    let ctx = egui::Context::default();
+    let mut buffer = String::new();
+    let mut composition = Composition::default();
+    let mut last = Instant::now();
+    let now = last + Duration::from_millis(10);
+    let events = vec![egui::Event::Text("a".into()), egui::Event::Text("b".into()), backspace()];
+    let _ = ctx.run_ui(frame(events.clone(), true), |ui| {
+        assert!(ui.input(|input| ordered_prefix_edit(input, &shortcuts)));
+        assert!(ui.input(|input| collect_typing(&mut buffer, &mut composition, &mut last,
+            &input.events, input.modifiers, &shortcuts, now)));
+    });
+    assert_eq!(buffer, "a");
+    let ctx = egui::Context::default();
+    let _ = ctx.run_ui(frame(vec![backspace(), egui::Event::Text("b".into())], true), |ui| {
+        assert!(!ui.input(|input| ordered_prefix_edit(input, &shortcuts)));
+    });
 }
 
 #[test]

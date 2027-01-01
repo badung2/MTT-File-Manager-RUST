@@ -819,6 +819,10 @@ impl ImageViewerApp {
         self.selected_thumbnail = None;
         self.selected_metadata = None;
         self.search_query.clear();
+        // A prefix typed in the previous folder must not eat the next Backspace.
+        if !self.in_inactive_panel_context {
+            self.tab_manager.active_mut().quick_search_buffer.clear();
+        }
         self.multi_selection.clear();
         self.rectangle_selection_state = None;
         self.context_menu.target_paths.clear();

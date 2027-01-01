@@ -12,7 +12,10 @@ pub(super) fn handle_navigation_input(
         return false;
     }
 
-    let input = read_navigation_input(&app.shortcuts, ctx, text_input_active);
+    // The fixed Explorer alias is for the file view, never an editor, popup,
+    // modal or focused media player. Leave configured keys and mouse behavior alone.
+    let backspace_alias_allowed = app.can_open_command_palette(ctx) && !app.is_media_keyboard_focused();
+    let input = read_navigation_input(&app.shortcuts, ctx, text_input_active, backspace_alias_allowed);
     if input.back && app.can_go_back() {
         app.cancel_rectangle_selection();
         app.go_back();
@@ -39,8 +42,10 @@ fn read_navigation_input(
     shortcuts: &ShortcutBindings,
     ctx: &egui::Context,
     text_input_active: bool,
+    backspace_alias_allowed: bool,
 ) -> NavigationInput {
     let mut navigation = NavigationInput::default();
+    let backspace_alias = backspace_alias_allowed && shortcuts.backspace_is_back_alias();
     ctx.input_mut(|input| {
         let keyboard_enabled = !text_input_active && input.viewport().focused.unwrap_or(false);
         input.events.retain(|event| {
@@ -74,6 +79,10 @@ fn read_navigation_input(
                             *triggered |= !repeat;
                             return false;
                         }
+                    }
+                    if backspace_alias && *key == egui::Key::Backspace && modifiers.is_none() {
+                        navigation.back |= !repeat;
+                        return false;
                     }
                 }
                 _ => {}

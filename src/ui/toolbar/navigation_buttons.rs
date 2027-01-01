@@ -48,7 +48,11 @@ pub(super) fn render(
 }
 
 fn navigation_tooltip(label: &str, shortcuts: &ShortcutBindings, action: ShortcutAction) -> String {
-    format!("{} ({})", label, shortcuts.label(action))
+    if action == ShortcutAction::GoBack && shortcuts.backspace_is_back_alias() {
+        format!("{} ({}, Backspace)", label, shortcuts.label(action))
+    } else {
+        format!("{} ({})", label, shortcuts.label(action))
+    }
 }
 
 #[cfg(test)]
@@ -65,10 +69,12 @@ mod tests {
             ("Up", ShortcutAction::GoUp),
         ] {
             let mut shortcuts = ShortcutBindings::default();
-            assert_eq!(
-                navigation_tooltip(label, &shortcuts, action),
+            let default_label = if action == ShortcutAction::GoBack {
+                format!("{} ({}, Backspace)", label, action.default_binding())
+            } else {
                 format!("{} ({})", label, action.default_binding())
-            );
+            };
+            assert_eq!(navigation_tooltip(label, &shortcuts, action), default_label);
             let custom = ShortcutBinding::plain(egui::Key::Backspace);
             assert!(shortcuts.validate_candidate(action, custom).is_ok());
             shortcuts.set(action, custom);
@@ -76,11 +82,12 @@ mod tests {
                 navigation_tooltip(label, &shortcuts, action),
                 format!("{} (Backspace)", label)
             );
+            if action != ShortcutAction::GoBack {
+                assert_eq!(navigation_tooltip("Back", &shortcuts, ShortcutAction::GoBack),
+                    format!("Back ({})", ShortcutAction::GoBack.default_binding()));
+            }
             shortcuts.reset(action).unwrap();
-            assert_eq!(
-                navigation_tooltip(label, &shortcuts, action),
-                format!("{} ({})", label, action.default_binding())
-            );
+            assert_eq!(navigation_tooltip(label, &shortcuts, action), default_label);
         }
     }
 

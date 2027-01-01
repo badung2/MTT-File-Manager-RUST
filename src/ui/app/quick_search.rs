@@ -33,7 +33,9 @@ fn starts_local_search(input: &egui::InputState, shortcuts: &ShortcutBindings) -
                 ..
             } => {
                 // A preceding navigation key still belongs to the file view.
-                if matches!(key, egui::Key::Enter | egui::Key::Escape | egui::Key::Tab) {
+                if matches!(key, egui::Key::Enter | egui::Key::Escape | egui::Key::Tab)
+                    || plain_backspace(event)
+                {
                     return false;
                 }
                 modifiers = *pressed_modifiers;
@@ -60,6 +62,17 @@ fn starts_local_search(input: &egui::InputState, shortcuts: &ShortcutBindings) -
         }
     }
     false
+}
+
+fn plain_backspace(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key { key: egui::Key::Backspace, pressed: true, modifiers, .. }
+        if modifiers.is_none())
+}
+
+// A text press before Backspace in the same frame starts an ordered prefix
+// edit, not a navigation action. A Backspace before text still belongs to Back.
+fn ordered_prefix_edit(input: &egui::InputState, shortcuts: &ShortcutBindings) -> bool {
+    input.events.iter().any(plain_backspace) && starts_local_search(input, shortcuts)
 }
 
 /// The OS preedit is transient, never part of a saved tab's prefix buffer.
@@ -218,8 +231,8 @@ fn quarantine_old_composition(state: &mut Composition, events: &mut Vec<egui::Ev
     });
 }
 
-/// Take the list's raw IME events before any later widget can obtain focus in
-/// this frame. The prefix handler receives the original ordered batch once.
+/// Take the list's raw IME and same-frame text/Backspace edits before a later
+/// widget can obtain focus. The prefix handler receives the ordered batch once.
 /// Some IMEs also send a normal navigation key alongside a commit; consume
 /// only unmodified composition controls, not ordinary Ctrl/Alt shortcuts.
 pub(super) fn protect_ime_input(app: &ImageViewerApp, ctx: &egui::Context) -> Option<Vec<egui::Event>> {
@@ -231,7 +244,8 @@ pub(super) fn protect_ime_input(app: &ImageViewerApp, ctx: &egui::Context) -> Op
         if !allowed { return None; }
         let has_ime = input.events.iter().any(|event| matches!(event, egui::Event::Ime(_)));
         let uses_navigation = state.pending_preedit || ime_uses_navigation(&input.events, &state.preedit);
-        let original = has_ime.then(|| input.events.clone());
+        let prefix_edits = !has_ime && !uses_navigation && ordered_prefix_edit(input, &app.shortcuts);
+        let original = (has_ime || prefix_edits).then(|| input.events.clone());
         // A shortcut or UI action can leave before prefix collection. Preserve
         // ownership of a first preedit already taken from the OS event batch.
         if has_ime {
@@ -251,11 +265,12 @@ pub(super) fn protect_ime_input(app: &ImageViewerApp, ctx: &egui::Context) -> Op
             egui::Event::Ime(egui::ImeEvent::Commit(text)) => Some(text.clone()),
             _ => None,
         }).collect();
-        if has_ime || uses_navigation {
+        if has_ime || uses_navigation || prefix_edits {
             input.events.retain(|event| {
                 !matches!(event, egui::Event::Ime(_))
                     && !matches!(event, egui::Event::Text(text) if committed.contains(text))
                     && !(uses_navigation && composition_navigation_key(event))
+                    && !(prefix_edits && (plain_backspace(event) || matches!(event, egui::Event::Text(_))))
             });
         }
         original
@@ -287,10 +302,7 @@ fn consume_backspace(
     let mut consumed = false;
     ctx.input_mut(|input| {
         input.events.retain(|event| {
-            if matches!(event, egui::Event::Key {
-                key: egui::Key::Backspace, pressed: true, modifiers, ..
-            } if *modifiers == egui::Modifiers::NONE)
-            {
+            if plain_backspace(event) {
                 buffer.pop();
                 *last_input = now;
                 consumed = true;
@@ -341,9 +353,17 @@ fn collect_typing(
     if state.preedit.is_empty() { expire(buffer, *last_input, now); }
     let mut text_allowed = modifiers.is_none() || modifiers.shift_only();
     let mut changed = false;
+    let replay_prefix_edits = !state.pending_preedit && !events.iter().any(|event| matches!(event, egui::Event::Ime(_)));
     for event in events {
         #[expect(deprecated)] // Some integrations can still emit the explicit end event.
         match event {
+            event if replay_prefix_edits && state.preedit.is_empty() && plain_backspace(event) => {
+                if buffer.pop().is_some() {
+                    *last_input = now;
+                    changed = true;
+                }
+                text_allowed = true;
+            }
             egui::Event::Key { key, pressed: true, modifiers, .. } => {
                 let binding = ShortcutBinding::from_modifiers(*key, *modifiers);
                 text_allowed = (modifiers.is_none() || modifiers.shift_only())
