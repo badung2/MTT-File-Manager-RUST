@@ -387,6 +387,7 @@ impl eframe::App for ImageViewerApp {
 
         diagnostic_frame.checkpoint("frame_input_setup");
         self.run_background_updates(ctx, true);
+        app::opening_motion::invalidate_known_dirty_content(self);
         diagnostic_frame.checkpoint("frame_background_updates");
 
         crate::ui::fonts::selection::poll(ctx, &self.app_state_db);

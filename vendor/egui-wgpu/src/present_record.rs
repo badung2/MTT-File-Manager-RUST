@@ -22,6 +22,10 @@ thread_local! {
     static ROOT_PRESENT_HOOK: Cell<Option<RootPresentHook>> = const { Cell::new(None) };
     #[cfg(target_os = "windows")]
     static ROOT_REUSE_HOOK: Cell<Option<fn(u64, [u32; 2], &'static str)>> = const { Cell::new(None) };
+    // Only the host's ordinary, live resident hide sets this hold. Cold
+    // startup still needs to paint behind its cloak.
+    #[cfg(target_os = "windows")]
+    static ROOT_RESIDENT_HIDDEN_PAINT_HOLD: Cell<bool> = const { Cell::new(false) };
 }
 
 pub type RootPresentHook = fn(u64, [u32; 2], &wgpu::Device, &wgpu::Queue);
@@ -38,6 +42,16 @@ pub fn set_root_reuse_hook(hook: Option<fn(u64, [u32; 2], &'static str)>) {
 #[cfg(target_os = "windows")]
 pub(crate) fn take_root_reuse_hook() -> Option<fn(u64, [u32; 2], &'static str)> {
     ROOT_REUSE_HOOK.take()
+}
+
+#[cfg(target_os = "windows")]
+pub fn set_root_resident_hidden_paint_hold(held: bool) {
+    ROOT_RESIDENT_HIDDEN_PAINT_HOLD.set(held);
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn skip_resident_hidden_root_paint(root: bool, native_visible: impl FnOnce() -> Option<bool>) -> bool {
+    root && ROOT_RESIDENT_HIDDEN_PAINT_HOLD.get() && native_visible() == Some(false)
 }
 
 pub fn last_normal_root_present_serial() -> u64 {
@@ -72,6 +86,20 @@ pub fn last_root_present_size() -> Option<[u32; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn resident_paint_hold_requires_the_hidden_native_root() {
+        set_root_resident_hidden_paint_hold(false);
+        assert!(!skip_resident_hidden_root_paint(true, || panic!("cold root must render")));
+        set_root_resident_hidden_paint_hold(true);
+        assert!(!skip_resident_hidden_root_paint(false, || panic!("child must render")));
+        assert!(!skip_resident_hidden_root_paint(true, || Some(true)));
+        assert!(!skip_resident_hidden_root_paint(true, || None));
+        assert!(skip_resident_hidden_root_paint(true, || Some(false)));
+        set_root_resident_hidden_paint_hold(false);
+        assert!(!skip_resident_hidden_root_paint(true, || Some(false)));
+    }
 
     #[test]
     fn records_the_last_root_present_size() {

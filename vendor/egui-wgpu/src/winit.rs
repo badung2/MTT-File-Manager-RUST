@@ -515,7 +515,18 @@ impl Painter {
         let mut vsync_sec = 0.0;
         #[cfg(target_os = "windows")]
         let resize = live_resize::begin_frame(viewport_id, &self.options).filter(|_| !capture);
-        let ready = self.prepare_surface(viewport_id, window);
+        // eframe captures viewport visibility before app.logic(). An X
+        // handled there can hide the native root and return an empty UI
+        // pass, yet eframe still calls this painter. Keep the last actual
+        // frame in that specific live resident case, not at cold startup.
+        #[cfg(target_os = "windows")]
+        let hold_hidden_root = crate::present_record::skip_resident_hidden_root_paint(
+            viewport_id == ViewportId::ROOT,
+            || window.is_visible(),
+        );
+        #[cfg(not(target_os = "windows"))]
+        let hold_hidden_root = false;
+        let ready = !hold_hidden_root && self.prepare_surface(viewport_id, window);
 
         // Apply any runtime changes requested via `RenderState::surface_config`.
         // We diff against the already-applied values in `self.config.surface`
@@ -889,7 +900,7 @@ impl Painter {
 pub use crate::frame_skip::{invalidate_presented_frames, set_identical_frame_skip};
 pub use crate::present_record::{last_root_present_size, last_root_present_serial, last_normal_root_present_serial, set_root_present_hook};
 #[cfg(target_os = "windows")]
-pub use crate::present_record::set_root_reuse_hook;
+pub use crate::present_record::{set_root_reuse_hook, set_root_resident_hidden_paint_hold};
 
 /// MTT patch: `MTT_WGPU_ROOT_ALPHA=1` restores upstream behavior (an
 /// alpha-composited root swapchain) for A/B measurements.
