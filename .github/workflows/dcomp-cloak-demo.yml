@@ -1,0 +1,51 @@
+name: Standalone disposable DX12 DComp cloak versus native Hide
+on:
+  push:
+    branches: [magi/20270101-dcomp-cloak-demo]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  native-demo:
+    name: Exact same native synthetic renderer, no Cargo
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Build disposable diagnostic with the Windows SDK only
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:GITHUB_ACTIONS -ne 'true'){throw 'Disposable Actions only'}
+          $proof=(New-Item -ItemType Directory -Path (Join-Path $env:GITHUB_WORKSPACE 'dcomp-cloak-proof')).FullName
+          $source=(Resolve-Path -LiteralPath tools/windows-ui-check/standalone-dcomp-cloak-probe.cpp).Path
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if(-not $vs){throw 'MSVC not found'}
+          $devcmd=Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          Push-Location $proof
+          try {
+            $cmd='call "{0}" -no_logo -arch=x64 -host_arch=x64 && cl.exe /nologo /std:c++17 /EHsc /W3 /DUNICODE /D_UNICODE /Fe:NativeDCompProbe.exe "{1}" d3d12.lib dxgi.lib dcomp.lib dwmapi.lib ole32.lib oleaut32.lib uiautomationcore.lib psapi.lib gdi32.lib user32.lib winmm.lib' -f $devcmd,$source
+            & cmd.exe /d /c $cmd 2>&1 | Tee-Object -FilePath build.log
+            if($LASTEXITCODE){throw 'Standalone SDK compile failed'}
+            (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash | Set-Content -LiteralPath source-sha256.txt
+            (Get-FileHash -LiteralPath NativeDCompProbe.exe -Algorithm SHA256).Hash | Set-Content -LiteralPath exe-sha256.txt
+          } finally { Pop-Location }
+      - name: Compare real native compositor/pixel behavior and shell effects
+        run: |
+          Push-Location dcomp-cloak-proof
+          try {
+            & ./NativeDCompProbe.exe 2>&1 | Tee-Object -FilePath execution.log
+            if($LASTEXITCODE){throw 'Native demo unable to complete all isolated trials'}
+            Get-Content -LiteralPath result.csv
+          } finally { Pop-Location }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-DComp-Cloak-Standalone-Proof
+          path: dcomp-cloak-proof/
+          if-no-files-found: warn
+          retention-days: 7
