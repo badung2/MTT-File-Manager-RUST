@@ -86,6 +86,12 @@ public sealed class OpenAnimationCapture {
         public bool RootUncloaked;
         public NativeSample Native;
     }
+    [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr OpenProcess(uint rights,bool inherit,int pid);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern uint GetProcessId(IntPtr process);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)] static extern bool QueryFullProcessImageNameW(IntPtr process,uint flags,StringBuilder path,ref uint chars);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetProcessTimes(IntPtr process,out long created,out long exited,out long kernel,out long user);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr process,out uint code);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool CloseHandle(IntPtr handle);
     [DllImport("user32.dll")] static extern bool SystemParametersInfoW(uint action,uint param,ref int data,uint flags);
     [DllImport("user32.dll")] static extern bool SystemParametersInfoW(uint action,uint param,ref AnimationInfo data,uint flags);
     [DllImport("user32.dll")] static extern bool SystemParametersInfoW(uint action,uint param,IntPtr data,uint flags);
@@ -462,15 +468,24 @@ public sealed class OpenAnimationCapture {
         foreach(var p in Process.GetProcessesByName(System.IO.Path.GetFileNameWithoutExtension(exactPath)))using(p){
             if(p.Id==excludedPid)continue;
             try{
-                // The short-lived handoff can exit between enumeration and
-                // MainModule read. Skip only a vanished identity, never count it.
-                var module=p.MainModule;
-                if(module==null||!String.Equals(module.FileName,exactPath,StringComparison.OrdinalIgnoreCase))continue;
-                double created=(p.StartTime.ToUniversalTime()-markUtc).TotalMilliseconds;
-                // Exclude stale unrelated same-image helpers, and process IDs
-                // that ended before this physical shortcut invocation.
-                if(created < -10)continue;
-                launcherPid=p.Id;launcherObservedMs=t-markMs;launcherCreatedMs=created;break;
+                // ProcessModule.FileName can itself throw a NullReferenceException
+                // when the short-lived handoff exits. Query one held native
+                // process identity instead; a failed/exited query is no witness.
+                int pid=p.Id;
+                IntPtr process=OpenProcess(0x1000,false,pid);
+                if(process==IntPtr.Zero)continue;
+                try {
+                    if(GetProcessId(process)!=(uint)pid)continue;
+                    var path=new StringBuilder(32768); uint chars=(uint)path.Capacity;
+                    if(!QueryFullProcessImageNameW(process,0,path,ref chars)||chars==0||
+                        !String.Equals(path.ToString(),exactPath,StringComparison.OrdinalIgnoreCase))continue;
+                    long born,ended,kernel,user;
+                    if(!GetProcessTimes(process,out born,out ended,out kernel,out user)||born<=0||ended!=0)continue;
+                    double created=(DateTime.FromFileTimeUtc(born)-markUtc).TotalMilliseconds;
+                    uint code;
+                    if(created < -10||!GetExitCodeProcess(process,out code)||code!=259)continue;
+                    launcherPid=pid;launcherObservedMs=t-markMs;launcherCreatedMs=created;break;
+                } finally {CloseHandle(process);}
             }catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}
         }
     }

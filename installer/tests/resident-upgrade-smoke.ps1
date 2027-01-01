@@ -37,6 +37,7 @@ public static class BdInstallerWindowProof {
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsChild(IntPtr parent,IntPtr child);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern bool PostMessage(IntPtr hwnd,uint msg,IntPtr wp,IntPtr lp);
+    public static uint Pid(IntPtr hwnd) {uint pid;return GetWindowThreadProcessId(hwnd,out pid)==0?0:pid;}
     public static IntPtr Root(uint pid) {
         IntPtr result=IntPtr.Zero;
         EnumWindows(delegate(IntPtr hwnd,IntPtr state){
@@ -265,6 +266,21 @@ function Attempt-ActualTaskbarPin {
         Write-Host "Optional Taskbar UI pin proof unavailable: $($taskbarProof.Pin)"
     } finally {if($clicked){[BdInstallerWindowProof]::Escape()}}
 }
+function Read-PinWitness([string]$Path) {
+    if(-not (Test-Path -LiteralPath $Path -PathType Leaf)){throw "Missing exact proof shortcut: $Path"}
+    $p=$wsh.CreateShortcut($Path)
+    [pscustomobject]@{Path=$Path;Target=$p.TargetPath;WorkingDirectory=$p.WorkingDirectory;Arguments=$p.Arguments;
+        Description=$p.Description;Icon=$p.IconLocation;Sha=(Get-FileHash -LiteralPath $Path).Hash;Owner=(Get-Acl -LiteralPath $Path).Owner}
+}
+function Test-PinIcon([string]$Icon,[string]$ExpectedPath,[int]$ExpectedIndex) {
+    # COM may insert a space after the comma. Compare the actual image path and
+    # numeric index, not presentation whitespace; the full original is recorded.
+    $split=$Icon.LastIndexOf(',')
+    if($split -lt 0){return $false}
+    $index=0
+    $parsed=[int]::TryParse($Icon.Substring($split+1).Trim(),[ref]$index)
+    return ($parsed -and $index -eq $ExpectedIndex -and $Icon.Substring(0,$split) -ieq $ExpectedPath)
+}
 function Find-ExactNewProcess {
     $matches=@(Get-Process -Name BDExplorer -ErrorAction SilentlyContinue | Where-Object {$_.Path -ieq $exe -and -not $_.HasExited})
     if($matches.Count -eq 1){$matches[0]}
@@ -290,16 +306,33 @@ function Invoke-WizardUpgrade([string]$Path) {
     $pressedInstall=$false
     $finished=$false
     $clock=[Diagnostics.Stopwatch]::StartNew()
+    $diagnosticAt=0
     try {
         while(-not $setup.HasExited -and $clock.Elapsed.TotalSeconds -lt 155) {
-            $family=@($setup.Id) + @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($setup.Id)" | ForEach-Object {[int]$_.ProcessId})
+            # Follow only the exact held Setup root and its observed descendants.
+            # Inno may launch a temporary wizard process more than one level down.
+            $family=@([int]$setup.Id)
+            for($depth=0;$depth -lt 4;$depth++){
+                $next=@($family | ForEach-Object {Get-CimInstance Win32_Process -Filter "ParentProcessId=$_" | ForEach-Object {[int]$_.ProcessId}} | Where-Object {$_ -notin $family} | Select-Object -Unique)
+                if($next.Count -eq 0){break}
+                $family+=@($next)
+            }
+            $diagnose=($clock.Elapsed.TotalSeconds -ge $diagnosticAt)
+            if($diagnose){$diagnosticAt=$clock.Elapsed.TotalSeconds+12;Write-Host "Actual Setup root $($setup.Id) family: $($family -join ',')"}
+
             $desktop=[System.Windows.Automation.AutomationElement]::RootElement
             foreach($window in $desktop.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition)) {
                 try {
-                    if($window.Current.ProcessId -notin $family -or $window.Current.ClassName -ne 'TWizardForm'){continue}
+                    $win=$window.Current
+                    if($diagnose -and ($win.ProcessId -in $family -or $win.ClassName -eq 'TWizardForm')){
+                        Write-Host ("Setup UIA candidate: PID={0} HWND={1} Class={2} Name={3} Offscreen={4}" -f $win.ProcessId,$win.NativeWindowHandle,$win.ClassName,$win.Name,$win.IsOffscreen)
+                    }
+                    if($win.ProcessId -notin $family -or $win.ClassName -ne 'TWizardForm' -or $win.NativeWindowHandle -eq 0 -or
+                        [BdInstallerWindowProof]::Pid([IntPtr]$win.NativeWindowHandle) -ne $win.ProcessId){continue}
                     $buttonCondition=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button)
                     foreach($button in $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,$buttonCondition)) {
                         $name=$button.Current.Name -replace '&',''
+                        if($diagnose){Write-Host ("Setup related button: Name={0} Enabled={1} Offscreen={2}" -f $name,$button.Current.IsEnabled,$button.Current.IsOffscreen)}
                         if(-not $button.Current.IsEnabled -or $button.Current.IsOffscreen){continue}
                         if((-not $pressedInstall -and $name -match '^(Next\s*>?|Install)$') -or ($pressedInstall -and $name -eq 'Finish')) {
                             $invoker=$button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
@@ -314,7 +347,17 @@ function Invoke-WizardUpgrade([string]$Path) {
             }
             Start-Sleep -Milliseconds 350
         }
-        if(-not $setup.HasExited){throw 'Interactive upgrade did not finish without manual app closure.'}
+        if(-not $setup.HasExited){
+            # This is a clean synthetic desktop; capture actual failed wizard
+            # state before closing only our held Setup root.
+            Add-Type -AssemblyName System.Drawing,System.Windows.Forms
+            $bounds=[Windows.Forms.SystemInformation]::VirtualScreen
+            $bmp=[Drawing.Bitmap]::new($bounds.Width,$bounds.Height)
+            $g=[Drawing.Graphics]::FromImage($bmp)
+            try{$g.CopyFromScreen($bounds.Location,[Drawing.Point]::Empty,$bounds.Size);$bmp.Save((Join-Path $proof 'setup-wizard-timeout.png'))}
+            finally{$g.Dispose();$bmp.Dispose()}
+            throw 'Interactive upgrade did not finish without manual app closure.'
+        }
         if(-not $pressedInstall -or -not $finished -or $setup.ExitCode -ne 0){throw "Interactive wizard failed: Install=$pressedInstall Finish=$finished exit=$($setup.ExitCode)"}
         if(-not (Select-String -LiteralPath $log -SimpleMatch 'BD Explorer resident shutdown:' -Quiet)){throw 'No targeted resident shutdown evidence in Setup log.'}
         if(Select-String -LiteralPath $log -SimpleMatch 'forced verified unresponsive PID' -Quiet){throw 'Responsive resident upgrade unexpectedly forced an app.'}
@@ -416,6 +459,13 @@ try {
     $link=$wsh.CreateShortcut($unrelatedPin)
     $link.TargetPath=$unrelatedPath;$link.Arguments='-n 1 127.0.0.1';$link.Save()
     $unrelatedPinSha=(Get-FileHash -LiteralPath $unrelatedPin).Hash
+    $oldPinReadback=Read-PinWitness $pin
+    $oldUnrelatedReadback=Read-PinWitness $unrelatedPin
+    if($oldPinReadback.Target -ine $previousExe -or $oldPinReadback.WorkingDirectory -ine $previousInstall -or
+        $oldPinReadback.Arguments -cne $pinArgs -or $oldPinReadback.Description -cne $pinDescription -or
+        -not (Test-PinIcon $oldPinReadback.Icon $previousExe 0)){throw ('Invalid old pin fixture: '+($oldPinReadback|ConvertTo-Json -Compress))}
+    [ordered]@{Fixture=$Fixture;UserSid=$sid;PinDirectory=$pinDir;RoamingAppData=[Environment]::GetFolderPath('ApplicationData');
+        Old=$oldPinReadback;Unrelated=$oldUnrelatedReadback}|ConvertTo-Json -Depth 4|Set-Content (Join-Path $proof 'pin-before.json') -Encoding UTF8
     $argsOld=if($Fixture -eq 'visible-argus'){@('--task-manager')}else{@('--open-folder',('"{0}"' -f $folder))}
     $old+=Start-Process -FilePath $previousExe -ArgumentList $argsOld -WorkingDirectory $previousInstall -PassThru
     if($Fixture -eq 'multiple'){
@@ -490,10 +540,18 @@ try {
         $newAction.Arguments -cne '--resident-startup' -or $newTask.GetSecurityDescriptor(5) -cne $oldTaskAcl -or
         $newTask.Enabled -ne ($Fixture -ne 'multiple')){throw 'Owned resident task action, ACL, or persisted ON/OFF was not migrated.'}
     $newLink=$wsh.CreateShortcut($pin)
-    if($newLink.TargetPath -ine $exe -or $newLink.WorkingDirectory -ine $install -or
-        $newLink.Arguments -cne $pinArgs -or $newLink.Description -cne $pinDescription -or
-        $newLink.IconLocation -ine ($exe+',0') -or (Get-FileHash -LiteralPath $unrelatedPin).Hash -ne $unrelatedPinSha){
-        throw 'Real legacy pinned-directory shortcut metadata or unrelated shortcut changed incorrectly.'
+    $pinReadback=Read-PinWitness $pin
+    $unrelatedReadback=Read-PinWitness $unrelatedPin
+    $pinChecks=[ordered]@{Target=($newLink.TargetPath -ieq $exe);WorkingDirectory=($newLink.WorkingDirectory -ieq $install);
+        Arguments=($newLink.Arguments -ceq $pinArgs);Description=($newLink.Description -ceq $pinDescription);
+        Icon=(Test-PinIcon $newLink.IconLocation $exe 0);UnrelatedHash=($unrelatedReadback.Sha -eq $unrelatedPinSha)}
+    $pinEvidence=[ordered]@{Fixture=$Fixture;UserSid=$sid;PinDirectory=$pinDir;Old=$oldPinReadback;New=$pinReadback;
+        UnrelatedOld=$oldUnrelatedReadback;UnrelatedNew=$unrelatedReadback;ExpectedTarget=$exe;ExpectedWorkingDirectory=$install;
+        ExpectedArgs=$pinArgs;ExpectedDescription=$pinDescription;ExpectedIconPath=$exe;ExpectedIconIndex=0;Checks=$pinChecks}
+    $pinEvidence|ConvertTo-Json -Depth 5|Set-Content (Join-Path $proof 'pin-metadata-proof.json') -Encoding UTF8
+    Write-Host ('Actual shortcut fields '+($pinEvidence|ConvertTo-Json -Depth 5 -Compress))
+    if(@($pinChecks.Values|Where-Object {-not $_}).Count -ne 0){
+        throw ('Real legacy pinned-directory shortcut metadata or unrelated shortcut changed incorrectly: '+($pinChecks|ConvertTo-Json -Compress))
     }
     $startMenu=Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'BD Explorer\BD Explorer.lnk'
     if($wsh.CreateShortcut($startMenu).TargetPath -ine $exe){throw 'Start menu shortcut does not point to the renamed app.'}
