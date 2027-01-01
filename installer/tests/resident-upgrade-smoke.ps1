@@ -313,6 +313,27 @@ function Attempt-ActualTaskbarPin {
         Write-Host "Optional Taskbar UI pin proof unavailable: $($taskbarProof.Pin)"
     } finally {if($clicked){[BdInstallerWindowProof]::Escape()}}
 }
+# SCM Running precedes asynchronous first-volume indexing and its atomic
+# DPAPI-sealed HMAC key creation. Only snapshot a real persisted cache after
+# the old app exists; never create a synthetic key or seed index bytes.
+function Read-ActualPersistedCache {
+    if(-not (Test-Path -LiteralPath $hmac -PathType Leaf)){return}
+    $key=Get-Item -LiteralPath $hmac -Force
+    if($key.Length -le 0 -or ($key.Attributes -band [IO.FileAttributes]::ReparsePoint)){return}
+    $indices=@(Get-ChildItem -LiteralPath $cache -Filter 'index_*.bin' -File -Force |
+        Where-Object {$_.Name -match '^index_[A-Za-z]\.bin$' -and $_.Length -gt 0 -and
+            -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)})
+    if(-not $indices.Count){return}
+    [pscustomobject]@{KeySha=(Get-FileHash -LiteralPath $hmac).Hash;KeyLength=$key.Length;KeyAcl=(Get-Acl -LiteralPath $hmac).Sddl;
+        IndexFiles=@($indices|Select-Object Name,Length)}
+}
+function Assert-PersistedCache($Before,$After) {
+    if(-not $After -or $Before.KeySha -ne $After.KeySha -or $Before.KeyAcl -cne $After.KeyAcl -or $Before.KeyLength -ne $After.KeyLength){
+        throw 'Actual persisted index authentication key or ACL was not preserved.'
+    }
+    $retained=@($Before.IndexFiles | Where-Object {$_.Name -in @($After.IndexFiles.Name)})
+    if(-not $retained.Count){throw 'No actual previously persisted index file remained.'}
+}
 function Read-PinWitness([string]$Path) {
     if(-not (Test-Path -LiteralPath $Path -PathType Leaf)){throw "Missing exact proof shortcut: $Path"}
     $p=$wsh.CreateShortcut($Path)
@@ -482,7 +503,6 @@ try {
     if($oldService.PathName -ine ('"'+$previousServiceExe+'"') -or $oldService.State -ne 'Running'){throw 'Legacy service not running at its exact previous path.'}
     $oldDacl=(& sc.exe sdshow MTTFileManagerSearch | Where-Object {$_.Trim() -match '^[OGDS]:'} | ForEach-Object {$_.Trim()}) -join ''
     if(!$oldDacl){throw 'Could not obtain old service permissions.'}
-    $cacheHash=(Get-FileHash -LiteralPath $hmac).Hash
     $scheduler=New-Object -ComObject 'Schedule.Service'
     $scheduler.Connect();$taskFolder=$scheduler.GetFolder('\')
     $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -546,6 +566,10 @@ try {
     }
     if($control.HasExited -or $other.HasExited -or $otherNewName.HasExited){throw 'An unrelated-process positive control did not initialize.'}
     foreach($instance in $old+$owned){if($instance.HasExited){throw 'Existing app or owned Argus exited before upgrade.'}}
+    $cacheBefore=Wait-Value {Read-ActualPersistedCache} 'actual old service HMAC and at least one nonempty persisted index_*.bin' 120
+    $cacheHash=$cacheBefore.KeySha
+    Write-Host ("Actual old persisted cache verified: "+($cacheBefore|ConvertTo-Json -Depth 4 -Compress))
+    foreach($instance in $old+$owned){if($instance.HasExited){throw 'Existing app or owned Argus exited during actual index persistence wait.'}}
     # Unknown files in the protected old tree must not be recursively deleted.
     # Fixture-only DLL is a signed Windows library copied after the old app
     # starts; no video viewer is invoked; remove it after hash proof and before
@@ -595,6 +619,9 @@ try {
         $newService.StartMode -ne $oldService.StartMode -or (Get-FileHash -LiteralPath $hmac).Hash -ne $cacheHash){
         throw 'Search service identity/ACL/cache was not preserved across path migration.'
     }
+    $cacheAfter=Wait-Value {Read-ActualPersistedCache} 'actual retained persisted index after upgrade' 30
+    Assert-PersistedCache $cacheBefore $cacheAfter
+    Write-Host ("Actual retained index after upgrade: "+($cacheAfter|ConvertTo-Json -Depth 4 -Compress))
     $newTask=$taskFolder.GetTask($taskName)
     $newAction=$newTask.Definition.Actions.Item(1)
     if($newAction.Path -ine $exe -or $newAction.WorkingDirectory -ine $install -or
@@ -657,10 +684,12 @@ try {
     Assert-Prefs $false
     if($control.HasExited -or $other.HasExited -or $otherNewName.HasExited){throw 'An unrelated process did not survive installer lifecycle.'}
     if((Get-FileHash -LiteralPath $sentinel).Hash -ne $sentinelSha -or (Get-FileHash -LiteralPath $hmac).Hash -ne $cacheHash){throw 'Unexpected old sentinel/cache change during uninstall.'}
-    [ordered]@{Fixture=$Fixture;PreviousLayout=$PreviousLayout;WizardMs=$upgradeMs;ExistingAppPids=@($old.Id);OwnedArgusPids=@($owned.Id);
+    $cacheAfterUninstall=Read-ActualPersistedCache
+    Assert-PersistedCache $cacheBefore $cacheAfterUninstall
+    [ordered]@{Fixture=$Fixture;PreviousLayout=$PreviousLayout;WizardMs=$upgradeMs;PersistedCacheBefore=$cacheBefore;PersistedCacheAfter=$cacheAfter;PersistedCacheAfterUninstall=$cacheAfterUninstall;ExistingAppPids=@($old.Id);OwnedArgusPids=@($owned.Id);
         OldAppSha=$PreviousAppSha;NewAppSha=(Get-FileHash -LiteralPath (Join-Path $ReleaseDirectory 'mtt-file-manager.exe')).Hash;
         StandaloneArgusSurvived=$true;UnrelatedBothBasenamesSurvived=$true;PreferencesAndFavoritePreserved=$true;LegacyExecutablesRemoved=$fromLegacy;BrandedAppReplaced=(-not $fromLegacy);SameAppId=$true;OneAppsEntryAndExactUninstallTarget=$true;ActualShellMigrationAndRestore=($fromLegacy -and $Fixture -eq 'hidden');ShellValuesChecked=$registryProbes.Count;TaskbarUI=$taskbarProof;CacheAndServiceAclPreserved=$true;UnknownSentinelAndOptionalRuntimePreserved=$true;ResidentTaskMigrated=$true;PinnedDirectoryLinkRepointedAndLaunched=$true;UnrelatedLinkPreserved=$true;UninstallPassed=$true} |
-        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $proof 'verified.json') -Encoding UTF8
+        ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $proof 'verified.json') -Encoding UTF8
 } finally {
     foreach($p in @($old)+@($owned)+@($new,$uiProcess,$control,$other,$otherNewName)){
         if($p -and -not $p.HasExited){$p.Kill();$null=$p.WaitForExit(5000)}
