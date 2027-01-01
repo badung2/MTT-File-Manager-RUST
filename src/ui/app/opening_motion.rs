@@ -49,7 +49,7 @@ pub(crate) fn remember_hidden(app: &ImageViewerApp, hwnd: HWND, warm: bool) {
 /// Intentionally narrow first experiment: an ordinary single Explorer list
 /// without interactive overlays. Never execute arbitrary UI while hidden.
 pub(crate) fn hidden_probe_eligible(app: &ImageViewerApp) -> bool {
-    use windows::Win32::System::Memory::{GlobalMemoryStatusEx,MEMORYSTATUSEX};
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx,MEMORYSTATUSEX};
     let native_hidden=app.native_hwnd.is_some_and(|hwnd|
         !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool()
         && !unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd) }.as_bool()
@@ -66,8 +66,8 @@ pub(crate) fn hidden_probe_eligible(app: &ImageViewerApp) -> bool {
         && app.renaming_state.is_none() && app.batch_rename_state.is_none() && app.sidebar_renaming.is_none()
         && app.sidebar_folder_rename.is_none() && !app.is_address_editing && !app.show_address_history_menu
         && app.folder_export.is_none() && app.folder_with_selection.is_none() && app.tab_dialog.is_none()
-        && !app.show_save_group_dialog && !app.show_tag_manager && app.network_location_wizard.is_none()
-        && app.network_drive_dialog.is_none() && app.pending_unlock_prompt.is_none()
+        && !app.show_save_group_dialog && !app.show_tag_manager && !app.network_location_wizard_pending()
+        && !app.network_drive_dialog_pending() && app.pending_unlock_prompt.is_none()
     ) { return false; }
     let mut status=MEMORYSTATUSEX {dwLength:std::mem::size_of::<MEMORYSTATUSEX>() as u32,..Default::default()};
     unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok()
