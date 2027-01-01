@@ -59,7 +59,7 @@ public sealed class WorkspaceReopenPixels : IDisposable {
                DwmGetWindowAttribute(hwnd,14,out cloak,4)==0&&cloak==0;
     }
     static Bitmap Capture(Rectangle r) {
-        Bitmap b=new Bitmap(r.Width,r.Height,PixelFormat.Format32bppArgb);
+        Bitmap b=new Bitmap(r.Width,r.Height,PixelFormat.Format32bppRgb);
         try { using(Graphics g=Graphics.FromImage(b)) g.CopyFromScreen(r.Location,System.Drawing.Point.Empty,b.Size); return b; }
         catch { b.Dispose(); throw; }
     }
@@ -92,18 +92,21 @@ public sealed class WorkspaceReopenPixels : IDisposable {
     int[] Read(Bitmap source) {
         // Read the actual raster once. Integer luminance is sufficient for
         // glyph edges; no synthesized text or OCR model assumptions.
-        using(Bitmap b=new Bitmap(source.Width,source.Height,PixelFormat.Format32bppArgb)){
-            using(Graphics g=Graphics.FromImage(b))g.DrawImageUnscaled(source,0,0);
-            var d=b.LockBits(new Rectangle(0,0,b.Width,b.Height),ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb);
-            try{
-                int[] result=new int[b.Width*b.Height],row=new int[b.Width];
-                for(int y=0;y<b.Height;y++){
-                    Marshal.Copy(IntPtr.Add(d.Scan0,y*d.Stride),row,0,b.Width);
-                    for(int x=0;x<b.Width;x++){int p=row[x];result[y*b.Width+x]=(p&255)/4+((p>>8)&255)/2+((p>>16)&255)/4;}
-                }
-                return result;
-            }finally{b.UnlockBits(d);}
-        }
+        // Do not alpha-composite a GDI desktop capture a second time. The
+        // reserved alpha bits may be unspecified; classification uses RGB.
+        PixelFormat format=source.PixelFormat;
+        int stride=Image.GetPixelFormatSize(format)/8;
+        if(stride!=3&&stride!=4)throw new InvalidOperationException("Expected unindexed RGB workspace capture.");
+        var d=source.LockBits(new Rectangle(0,0,source.Width,source.Height),ImageLockMode.ReadOnly,format);
+        try{
+            int[] result=new int[source.Width*source.Height];
+            byte[] row=new byte[source.Width*stride];
+            for(int y=0;y<source.Height;y++){
+                Marshal.Copy(IntPtr.Add(d.Scan0,y*d.Stride),row,0,row.Length);
+                for(int x=0;x<source.Width;x++){int p=x*stride;result[y*source.Width+x]=row[p]/4+row[p+1]/2+row[p+2]/4;}
+            }
+            return result;
+        }finally{source.UnlockBits(d);}
     }
     List<Witness> MakePoints(int[] a,int[] b,Rectangle r) {
         var result=new List<Witness>();int w=bounds.Width;
