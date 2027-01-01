@@ -62,6 +62,9 @@ try {
         $argusProof = Join-Path $PSScriptRoot '../../tools/windows-ui-check/argus-tab-smoke.ps1'
         & $argusProof -Candidate (Join-Path $install 'BDExplorer.exe') -Mode installed -BaselineCandidate (Join-Path $release 'mtt-file-manager.exe') -CloseTimingDiagnostic:$CloseTimingDiagnostic -ProofScope $ProofScope
     }
+} catch {
+    Write-Warning ("Installed desktop proof failed before cleanup: "+$_.Exception.ToString())
+    throw
 } finally {
     if (Test-Path -LiteralPath $install) {
         $uninstall = @(Get-ChildItem -LiteralPath $install -Filter 'unins*.exe' -File)

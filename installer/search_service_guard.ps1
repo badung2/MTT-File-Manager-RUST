@@ -73,17 +73,30 @@ function Assert-ProtectedTree([string]$Directory,[bool]$Required=$false) {
     }
 }
 
+# Windows PowerShell 5 throws for Get-ItemPropertyValue on an existing key
+# with an absent value, even with -ErrorAction SilentlyContinue. Open the
+# exact machine key read-only: null means absent, not access denied.
+function Get-OptionalMachineRegistryValue([string]$LiteralPath,[string]$Name) {
+    if (-not $LiteralPath.StartsWith('HKLM:\',[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Unexpected non-machine registry path.'
+    }
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($LiteralPath.Substring(6),$false)
+    if ($null -eq $key) { return $null }
+    try { return $key.GetValue($Name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
+    finally { $key.Dispose() }
+}
+
 # A directory name alone is not ownership. The existing, exact AppId
 # registry entry (or a durable marker written only after that verification)
 # authorizes migration from the single protected legacy location.
 function Get-LegacyMigration {
-    $marker = Get-ItemPropertyValue -LiteralPath $productKey -Name $migrationMarker -ErrorAction SilentlyContinue
+    $marker = Get-OptionalMachineRegistryValue $productKey $migrationMarker
     if ($marker -and [string]$marker -notmatch '^unins[0-9]{3}\.exe$') {
         throw 'Invalid legacy migration marker.'
     }
     if (Test-Path -LiteralPath $registration) {
-        $prior = Get-ItemPropertyValue -LiteralPath $registration -Name InstallLocation -ErrorAction SilentlyContinue
-        if (-not $prior) { $prior = Get-ItemPropertyValue -LiteralPath $registration -Name 'Inno Setup: App Path' -ErrorAction SilentlyContinue }
+        $prior = Get-OptionalMachineRegistryValue $registration InstallLocation
+        if (-not $prior) { $prior = Get-OptionalMachineRegistryValue $registration 'Inno Setup: App Path' }
         if (-not $prior) { throw 'Existing product registration has no verified installation directory.' }
         $prior = [IO.Path]::GetFullPath([string]$prior).TrimEnd('\')
         if ($prior -ne $expected -and $prior -ne $legacyRoot) {
@@ -106,7 +119,7 @@ function Save-LegacyMigration($Existing) {
     if (-not $legacyMigration -or -not $legacyMigration.FromRegistration) { return }
     if (-not (Test-Path -LiteralPath $productKey)) { throw 'Legacy product settings registration is absent.' }
     New-ItemProperty -LiteralPath $productKey -Name $migrationMarker -Value $legacyMigration.Uninstaller -PropertyType String -Force | Out-Null
-    if ($null -eq (Get-ItemPropertyValue -LiteralPath $productKey -Name $migrationRunningMarker -ErrorAction SilentlyContinue)) {
+    if ($null -eq (Get-OptionalMachineRegistryValue $productKey $migrationRunningMarker)) {
         $running = [int]($null -ne $Existing -and $Existing.State -eq 'Running')
         New-ItemProperty -LiteralPath $productKey -Name $migrationRunningMarker -Value $running -PropertyType DWord -Force | Out-Null
     }
@@ -656,7 +669,7 @@ try {
                             Stop-VerifiedService
                             $null = Set-VerifiedServiceImage $current $legacyExe
                         }
-                        if ((Get-ItemPropertyValue -LiteralPath $productKey -Name $migrationRunningMarker -ErrorAction SilentlyContinue) -eq 1) {
+                        if ((Get-OptionalMachineRegistryValue $productKey $migrationRunningMarker) -eq 1) {
                             Start-VerifiedService
                         }
                     } catch { [Console]::Error.WriteLine('Legacy service rollback failed: '+$_.Exception.Message) }

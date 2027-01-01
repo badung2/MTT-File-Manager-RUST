@@ -450,16 +450,22 @@ public sealed class OpenAnimationCapture {
     double markMs;
     DateTime markUtc;
     volatile bool marked;
-    int excludedPid=-1, launcherPid;
+    volatile int excludedPid=-1;
+    int launcherPid;
     string launcherPath;
     double launcherObservedMs=-1,launcherCreatedMs=-1;
     public void ObserveLauncher(int excludedPid,string exactPath){this.launcherPath=exactPath;this.excludedPid=excludedPid;}
     private void TryObserveLauncher(double t){
         if(!marked||excludedPid<0||launcherPid!=0)return;
-        foreach(var p in Process.GetProcessesByName(System.IO.Path.GetFileNameWithoutExtension(launcherPath)))using(p){
+        string exactPath=launcherPath;
+        if(String.IsNullOrEmpty(exactPath))return;
+        foreach(var p in Process.GetProcessesByName(System.IO.Path.GetFileNameWithoutExtension(exactPath)))using(p){
             if(p.Id==excludedPid)continue;
             try{
-                if(!String.Equals(p.MainModule.FileName,launcherPath,StringComparison.OrdinalIgnoreCase))continue;
+                // The short-lived handoff can exit between enumeration and
+                // MainModule read. Skip only a vanished identity, never count it.
+                var module=p.MainModule;
+                if(module==null||!String.Equals(module.FileName,exactPath,StringComparison.OrdinalIgnoreCase))continue;
                 double created=(p.StartTime.ToUniversalTime()-markUtc).TotalMilliseconds;
                 // Exclude stale unrelated same-image helpers, and process IDs
                 // that ended before this physical shortcut invocation.
@@ -1510,7 +1516,7 @@ with sqlite3.connect(p) as db:
        @($runtimeLines|Where-Object {$_ -match '\[OPENING\] resident (completion gpu_ready=true dwm_ready=true|compositor_motion=.*retained=true)'}).Count -lt 5){throw 'Expected genuine native completed reveal and OS-disabled fallback on this supported fixture.'}
     Write-Host 'Actual centered opening silhouette and opacity, unchanged native geometry, rapid real-input cancellation, native responsiveness, no solid black frames, physical shortcut, hidden resident login command, repeated same-HWND restore, OS animation off/on and original close verified.'
 } catch {
-    $results.Error=$_.Exception.Message;throw
+    $results.Error=$_.Exception.ToString();throw
 } finally {
     if($capture){try{$capture.Cancel()}catch{}}
     try{
