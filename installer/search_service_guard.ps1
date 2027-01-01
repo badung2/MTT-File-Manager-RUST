@@ -448,6 +448,240 @@ function Remove-LegacyFile([string]$Relative) {
     [IO.File]::Delete($path)
     if (Test-Path -LiteralPath $path) { throw 'Known legacy product file could not be removed.' }
 }
+
+# A taskbar shortcut is per-user data, not an installer-owned file. The old
+# app must remain until this exact interactive profile's pins have migrated.
+# Hold the actual directory/file objects without following reparse points or
+# reopening a user-writable path for the privileged write.
+function Initialize-PinnedShortcutHandle {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.Runtime.InteropServices;
+using System.ComponentModel;
+using Microsoft.Win32.SafeHandles;
+public static class BdPinnedShortcutHandle {
+    [StructLayout(LayoutKind.Sequential)] struct Info {
+        public uint Attr, CreateLo, CreateHi, AccessLo, AccessHi, WriteLo, WriteHi,
+            Volume, SizeHi, SizeLo, Links, IndexHi, IndexLo;
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+    static extern SafeFileHandle CreateFileW(string path,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetFileInformationByHandle(SafeFileHandle handle,out Info info);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle,StringBuilder path,uint size,uint flags);
+    static SafeFileHandle Open(string path,bool directory,bool write) {
+        // Do not follow a reparse point. Directory handles deny delete;
+        // file handles allow reading but deny concurrent writes and renames.
+        SafeFileHandle h=CreateFileW(path,directory?0x80u:(write?0xC0000000u:0x80000000u),directory?3u:1u,
+            IntPtr.Zero,3,0x00200000u|(directory?0x02000000u:0u),IntPtr.Zero);
+        if(h.IsInvalid){int e=Marshal.GetLastWin32Error();h.Dispose();throw new Win32Exception(e);}
+        try {
+            Info i;
+            if(!GetFileInformationByHandle(h,out i))throw new Win32Exception(Marshal.GetLastWin32Error());
+            if((i.Attr&0x400u)!=0 || ((i.Attr&16u)!=0)!=directory || (!directory&&i.Links!=1))
+                throw new IOException("Unsafe pinned shortcut object: "+path);
+            StringBuilder actual=new StringBuilder(32768);
+            uint length=GetFinalPathNameByHandleW(h,actual,(uint)actual.Capacity,0);
+            if(length==0||length>=actual.Capacity||!actual.ToString().StartsWith(@"\\?\"))
+                throw new IOException("Cannot verify pinned shortcut path: "+path);
+            string resolved=actual.ToString().Substring(4).TrimEnd('\\');
+            if(!String.Equals(resolved,Path.GetFullPath(path).TrimEnd('\\'),StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Pinned shortcut path escaped: "+path);
+            return h;
+        } catch {h.Dispose();throw;}
+    }
+    public static SafeFileHandle Directory(string path){return Open(path,true,false);}
+    public static SafeFileHandle FileRead(string path){return Open(path,false,false);}
+    public static SafeFileHandle FileWrite(string path){return Open(path,false,true);}
+}
+'@
+}
+function Get-PinLinkFields($Shortcut) {
+    [pscustomobject]@{Target=[string]$Shortcut.TargetPath;Working=[string]$Shortcut.WorkingDirectory;
+        Args=[string]$Shortcut.Arguments;Description=[string]$Shortcut.Description;Icon=[string]$Shortcut.IconLocation;
+        Hotkey=[string]$Shortcut.Hotkey;WindowStyle=[int]$Shortcut.WindowStyle}
+}
+function Test-PinIconMatch([string]$A,[string]$B) {
+    if($A -ieq $B){return $true}
+    $i=$A.LastIndexOf(',');$j=$B.LastIndexOf(',')
+    if($i -lt 0 -or $j -lt 0){return $false}
+    $x=0;$y=0
+    return ($A.Substring(0,$i) -ieq $B.Substring(0,$j) -and
+        [int]::TryParse($A.Substring($i+1).Trim(),[ref]$x) -and
+        [int]::TryParse($B.Substring($j+1).Trim(),[ref]$y) -and $x -eq $y)
+}
+function Assert-PinLinkFields($Actual,$Expected) {
+    if($Actual.Target -ine $Expected.Target -or $Actual.Working -ine $Expected.Working -or
+        $Actual.Args -cne $Expected.Args -or $Actual.Description -cne $Expected.Description -or
+        $Actual.Hotkey -cne $Expected.Hotkey -or $Actual.WindowStyle -ne $Expected.WindowStyle -or
+        -not (Test-PinIconMatch $Actual.Icon $Expected.Icon)) {
+        throw 'Pinned shortcut target or user metadata verification failed.'
+    }
+}
+function Read-HeldPinBytes([IO.FileStream]$Stream) {
+    if($Stream.Length -lt 1 -or $Stream.Length -gt 16777216){throw 'Unsupported pinned shortcut size.'}
+    $bytes=[byte[]]::new([int]$Stream.Length)
+    $Stream.Position=0
+    $at=0
+    while($at -lt $bytes.Length){
+        $n=$Stream.Read($bytes,$at,$bytes.Length-$at)
+        if($n -le 0){throw 'Pinned shortcut read ended early.'}
+        $at+=$n
+    }
+    return ,$bytes
+}
+function Get-PinBytesHash([byte[]]$Bytes) {
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try {return [Convert]::ToBase64String($sha.ComputeHash($Bytes))}
+    finally {$sha.Dispose()}
+}
+function Write-HeldPinBytes([IO.FileStream]$Stream,[byte[]]$Bytes) {
+    $Stream.Position=0
+    $Stream.Write($Bytes,0,$Bytes.Length)
+    $Stream.SetLength($Bytes.Length)
+    $Stream.Flush($true)
+    if((Get-PinBytesHash (Read-HeldPinBytes $Stream)) -cne (Get-PinBytesHash $Bytes)){
+        throw 'Pinned shortcut byte readback failed.'
+    }
+}
+function Move-VerifiedPinnedShortcut([string]$Path,[string]$Sid,$Shell,[bool]$VerifyOnly) {
+    # Read metadata from the actual link with a read-only non-delete handle.
+    # COM may deny sharing with writers, so keep it out of the write phase.
+    $h=[BdPinnedShortcutHandle]::FileRead($Path)
+    $read=$null
+    try {
+        $read=[IO.FileStream]::new($h,[IO.FileAccess]::Read)
+        $owner=$read.GetAccessControl().GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if($owner -ne $Sid -and $owner -notin $trustedSids){throw 'Pinned shortcut is not owned by the current user or a trusted owner.'}
+        $old=Get-PinLinkFields ($Shell.CreateShortcut($Path))
+        if($old.Target -ine $legacyApp){return $false}
+        if($VerifyOnly){throw 'An exact legacy pinned shortcut remains; old application was retained.'}
+        [byte[]]$original=Read-HeldPinBytes $read
+    } finally {if($read){$read.Dispose()}else{$h.Dispose()}}
+    $handle=$null;$stream=$null;$stage=$null;$backup=$null;$retainBackup=$false
+    try {
+        $handle=[BdPinnedShortcutHandle]::FileWrite($Path)
+        $stream=[IO.FileStream]::new($handle,[IO.FileAccess]::ReadWrite)
+        if($stream.GetAccessControl().GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $owner -or
+            (Get-PinBytesHash (Read-HeldPinBytes $stream)) -cne (Get-PinBytesHash $original)){
+            throw 'Pinned shortcut changed between the verified read and write phases.'
+        }
+        $stage=Join-Path $expected ('.bd-pin-'+[Guid]::NewGuid().ToString('N')+'.lnk')
+        $backup=$stage+'.original'
+        # Retain original bytes in the protected installer directory until
+        # replacement bytes and the actual current pin can be read back.
+        [IO.File]::WriteAllBytes($backup,$original)
+        [IO.File]::WriteAllBytes($stage,$original)
+        $clone=$Shell.CreateShortcut($stage)
+        Assert-PinLinkFields (Get-PinLinkFields $clone) $old
+        $wanted=[pscustomobject]@{Target=$app;Working=$old.Working;Args=$old.Args;Description=$old.Description;
+            Icon=$old.Icon;Hotkey=$old.Hotkey;WindowStyle=$old.WindowStyle}
+        if($wanted.Working -ieq $legacyRoot){$wanted.Working=$expected}
+        $comma=$wanted.Icon.LastIndexOf(',')
+        if($comma -ge 0 -and $wanted.Icon.Substring(0,$comma) -ieq $legacyApp){
+            $wanted.Icon=$app+$wanted.Icon.Substring($comma)
+        } elseif($wanted.Icon -ieq $legacyApp) {$wanted.Icon=$app}
+        $clone.TargetPath=$wanted.Target
+        if($wanted.Working -ine $old.Working){$clone.WorkingDirectory=$wanted.Working}
+        if($wanted.Icon -ine $old.Icon){$clone.IconLocation=$wanted.Icon}
+        $clone.Save()
+        Assert-PinLinkFields (Get-PinLinkFields ($Shell.CreateShortcut($stage))) $wanted
+        [byte[]]$new=[IO.File]::ReadAllBytes($stage)
+        if($new.Length -lt 1 -or $new.Length -gt 16777216){throw 'Invalid staged pinned shortcut.'}
+        try {Write-HeldPinBytes $stream $new}
+        catch {
+            $failure=$_
+            try {Write-HeldPinBytes $stream $original}
+            catch {$retainBackup=$true;[Console]::Error.WriteLine('Original pin backup retained: '+$backup)}
+            throw $failure
+        }
+        $stream.Dispose();$stream=$null;$handle=$null
+        # Independently reopen only the same exact path for readback. Check
+        # owner, bytes, and real link properties; keep the old app if changed.
+        $readbackHandle=$null;$readback=$null
+        try {
+            $readbackHandle=[BdPinnedShortcutHandle]::FileRead($Path)
+            $readback=[IO.FileStream]::new($readbackHandle,[IO.FileAccess]::Read)
+            if($readback.GetAccessControl().GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $owner -or
+                (Get-PinBytesHash (Read-HeldPinBytes $readback)) -cne (Get-PinBytesHash $new)){
+                throw 'Pinned shortcut byte or owner readback changed.'
+            }
+            Assert-PinLinkFields (Get-PinLinkFields ($Shell.CreateShortcut($Path))) $wanted
+        } catch {
+            # A user/other process could have replaced the path after the
+            # write handle closed. Do not overwrite that new object. Retain
+            # backup and legacy executable for safe recovery instead.
+            $retainBackup=$true
+            [Console]::Error.WriteLine('Original pin backup retained: '+$backup)
+            throw
+        } finally {if($readback){$readback.Dispose()}elseif($readbackHandle){$readbackHandle.Dispose()}}
+        Write-Host ('Verified pinned shortcut repointed to new executable: '+$Path)
+        return $true
+    } finally {
+        if($stream){$stream.Dispose()}elseif($handle){$handle.Dispose()}
+        if($stage -and [IO.File]::Exists($stage)){[IO.File]::Delete($stage)}
+        if(-not $retainBackup -and $backup -and [IO.File]::Exists($backup)){[IO.File]::Delete($backup)}
+    }
+}
+function Update-VerifiedInteractivePins {
+    $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+    try {$sid=$identity.User.Value}finally{$identity.Dispose()}
+    $session=(Get-Process -Id $PID).SessionId
+    if($session -lt 1){throw 'No verified interactive installation session; legacy files retained.'}
+    $explorers=@(Get-CimInstance Win32_Process -Filter "Name='explorer.exe' AND SessionId=$session" |
+        Where-Object {$_.ExecutablePath -ieq (Join-Path $env:SystemRoot 'explorer.exe')})
+    $verified=$false
+    foreach($explorer in $explorers){
+        $owner=Invoke-CimMethod -InputObject $explorer -MethodName GetOwnerSid
+        if($owner.ReturnValue -eq 0 -and $owner.Sid -eq $sid){$verified=$true;break}
+    }
+    if(-not $verified){throw 'Setup account does not own the interactive Explorer session; legacy files retained.'}
+    $registeredProfile=Get-OptionalMachineRegistryValue ("HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\"+$sid) 'ProfileImagePath'
+    if(-not $registeredProfile){throw 'Current interactive profile registration is missing.'}
+    $profile=[IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables([string]$registeredProfile)).TrimEnd('\')
+    $roaming=[Environment]::GetFolderPath('ApplicationData')
+    if(-not $roaming -or $profile -notmatch '^[A-Za-z]:\\' -or
+        [IO.Path]::GetFullPath($roaming).TrimEnd('\') -ine (Join-Path $profile 'AppData\Roaming')){
+        throw 'Cannot verify current interactive AppData path; legacy files retained.'
+    }
+    $pinDir=Join-Path $roaming 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
+    Write-Host "Verified current interactive pin profile SID=$sid session=$session path=$pinDir"
+    Initialize-PinnedShortcutHandle
+    $root=[IO.Path]::GetPathRoot($pinDir)
+    $held=[Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]]::new()
+    try {
+        $held.Add([BdPinnedShortcutHandle]::Directory($root))
+        $path=$root
+        foreach($part in $pinDir.Substring($root.Length).Split('\')){
+            $path=Join-Path $path $part
+            try {$item=Get-Item -LiteralPath $path -Force -ErrorAction Stop}
+            catch [System.Management.Automation.ItemNotFoundException] {
+                Write-Host 'Verified current interactive pinned directory does not exist.'
+                return
+            }
+            if(-not $item.PSIsContainer){throw 'Unexpected pinned directory object or path.'}
+            $held.Add([BdPinnedShortcutHandle]::Directory($path))
+            $dirOwner=(Get-Acl -LiteralPath $path).GetOwner([Security.Principal.SecurityIdentifier]).Value
+            if($dirOwner -ne $sid -and $dirOwner -notin $trustedSids){throw 'Unverified pinned directory owner.'}
+        }
+        $shell=New-Object -ComObject WScript.Shell
+        $count=0
+        foreach($pin in Get-ChildItem -LiteralPath $pinDir -Filter '*.lnk' -File -Force -ErrorAction Stop){
+            if($pin.DirectoryName -ine $pinDir -or $pin.Extension -ine '.lnk'){throw 'Unexpected enumerated shortcut path.'}
+            if(Move-VerifiedPinnedShortcut $pin.FullName $sid $shell $false){$count++}
+        }
+        # A second exact scan closes the old-path cleanup gate. An unreadable,
+        # changed or newly created legacy target keeps the verified old app.
+        foreach($pin in Get-ChildItem -LiteralPath $pinDir -Filter '*.lnk' -File -Force -ErrorAction Stop){
+            if($pin.DirectoryName -ine $pinDir -or $pin.Extension -ine '.lnk'){throw 'Unexpected enumerated shortcut path.'}
+            $null=Move-VerifiedPinnedShortcut $pin.FullName $sid $shell $true
+        }
+        Write-Host "Verified interactive pinned shortcut migration: $count exact legacy links repointed; no exact old target remains."
+    } finally {for($i=$held.Count-1;$i -ge 0;$i--){$held[$i].Dispose()}}
+}
+
 function Complete-LegacyMigration {
     if (-not $legacyMigration) { return }
     Assert-InstalledHashes
@@ -474,6 +708,11 @@ function Complete-LegacyMigration {
                 }
             }
         }
+    }
+    Update-VerifiedInteractivePins
+    if (@(Get-CimInstance Win32_Process -Filter "Name='mtt-file-manager.exe'" |
+        Where-Object { $_.ExecutablePath -ieq $legacyApp }).Count) {
+        throw 'Legacy product started during shortcut migration; old files were not removed.'
     }
     # Only installed package paths, never arbitrary directories or recursive
     # removal. The exact legacy AppId registration was verified before copy.

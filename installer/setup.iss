@@ -418,9 +418,6 @@ begin
 end;
 
 function RefreshLegacyShortcuts: Boolean;
-var
-  TaskbarDir: String;
-  FindRec: TFindRec;
 begin
   Result := True;
   if not LegacyMigrationPending then
@@ -433,19 +430,7 @@ begin
     Result := False;
   if not RepointOwnedLegacyShortcut(ExpandConstant('{userdesktop}\BD Explorer.lnk')) then
     Result := False;
-  TaskbarDir := ExpandConstant('{userappdata}\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar');
-  if FindFirst(TaskbarDir + '\*.lnk', FindRec) then
-  begin
-    try
-      repeat
-        if ((FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) and
-          not RepointOwnedLegacyShortcut(TaskbarDir + '\' + FindRec.Name) then
-          Result := False;
-      until not FindNext(FindRec);
-    finally
-      FindClose(FindRec);
-    end;
-  end;
+  // Current-user Taskbar pins are migrated by the verified guard before legacy deletion.
   if Result then
   begin
     if not RemoveOwnedLegacyShortcut(ExpandConstant('{autoprograms}\MTT File Manager\MTT File Manager.lnk')) then Result := False;
