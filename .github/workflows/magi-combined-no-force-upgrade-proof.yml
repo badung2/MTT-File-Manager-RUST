@@ -1,0 +1,68 @@
+name: Exact combined visible upgrade with no-force Restart Manager verification
+on:
+  push:
+    branches: [magi/20270101-combined-no-force-upgrade-proof]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  actual-upgrade:
+    name: Actual Branded upgrade from persisted cache - ${{ matrix.fixture }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [visible-argus]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18387404165'
+          path: tested-release
+          run-id: 53102937265
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18388848217'
+          path: installer-output
+          run-id: 53107830123
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18385779935'
+          path: previous-setup
+          run-id: 53102854450
+          github-token: ${{ github.token }}
+      - name: Verify exact app, service, PDFium, Argus manifest and both immutable Setups
+        run: |
+          $matches=@(Get-ChildItem -LiteralPath tested-release -Recurse -Filter mtt-file-manager.exe -File)
+          if($matches.Count -ne 1 -or $matches[0].Length -ne 88001536){throw 'Expected exact raw app'}
+          $manifest=Get-Content -LiteralPath installer-output/sha256.json -Raw | ConvertFrom-Json
+          if($manifest.commit -ne '03674efb03284d5f321683663162b19b070fa419' -or $manifest.compiled_commit -ne '8b9d97783ef01bc98e8054eef33fcb07ea485c7c'){throw 'Combined manifest commit mismatch'}
+          $pins=@{'mtt-file-manager.exe'='e7bfdc69acd52b3869de32c6609e53febc418ceb127441cc87cbfdec331e2a5b';'mtt-search-service.exe'='35ec14a363383402a71b5263817135b105a85700b28127a2cf0f371522703f6e';'pdfium.dll'='1e87882fd4e480fc1ced12d6fb5c1b39f0d920f00a228832422cc8bbc128cb8f'}
+          foreach($n in $pins.Keys){if($manifest.binaries.$n -ne $pins[$n] -or (Get-FileHash -LiteralPath (Join-Path $matches[0].Directory.FullName $n)).Hash -ne $pins[$n]){throw "Exact raw hash mismatch: $n"}}
+          if($manifest.argus_binary_sha256 -ne '9495514a9b65b47d75745a559a534586778f04a621d057ac6b96060af8831344'){throw 'Argus manifest mismatch'}
+          $setup=(Resolve-Path -LiteralPath installer-output/BD-Explorer-Setup-x64.exe).Path
+          $previous=(Resolve-Path -LiteralPath previous-setup/BD-Explorer-Setup-x64.exe).Path
+          if($manifest.setup -ne 'c69717c90f5390f0e752dfeec721306106b23f61be8deb4e2f85bf2edacd0f31' -or (Get-FileHash -LiteralPath $setup).Hash -ne $manifest.setup){throw 'Final Setup hash mismatch'}
+          if((Get-FileHash -LiteralPath $previous).Hash -ne '3829163eec69321f5e708d140e493a31e2f130b678b954cea463bc4dc4e6520d'){throw 'Delivered previous Setup hash mismatch'}
+          powershell.exe -NoProfile -Sta -File installer/tests/resident-upgrade-smoke.ps1 -Installer $setup -PreviousInstaller $previous -PreviousAppSha 'f22561bb4269a97b0978d37794031a0b32b35de68947ae9ab366a3ed0526d2d6' -ReleaseDirectory $matches[0].Directory.FullName -Fixture '${{ matrix.fixture }}' -PreviousLayout Branded
+          if($LASTEXITCODE){throw 'Actual branded upgrade with persisted cache failed'}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Final-NoForce-Branded-${{ matrix.fixture }}-Persisted-Proof
+          path: |
+            ${{ runner.temp }}/resident-upgrade-proof-*/
+            ${{ runner.temp }}/mtt-installer-*/
+          if-no-files-found: warn
+          retention-days: 7
