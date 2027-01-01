@@ -333,6 +333,7 @@ extern "system" fn borderless_subclass_proc(
         }
     }
 
+    if let Some(result)=super::opening_motion::resident_precompose::observe(hwnd,msg,wparam,lparam) {return LRESULT(result);}
     super::opening_motion::observe_visual_input(hwnd, msg, wparam, lparam);
     present_invalidation::observe(hwnd, msg);
     edge_hover::observe(hwnd, msg, wparam, lparam);
@@ -356,7 +357,9 @@ extern "system" fn borderless_subclass_proc(
     }
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_SHOWWINDOW && lparam.0 == 0 {
         // lParam == 0: an explicit ShowWindow call, not an owner minimize/restore.
-        super::owned_surface::on_owner_visibility(wparam.0 != 0);
+        if wparam.0==0 || !super::opening_motion::resident_precompose::marker(hwnd) {
+            super::owned_surface::on_owner_visibility(wparam.0 != 0);
+        }
     }
 
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_TIMER

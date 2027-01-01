@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
 
 static TRAY_HIDDEN_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -20,7 +20,7 @@ pub fn mark_hidden_to_tray(hwnd: HWND) {
 
 fn is_hidden_to_tray() -> bool {
     let hwnd = TRAY_HIDDEN_HWND.load(Ordering::Acquire);
-    hwnd != 0 && !unsafe { IsWindowVisible(HWND(hwnd as _)) }.as_bool()
+    hwnd != 0 && super::super::opening_motion::resident_precompose::native_hidden_or_precomposed(HWND(hwnd as _))
 }
 
 fn backgrounded(minimized: bool, hidden_to_tray: impl FnOnce() -> bool) -> bool {

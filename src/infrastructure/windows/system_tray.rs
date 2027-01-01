@@ -142,6 +142,10 @@ fn show_window_inner(hwnd: HWND, prepare_opening: bool) {
     // Keep native visibility and focus order; do not cloak a paged-out
     // compositor before cancelling the already-existing background trim.
     if prepare_opening { super::opening_motion::prepare_resident(hwnd); }
+    else {
+        super::opening_motion::resident_precompose::abort(hwnd,"immediate_native_show");
+        eframe::egui_wgpu::winit::set_root_resident_hidden_paint_hold(false);
+    }
     // Release the exact root's hold only at this actual native show, after
     // readiness preparation (or its safe fallback). Applies to login-hidden
     // and ordinary tray-resident roots; an immediate child reveal also wins.

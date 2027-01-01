@@ -316,7 +316,9 @@ pub fn track_window_state(app: &mut ImageViewerApp, ctx: &egui::Context) {
     if backgrounded != app.was_backgrounded {
         app.was_backgrounded = backgrounded;
         if backgrounded {
-            app.begin_background_memory_trim();
+            if !app.resident_hidden || !app.native_hwnd.is_some_and(crate::infrastructure::windows::opening_motion::resident_precompose::has_target) {
+                app.begin_background_memory_trim();
+            }
         } else {
             app.cancel_background_memory_trim();
         }

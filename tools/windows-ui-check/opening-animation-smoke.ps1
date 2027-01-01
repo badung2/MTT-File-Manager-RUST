@@ -1,4 +1,4 @@
-﻿# Actual product acceptance: run on a fresh, disposable CI desktop.
+# Actual product acceptance: run on a fresh, disposable CI desktop.
 # No injected renderer, direct external ShowWindow of BD Explorer, or Cargo.
 param([Parameter(Mandatory=$true)][string]$Candidate,
       [Parameter(Mandatory=$true)][switch]$DisposableCi,
@@ -45,7 +45,8 @@ public sealed class OpenAnimationCapture {
     }
     public sealed class NativeSample {
         public double Ms,EndMs;
-        public bool Visible,Held,Iconic,Foreground;
+        public bool Visible,Held,Iconic,Foreground,OwnerCloak,OwnerGeometry;
+        public double OwnerRoiBackgroundMatch=-1,CloseBackgroundFraction=-1,CloseMixedFraction=-1;
         public int Cloaked;
         public long Hwnd;
     }
@@ -147,6 +148,16 @@ public sealed class OpenAnimationCapture {
     }
     private static bool SameRect(Rect a,Rect b){return a.Left==b.Left&&a.Top==b.Top&&a.Right==b.Right&&a.Bottom==b.Bottom;}
     public static bool Hold(IntPtr hwnd){return GetPropW(hwnd,"MTT.FileManager.ResidentInitialVisibilityHold")!=IntPtr.Zero;}
+    public static bool OwnerCloak(IntPtr hwnd){return GetPropW(hwnd,"MTT.FileManager.DiagnosticOwnerCloak")!=IntPtr.Zero;}
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls,string title);
+    [DllImport("user32.dll")] static extern void keybd_event(byte vk,byte scan,uint flags,UIntPtr extra);
+    public static uint HitPid(int x,int y){return Pid(WindowFromPoint(new Point{X=x,Y=y}));}
+    public static void ClickFixture(int x,int y,uint pid){
+        if(HitPid(x,y)!=pid)throw new InvalidOperationException("Underlying fixture click would hit different process.");
+        SetCursorPos(x,y);mouse_event(2,0,0,0,UIntPtr.Zero);Thread.Sleep(45);mouse_event(4,0,0,0,UIntPtr.Zero);
+    }
+    public static void OpenTaskSwitcher(){keybd_event(0x11,0,0,UIntPtr.Zero);keybd_event(0x12,0,0,UIntPtr.Zero);keybd_event(9,0,0,UIntPtr.Zero);Thread.Sleep(70);keybd_event(9,0,2,UIntPtr.Zero);keybd_event(0x12,0,2,UIntPtr.Zero);keybd_event(0x11,0,2,UIntPtr.Zero);}
+    public static void EscapeTaskSwitcher(){keybd_event(0x1b,0,0,UIntPtr.Zero);Thread.Sleep(35);keybd_event(0x1b,0,2,UIntPtr.Zero);}
     public static IntPtr ArgusChild(IntPtr parent){
         IntPtr result=IntPtr.Zero;
         EnumChildWindows(parent,(hwnd,_)=>{
@@ -227,11 +238,12 @@ public sealed class OpenAnimationCapture {
         }while(wait.ElapsedMilliseconds<5000);
         return false;
     }
-    public static int WaitHeldDwell(IntPtr hwnd,uint pid,int dwell,Stopwatch hidden){
+    public static int WaitHeldDwell(IntPtr hwnd,uint pid,int dwell,Stopwatch hidden,bool allowOwnerCloak){
         int samples=0;
         do{
-            if(Pid(hwnd)!=pid||IsWindowVisible(hwnd)||!Hold(hwnd))
-                throw new InvalidOperationException("Premature native visibility or lost exact hold during closed dwell.");
+            if(Pid(hwnd)!=pid||!Hold(hwnd)||GetForegroundWindow()==hwnd||
+                (IsWindowVisible(hwnd)&&(!allowOwnerCloak||Cloak(hwnd)!=1||!OwnerCloak(hwnd))))
+                throw new InvalidOperationException("Premature native visibility/focus or lost exact hold during closed dwell.");
             samples++;
             if(hidden.Elapsed.TotalMilliseconds>=dwell)return samples;
             Thread.Sleep(2);
@@ -354,7 +366,7 @@ public sealed class OpenAnimationCapture {
                 if((i&0xfffff)==0&&watch.ElapsedMilliseconds>5000)throw new InvalidOperationException("Opening diagnostic snapshot filtering exceeded 5s.");
                 if(bytes[i]!=10)continue;
                 var line=Encoding.UTF8.GetString(bytes,start,i-start).TrimEnd('\r');
-                if(line.Contains("[OPENING]"))lines.Add(line);
+                if(line.Contains("[OPENING]")||line.Contains("[OWNER-CLOAK]"))lines.Add(line);
                 start=i+1;
             }
             return new OpeningLogSnapshot{Bytes=len,AtEpochMs=(long)(DateTime.UtcNow-new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc)).TotalMilliseconds,Lines=lines.ToArray()};
@@ -417,7 +429,9 @@ public sealed class OpenAnimationCapture {
     readonly List<Frame> savedNativeFrames=new List<Frame>();
     volatile int observedRootPid;
     IntPtr observedRoot;
+    Rect observedBeforeBounds,observedBeforeClient;uint observedBeforeDpi;
     public void ObserveRoot(int pid,IntPtr hwnd){
+        if(hwnd!=IntPtr.Zero){observedBeforeBounds=Bounds(hwnd);observedBeforeClient=ClientScreenBounds(hwnd);observedBeforeDpi=GetDpiForWindow(hwnd);}
         Interlocked.Exchange(ref observedRoot,hwnd);observedRootPid=pid;
     }
     private void ObserveRootGeometry(Frame f){
@@ -432,8 +446,14 @@ public sealed class OpenAnimationCapture {
             // Timestamp native observation separately from expensive GDI capture.
             // A transition crossing the queries is not a stable held/visible
             // sample; require the same state on both sides of the snapshot.
-            bool foreground=GetForegroundWindow()==h;
-            f.Native=new NativeSample{Ms=probeStart,EndMs=watch.Elapsed.TotalMilliseconds,Hwnd=h.ToInt64(),Visible=visible&&IsWindowVisible(h),Cloaked=cloak,Iconic=iconic,Held=held&&Hold(h),Foreground=foreground};
+            bool foreground=GetForegroundWindow()==h;bool owner=OwnerCloak(h);
+            f.Native=new NativeSample{Ms=probeStart,EndMs=watch.Elapsed.TotalMilliseconds,Hwnd=h.ToInt64(),Visible=visible&&IsWindowVisible(h),Cloaked=cloak,Iconic=iconic,Held=held&&Hold(h),Foreground=foreground,OwnerCloak=owner&&OwnerCloak(h)};
+            if(f.Native.OwnerCloak&&f.Native.Visible&&cloak==1){
+                Rect client=ClientScreenBounds(h);f.Native.OwnerGeometry=SameRect(Bounds(h),observedBeforeBounds)&&SameRect(client,observedBeforeClient)&&GetDpiForWindow(h)==observedBeforeDpi;
+                int count=0,match=0;for(int i=0;i<points.Count;i++){int px=left+points[i].X,py=top+points[i].Y;if(px<client.Left+8||px>=client.Right-8||py<client.Top+8||py>=client.Bottom-8)continue;count++;if(Dist(f.Pixels[i],original[i])<=45)match++;}
+                f.Native.OwnerRoiBackgroundMatch=count>0?(double)match/count:-1;
+            }
+            if(held&&!visible&&beforeClosePixels!=null){int total=0,bg=0,mix=0;for(int i=0;i<points.Count;i++){if(Dist(beforeClosePixels[i],original[i])<=65)continue;total++;if(Dist(f.Pixels[i],original[i])<=45)bg++;if(Dist(f.Pixels[i],beforeClosePixels[i])>30&&Dist(f.Pixels[i],original[i])>30&&CoherentMix(original[i],beforeClosePixels[i],f.Pixels[i]))mix++;}if(total>20){f.Native.CloseBackgroundFraction=(double)bg/total;f.Native.CloseMixedFraction=(double)mix/total;}}
             f.Native.EndMs=watch.Elapsed.TotalMilliseconds;
         }
         if(!visible||cloak!=0||iconic)return;
@@ -445,6 +465,8 @@ public sealed class OpenAnimationCapture {
     readonly Stopwatch watch=new Stopwatch();
     readonly Thread worker;
     readonly int[] original;
+    readonly int[] beforeClosePixels;
+    bool ownerProofShot;
     Exception error;
     volatile bool running=true;
     double markMs;
@@ -484,7 +506,7 @@ public sealed class OpenAnimationCapture {
                 if(baseline.Width!=width||baseline.Height!=height)throw new InvalidOperationException("Bad desktop reference geometry.");
                 original=Read(baseline);baseline.Save(System.IO.Path.Combine(destination,stage+"-before.png"));
             }
-            using(var actual=Capture())actual.Save(System.IO.Path.Combine(destination,stage+"-before-close.png"));
+            using(var actual=Capture()){beforeClosePixels=Read(actual);actual.Save(System.IO.Path.Combine(destination,stage+"-before-close.png"));}
         }
         watch.Start();worker=new Thread(Run);worker.IsBackground=true;worker.Start();
     }
@@ -548,6 +570,7 @@ public sealed class OpenAnimationCapture {
         double t=watch.Elapsed.TotalMilliseconds;
         using(var b=Capture()){
             var pix=Read(b);var f=new Frame{Ms=t,Pixels=pix};ObserveRootGeometry(f);frames.Add(f);
+            if(!marked&&!ownerProofShot&&f.Native!=null&&f.Native.Visible&&f.Native.OwnerCloak&&f.Native.Cloaked==1){b.Save(System.IO.Path.Combine(destination,stage+"-owner-cloaked.png"));ownerProofShot=true;}
             if(marked&&t>=markMs&&(actualPostMove||saved<(stage.StartsWith("bd-cadence-")?24:16))){
                 int changes=0;for(int i=0;i<pix.Length;i++)if(Dist(pix[i],original[i])>60)changes++;
                 if(actualPostMove||changes>Math.Max(8,pix.Length/30)){
@@ -1040,9 +1063,18 @@ function Complete-CadenceRowEvidence($entry){
             })
         }
         $afterMove=@($newShape|Where-Object {$entry.PassiveMove -and $_.Ms -ge $entry.PassiveMoveMs})
+        $ownerMode=$env:MTT_RESIDENT_OWNER_CLOAK_DIAG -eq '1'
+        $ownerSamples=@($case.NativeSamples | Where-Object {$_ -and $_.Ms -ge ($entry.RawHiddenRelativeMs-20) -and $_.Ms -lt 0 -and $_.Visible -and $_.OwnerCloak})
+        $ownerBad=@($ownerSamples | Where-Object {!$_.Held -or $_.Cloaked -ne 1 -or $_.Foreground -or $_.Iconic -or -not $_.OwnerGeometry -or $_.OwnerRoiBackgroundMatch -lt .98 -or ($_.Ms-$entry.RawHiddenRelativeMs) -lt 520})
+        $closeMotion=@($case.NativeSamples | Where-Object {$_ -and $_.Ms -ge ($entry.RawHiddenRelativeMs-30) -and $_.Ms -lt 0 -and -not $_.Visible -and ($_.CloseBackgroundFraction -gt .05 -and $_.CloseBackgroundFraction -lt .95 -or $_.CloseMixedFraction -gt .10)})
+        $entry|Add-Member NoteProperty OwnerCloakSamples $ownerSamples.Count
+        $entry|Add-Member NoteProperty OwnerCloakBadSamples $ownerBad
+        $entry|Add-Member NoteProperty ActualNativeCloseTransitionFrames $closeMotion.Count
         $early=@($case.NativeSamples|Where-Object {
-            $_ -and $_.Ms -ge $entry.RawHiddenRelativeMs -and $_.Visible -and
-            ($_.Held -or ($_.Cloaked -eq 0 -and $_.EndMs -lt ($releaseMs-20)))
+            if(-not $_ -or $_.Ms -lt $entry.RawHiddenRelativeMs -or -not $_.Visible){return $false}
+            if($ownerMode -and $_.Cloaked -eq 1 -and $_.OwnerCloak -and -not $_.Foreground -and $_.OwnerGeometry -and $_.OwnerRoiBackgroundMatch -ge .98){return $false}
+            if($ownerMode -and $ownerSamples.Count -gt 0 -and $_.Ms -ge 0 -and $_.Cloaked -eq 1){return $false}
+            $_.Held -or ($_.Cloaked -eq 0 -and $_.EndMs -lt ($releaseMs-20))
         })
         $firstNewFinal=@($case.Samples|Where-Object {$_.Ms -ge $releaseMs -and $_.Final -ge $_.DiscriminatingPixels*.90}|Select-Object -First 1)
         $entry|Add-Member NoteProperty PrematureNativeVisibleSamples $early
@@ -1069,7 +1101,7 @@ function Complete-CadenceRowEvidence($entry){
         $entry|Add-Member NoteProperty NativePrepareSkips @($events|Where-Object {$_.Line -match 'resident prepare skipped'})
         $entry|Add-Member NoteProperty ExactNativeEvents $events
         $hiddenPresents=@(foreach($line in $snapshot.Lines){
-            if($line -notmatch 'resident hidden probe present valid=true'){continue}
+            if($line -notmatch '\[OWNER-CLOAK\] hidden present'){continue}
             $t=[regex]::Match($line,'captured_at_epoch_ms=(\d+)')
             if($t.Success){
                 $relative=[long]$t.Groups[1].Value-$entry.MarkEpochMs
@@ -1079,6 +1111,8 @@ function Complete-CadenceRowEvidence($entry){
             }
         })
         $entry|Add-Member NoteProperty HiddenProbePresents $hiddenPresents
+        $receipt=@(foreach($line in $snapshot.Lines){if($line -match '\[OWNER-CLOAK\] exact_composed_receipt .*released=true' -and $line -match 'captured_at_epoch_ms=(\d+)'){$at=[long]$Matches[1]-$entry.MarkEpochMs;if($at -ge 0 -and $at -le ($releaseMs+30)){$line}}})
+        $entry|Add-Member NoteProperty ExactComposedReceiptCount $receipt.Count
         $copy=@($results.InputChecks|Where-Object {$_.Stage -eq $entry.Stage -and $_.ActualFileCopy})
         $entry|Add-Member NoteProperty CopyVerified ($copy.Count -eq 1 -and $copy[0].CopySentCount -eq 1 -and $copy[0].SelectionEvidence.SelectedPixels -ge 0.80)
         Write-Host ($entry|ConvertTo-Json -Depth 8 -Compress)
@@ -1091,8 +1125,8 @@ function Test-CadenceRowFailed($entry){
         if(-not $effect -or $cases.Count -ne 1){return $true}
         $ready=if($effect.Retained){
             if($row.DirtyWhileHidden){return $true}
-            $freshWarm=@($row.HiddenProbePresents|Where-Object {$_.RelativeMs -gt -5000})
-            $ageProven=$row.RequestedDwellMs -lt 5000 -or ($env:MTT_RESIDENT_HIDDEN_RENDER_1HZ -eq '1' -and $freshWarm.Count -gt 0)
+            $freshWarm=@($row.HiddenProbePresents|Where-Object {$_.RelativeMs -gt -2000})
+            $ageProven=$env:MTT_RESIDENT_OWNER_CLOAK_DIAG -eq '1' -and $freshWarm.Count -gt 0 -and $row.OwnerCloakSamples -gt 0 -and $row.ExactComposedReceiptCount -eq 1 -and $row.RequestedDwellMs -ge 550
             $row.NativeCompletionCount -eq 0 -and $ageProven -and $row.NativeGateCount -eq 1 -and [math]::Abs($effect.ReleaseMs-$row.GateEnterMs-$effect.ReadyMs) -le 25
         }else{$row.NativeCompletionCount -eq 1 -and $done -and $done.GpuReady -and $done.DwmReady -and $done.Chronological -and $done.ElapsedMs -lt 550}
         $case=$cases[0]
@@ -1105,8 +1139,126 @@ function Test-CadenceRowFailed($entry){
         -not $ready -or $row.PostReleaseFirstContentMs -lt $effect.ReleaseMs -or
         -not $effect -or -not $effect.Motion -or -not $effect.Completed -or -not $effect.Uncloaked -or $effect.EffectMs -ne 250 -or $effect.ReadyMs -ge 550 -or
         @($row.GenuineNewCenteredFrames|Where-Object {$null -ne $_}).Count -lt 1 -or $row.PostReleaseFinalMs -lt $effect.ReleaseMs -or $row.PostReleaseFinalMs -gt ($effect.ReleaseMs+250+[math]::Max(80,3*$case.MedianIntervalMs)) -or
-        $premature -or $moveBad -or $cancelled
+        $premature -or $moveBad -or $cancelled -or @($row.OwnerCloakBadSamples|Where-Object {$_}).Count -ne 0 -or
+        (($row.RequestedDwellMs -lt 550 -or $row.DirtyWhileHidden) -and $row.OwnerCloakSamples -ne 0)
 }
+
+# Independent actual shell/hit-test witness. A separate disposable WinForms
+# process behind the real product is never a replacement for root pixel proof.
+function Read-AccessibleShellNames([IntPtr]$handle) {
+    if($handle -eq [IntPtr]::Zero){return @()}
+    try{
+        $element=[Windows.Automation.AutomationElement]::FromHandle($handle)
+        @($element.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)|ForEach-Object {
+            try{if(-not $_.Current.IsOffscreen -and $_.Current.Name){$_.Current.Name}}catch{}
+        })
+    }catch{ @() }
+}
+function Test-OwnerCloakBehind {
+    $proof=[ordered]@{Error=$null;RootPid=$app.Id;RootHwnd=$appWindow.ToInt64();OwnerCloakActive=$false;FocusLeak=$false;ClickReceived=$false;TypedText=$false;VisibleTaskbar=@();HiddenTaskbar=@();VisibleSwitcher=@();HiddenSwitcher=@();Metrics=@();GPUCounterAvailable=$false}
+    $results['OwnerCloakBehind']=$proof
+    $testDir=New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('BDBeneath-'+[Guid]::NewGuid().ToString('N')))
+    $title='BD Underlying Proof '+$testDir.Name
+    $testState=Join-Path $testDir.FullName 'witness.json'
+    $testScript=Join-Path $testDir.FullName 'witness.ps1'
+    @'
+param([string]$Title,[string]$State,[int]$X,[int]$Y)
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+$f=New-Object Windows.Forms.Form
+$f.Text=$Title;$f.StartPosition='Manual';$f.Location=[Drawing.Point]::new($X,$Y);$f.Size=[Drawing.Size]::new(310,170)
+$b=New-Object Windows.Forms.Button;$b.Text='Underlying button';$b.Location=[Drawing.Point]::new(20,20);$b.Size=[Drawing.Size]::new(210,36)
+$t=New-Object Windows.Forms.TextBox;$t.Location=[Drawing.Point]::new(20,75);$t.Size=[Drawing.Size]::new(220,25)
+$script:clicks=0
+function Store-Witness{ @{Clicks=$script:clicks;Text=$t.Text}|ConvertTo-Json -Compress|Set-Content -LiteralPath $State -Encoding ASCII }
+$b.Add_Click({$script:clicks++;Store-Witness});$t.Add_TextChanged({Store-Witness})
+$f.Controls.Add($b);$f.Controls.Add($t);Store-Witness
+[void]$f.ShowDialog()
+'@ | Set-Content -LiteralPath $testScript -Encoding UTF8
+    $rect=[OpenAnimationCapture]::ClientScreenBounds($appWindow)
+    $process=$null
+    try{
+        $arguments=@('-NoProfile','-Sta','-File',('"{0}"' -f $testScript),'-Title',('"{0}"' -f $title),'-State',('"{0}"' -f $testState),'-X',($rect.Left+80),'-Y',($rect.Top+85))
+        $process=Start-Process powershell.exe -ArgumentList $arguments -PassThru
+        $under=Wait-Until {$h=[OpenAnimationCapture]::Find([uint32]$process.Id,$title,$null,$false);if($h -ne [IntPtr]::Zero){$h}} 'separate real underlying window' 20
+        $element=[Windows.Automation.AutomationElement]::FromHandle($under)
+        $button=$element.FindFirst([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'Underlying button'))
+        $editor=$element.FindFirst([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Edit))
+        if(!$button -or !$editor){throw 'Underlying real controls unavailable.'}
+        $b=$button.Current.BoundingRectangle;$e=$editor.Current.BoundingRectangle
+        $bx=[int]($b.Left+$b.Width/2);$by=[int]($b.Top+$b.Height/2);$tx=[int]($e.Left+$e.Width/2);$ty=[int]($e.Top+$e.Height/2)
+        [OpenAnimationCapture]::Focus($appWindow)
+        $null=Wait-Until {[OpenAnimationCapture]::GetForegroundWindow() -eq $appWindow} 'exact root visible positive shell control' 8
+        if([OpenAnimationCapture]::HitPid($bx,$by) -ne $app.Id){throw 'Underlying control not covered by the prior visible root.'}
+        $bar=[OpenAnimationCapture]::FindWindowW('Shell_TrayWnd',$null)
+        $proof.VisibleTaskbar=@(Read-AccessibleShellNames $bar)
+        [OpenAnimationCapture]::OpenTaskSwitcher()
+        try{
+            Start-Sleep -Milliseconds 700
+            $proof.VisibleSwitcher=@(Read-AccessibleShellNames ([OpenAnimationCapture]::GetForegroundWindow()))
+            [OpenAnimationCapture]::SaveBackground((Join-Path $out.FullName 'owner-visible-switcher.png'),$desktop.Left,$desktop.Top,$desktop.Width,$desktop.Height)
+        }finally{[OpenAnimationCapture]::EscapeTaskSwitcher()}
+        [OpenAnimationCapture]::Focus($appWindow)
+        $null=Wait-Until {[OpenAnimationCapture]::GetForegroundWindow() -eq $appWindow} 'root restored before physical X' 8
+        [OpenAnimationCapture]::QuickClickCaptionX($appWindow)
+        if(-not [OpenAnimationCapture]::WaitRawHiddenHeld($appWindow,[uint32]$app.Id)){throw 'Exact physical X hid no root.'}
+        Start-Sleep -Milliseconds 1800
+        $proof.OwnerCloakActive=[OpenAnimationCapture]::IsWindowVisible($appWindow) -and [OpenAnimationCapture]::OwnerCloak($appWindow) -and [OpenAnimationCapture]::Cloak($appWindow) -eq 1
+        $proof.FocusLeak=[OpenAnimationCapture]::GetForegroundWindow() -eq $appWindow
+        $proof.HiddenTaskbar=@(Read-AccessibleShellNames $bar)
+        [OpenAnimationCapture]::SaveBackground((Join-Path $out.FullName 'owner-beneath-hidden.png'),$desktop.Left,$desktop.Top,$desktop.Width,$desktop.Height)
+        [OpenAnimationCapture]::OpenTaskSwitcher()
+        try{
+            Start-Sleep -Milliseconds 700
+            $proof.HiddenSwitcher=@(Read-AccessibleShellNames ([OpenAnimationCapture]::GetForegroundWindow()))
+            [OpenAnimationCapture]::SaveBackground((Join-Path $out.FullName 'owner-hidden-switcher.png'),$desktop.Left,$desktop.Top,$desktop.Width,$desktop.Height)
+        }finally{[OpenAnimationCapture]::EscapeTaskSwitcher()}
+        Start-Sleep -Milliseconds 200
+        [OpenAnimationCapture]::ClickFixture($bx,$by,[uint32]$process.Id)
+        [OpenAnimationCapture]::ClickFixture($tx,$ty,[uint32]$process.Id)
+        if([OpenAnimationCapture]::Pid([OpenAnimationCapture]::GetForegroundWindow()) -ne $process.Id){throw 'Actual keyboard focus is not the underlying process.'}
+        [Windows.Forms.SendKeys]::SendWait('ownercloakwitness')
+        $clicked=Wait-Until {
+            try{$w=Get-Content -LiteralPath $testState -Raw|ConvertFrom-Json;if($w.Clicks -eq 1 -and $w.Text -ceq 'ownercloakwitness'){$w}}catch{}
+        } 'real click and keyboard delivered behind the product' 8
+        $proof.ClickReceived=$clicked.Clicks -eq 1;$proof.TypedText=$clicked.Text -ceq 'ownercloakwitness'
+        [OpenAnimationCapture]::SaveBackground((Join-Path $out.FullName 'owner-beneath-input.png'),$desktop.Left,$desktop.Top,$desktop.Width,$desktop.Height)
+        $watch=[Diagnostics.Stopwatch]::StartNew()
+        $first=(Get-Process -Id $app.Id)
+        $before=$first.TotalProcessorTime.TotalMilliseconds
+        $initialBytes=$first.PrivateMemorySize64
+        $first.Dispose()
+        # Measure actual static interval, not the busy physical open/close fixture.
+        for($i=0;$i -lt 20;$i++){
+            $proc=Get-Process -Id $app.Id
+            try{
+                $gpu=$null
+                try{
+                    $engines=@((Get-Counter '\GPU Engine(*)\Utilization Percentage' -ErrorAction Stop).CounterSamples|Where-Object {$_.InstanceName -like "pid_$($app.Id)_*"})
+                    if($engines.Count){$gpu=($engines|Measure-Object CookedValue -Sum).Sum;$proof.GPUCounterAvailable=$true}
+                }catch{}
+                $proof.Metrics+=@{Ms=$watch.Elapsed.TotalMilliseconds;CpuMs=$proc.TotalProcessorTime.TotalMilliseconds;PrivateBytes=$proc.PrivateMemorySize64;WorkingSet=$proc.WorkingSet64;GPU=$gpu;OwnerCloak=[OpenAnimationCapture]::OwnerCloak($appWindow);NativeVisible=[OpenAnimationCapture]::IsWindowVisible($appWindow);NativeCloak=[OpenAnimationCapture]::Cloak($appWindow);Foreground=[OpenAnimationCapture]::GetForegroundWindow() -eq $appWindow}
+            }finally{$proc.Dispose()}
+            Start-Sleep -Milliseconds 1000
+        }
+        $last=Get-Process -Id $app.Id
+        try{$proof['CpuOneCorePercent']=100*($last.TotalProcessorTime.TotalMilliseconds-$before)/$watch.Elapsed.TotalMilliseconds;$proof['PrivateDeltaBytes']=$last.PrivateMemorySize64-$initialBytes}finally{$last.Dispose()}
+        $proof['UnderResourceMs']=$watch.Elapsed.TotalMilliseconds
+        $proof.FocusLeak=$proof.FocusLeak -or @($proof.Metrics|Where-Object {$_.Foreground}).Count -gt 0
+        $proof['OwnerCloakAfterInput']=[OpenAnimationCapture]::IsWindowVisible($appWindow) -and [OpenAnimationCapture]::OwnerCloak($appWindow) -and [OpenAnimationCapture]::Cloak($appWindow) -eq 1
+        $proof['VisibleTaskbarPositive']=@($proof.VisibleTaskbar|Where-Object {$_ -match 'BD Explorer'}).Count -gt 0
+        $proof['TaskbarHiddenEntry']=@($proof.HiddenTaskbar|Where-Object {$_ -match 'BD Explorer'}).Count -gt 0
+        $proof['VisibleSwitcherPositive']=@($proof.VisibleSwitcher|Where-Object {$_ -match 'BD Explorer'}).Count -gt 0 -and @($proof.VisibleSwitcher|Where-Object {$_ -like "*$($testDir.Name)*"}).Count -gt 0
+        $proof['HiddenSwitcherUnderlying']=@($proof.HiddenSwitcher|Where-Object {$_ -like "*$($testDir.Name)*"}).Count -gt 0
+        $proof['HiddenSwitcherEntry']=@($proof.HiddenSwitcher|Where-Object {$_ -match 'BD Explorer'}).Count -gt 0
+        $proof['UnexpectedActivationLog']=@([OpenAnimationCapture]::ReadOpeningSnapshot((Join-Path $profile 'logs\diagnostic.log')).Lines|Where-Object {$_ -match '\[OWNER-CLOAK\] unexpected root activation_or_input'}).Count
+    }catch{$proof.Error=$_.Exception.Message}
+    finally{
+        if($process -and -not $process.HasExited){Stop-Process -Id $process.Id -Force}
+        if(Test-Path -LiteralPath $testDir.FullName){Remove-Item -LiteralPath $testDir.FullName -Recurse -Force}
+    }
+    $results|ConvertTo-Json -Depth 12|Set-Content -LiteralPath (Join-Path $out.FullName 'rapid-cadence.json') -Encoding UTF8
+}
+
 function Rapid-CadenceAcceptance {
     $matrix=[Collections.Generic.List[object]]::new()
     $results['RapidCadenceMatrix']=$matrix
@@ -1156,7 +1308,7 @@ function Rapid-CadenceAcceptance {
                 $dirty=$mode -eq 'normal' -and -not $move -and $dwell -eq 1500
                 $dirtyName='A-Warm-Changed-While-Hidden.txt'
                 if($dirty){[IO.File]::WriteAllText((Join-Path $fixture.FullName $dirtyName),'Actual synthetic hidden directory mutation.')}
-                $hiddenSamples=[OpenAnimationCapture]::WaitHeldDwell($appWindow,[uint32]$app.Id,$dwell,$hidden)
+                $hiddenSamples=[OpenAnimationCapture]::WaitHeldDwell($appWindow,[uint32]$app.Id,$dwell,$hidden,($env:MTT_RESIDENT_OWNER_CLOAK_DIAG -eq '1'))
                 $actualDwell=$hidden.Elapsed.TotalMilliseconds
                 $capture.Mark();$launchWatch=[Diagnostics.Stopwatch]::StartNew()
                 $launcher=Start-Process -FilePath $exe -WorkingDirectory (Split-Path $exe) -PassThru
@@ -1201,6 +1353,7 @@ function Rapid-CadenceAcceptance {
             }
         }
     }
+    if($env:MTT_RESIDENT_OWNER_CLOAK_FIXTURE -eq '1'){Test-OwnerCloakBehind}
     $actualStages=@($matrix|ForEach-Object {$_.Stage})
     $roots=@($matrix|ForEach-Object {"$($_.ExactRootPid):$($_.ExactRootHwnd)"}|Select-Object -Unique)
     if($matrix.Count -ne $expectedCount -or $roots.Count -ne 1 -or @($actualStages|Select-Object -Unique).Count -ne $expectedCount -or

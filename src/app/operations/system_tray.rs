@@ -122,10 +122,20 @@ impl ImageViewerApp {
         true
     }
 
+    pub(crate) fn resident_retained_content_dirty(&self) -> bool {
+        #[cfg(feature = "notify-watcher")]
+        if !self.deferred_fs_events.is_empty() || !self.fs_event_receiver.is_empty()
+            || self.watcher_overflow_reload_for.is_some() || self.watcher_overflow_reload_inactive_for.is_some()
+        { return true; }
+        self.is_loading_folder || self.pending_auto_reload.iter().any(Option::is_some)
+            || self.directory_dirty_registry.is_dirty(std::path::Path::new(&self.navigation_state.current_path))
+    }
+
     pub(crate) fn reveal_resident_window_geometry(&mut self, ctx: &egui::Context) {
         if std::mem::take(&mut self.resident_hidden) {
             if let Some(hwnd) = self.native_hwnd {
                 crate::infrastructure::windows::resident_autostart::release_initial_visibility(hwnd);
+                eframe::egui_wgpu::winit::set_root_resident_hidden_paint_hold(false);
             }
             if self.layout.saved_is_maximized {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
@@ -170,8 +180,8 @@ impl ImageViewerApp {
                 // A waiting conflict/cancellation must be accessible, not
                 // trapped behind a hidden viewport or native Argus HWND.
                 if let Some(hwnd) = self.native_hwnd {
-                    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
-                    let hidden = unsafe { !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() };
+                    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+                    let hidden = crate::infrastructure::windows::opening_motion::resident_precompose::native_hidden_or_precomposed(hwnd) || unsafe { IsIconic(hwnd).as_bool() };
                     if hidden {
                         crate::infrastructure::windows::opening_motion::finish(hwnd);
                         self.reveal_resident_window_geometry(ctx);
@@ -195,6 +205,8 @@ impl ImageViewerApp {
             return;
         }
         self.exit_after_file_operations = false;
+        if let Some(hwnd)=self.native_hwnd {crate::infrastructure::windows::opening_motion::resident_precompose::abort(hwnd,"committed_exit");}
+        eframe::egui_wgpu::winit::set_root_resident_hidden_paint_hold(false);
         self.window_exit_committed = true;
         crate::ui::app::lifecycle::begin_committed_exit(self);
         crate::infrastructure::windows::system_tray::session_exit::remember_individual_close();
@@ -316,6 +328,7 @@ impl ImageViewerApp {
         if !self.force_save_preferences() {
             log::warn!("[TRAY] Session could not be flushed before hiding the window");
         }
+        crate::ui::app::opening_motion::schedule_owner_cloak(self,hwnd,ctx);
         self.publish_tray_snapshot(true);
         crate::infrastructure::windows::system_tray::coordinator::tick(hwnd);
         true

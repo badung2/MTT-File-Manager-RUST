@@ -1261,7 +1261,9 @@ impl ImageViewerApp {
             .as_ref()
             .is_some_and(|snapshot| snapshot.is_loading_folder);
 
-        if self.is_in_restore_burst() {
+        if self.resident_hidden && self.native_hwnd.is_some_and(crate::infrastructure::windows::opening_motion::resident_precompose::has_target) {
+            Some("resident-owner-cloak-diagnostic")
+        } else if self.is_in_restore_burst() {
             Some("restore-burst")
         } else if include_activity_grace
             && self.last_user_activity.elapsed() < WORKING_SET_TRIM_ACTIVITY_GRACE

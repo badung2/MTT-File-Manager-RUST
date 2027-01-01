@@ -1841,6 +1841,10 @@ with sqlite3.connect(os.environ["MTT_ARGUS_TEST_STATE"],timeout=2) as db:
         Ensure-Foreground
         $release=[ArgusDesktopProbe]::ClickMainClose($hwnd,$true)
         $null=Assert-ResidentHide $release $hidden $owned.Id
+        if($env:MTT_RESIDENT_OWNER_CLOAK_FIXTURE -eq '1' -and (Read-WorkspacePreference) -ceq 'false'){
+            Start-Sleep -Milliseconds 850
+            if([ArgusDesktopProbe]::IsWindowVisible($hwnd)){throw 'Workspace reset OFF negative control unexpectedly became native-visible after X.'}
+        }
     }
     function Sample-FreshWorkspaceReopen([string]$Stage,[string]$StartupReference,$StartupClient,$StartupMarkerBounds) {
         Ensure-Foreground

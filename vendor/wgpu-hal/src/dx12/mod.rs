@@ -600,6 +600,7 @@ struct SwapChain {
     /// Handle is freed in [`Self::release_resources()`]
     waitable: Option<Foundation::HANDLE>,
     acquired_count: usize,
+    last_present_succeeded: bool,
     present_mode: wgt::PresentMode,
     format: wgt::TextureFormat,
     size: wgt::Extent3d,
@@ -634,6 +635,27 @@ unsafe impl Sync for Surface {}
 impl Surface {
     pub fn swap_chain(&self) -> Option<Dxgi::IDXGISwapChain3> {
         Some(self.swap_chain.read().as_ref()?.raw.clone())
+    }
+
+    /// A retained composition frame can be considered only if DXGI confirms
+    /// the exact most recent successful Present was displayed on this live
+    /// swapchain. Never retain a COM reference or force a compositor flush.
+    pub fn retained_composed_frame(&self) -> bool {
+        if !matches!(&self.target, SurfaceTarget::VisualFromWndHandle { .. }) {
+            return false;
+        }
+        let swap_chain = self.swap_chain.read();
+        let Some(sc) = swap_chain.as_ref().filter(|sc| sc.last_present_succeeded && sc.acquired_count == 0) else {
+            return false;
+        };
+        let mut statistics = Dxgi::DXGI_FRAME_STATISTICS::default();
+        unsafe {
+            sc.raw.GetLastPresentCount().is_ok_and(|count| count != 0
+                && sc.raw.GetFrameStatistics(&mut statistics).is_ok()
+                && statistics.PresentCount == count
+                && statistics.PresentRefreshCount != 0
+                && statistics.SyncQPCTime > 0)
+        }
     }
 
     /// Returns the waitable handle associated with this swap chain, if any.
@@ -1589,6 +1611,7 @@ impl crate::Surface for Surface {
             resources,
             waitable,
             acquired_count: 0,
+            last_present_succeeded: false,
             present_mode: config.present_mode,
             format: config.format,
             size: config.extent,
@@ -1706,9 +1729,10 @@ impl crate::Queue for Queue {
         };
 
         profiling::scope!("IDXGISwapchain3::Present");
-        unsafe { sc.raw.Present(interval, flags) }
-            .ok()
-            .into_device_result("Present")?;
+        let result = unsafe { sc.raw.Present(interval, flags) };
+        // S_OK, not a success status such as DXGI_STATUS_OCCLUDED.
+        sc.last_present_succeeded = result.0 == 0;
+        result.ok().into_device_result("Present")?;
 
         Ok(())
     }

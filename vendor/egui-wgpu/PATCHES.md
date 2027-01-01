@@ -157,3 +157,5 @@ callback. Deferred live resize still records its serial and size using its
 own completion contract. Existing identical-frame skipping, child viewports
 and default presentation remain unchanged. Native compositor motion runs
 independently of the application's render loop.
+
+Owner-cloak diagnostic: root-only retained payload fingerprint and texture epoch, bounded 1 Hz hidden probe, exact DX12 display receipt checked only after matching a normal post-open UI pass. Default co-ordination opt-in off.

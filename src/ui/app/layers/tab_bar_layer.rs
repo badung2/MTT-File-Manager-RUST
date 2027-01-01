@@ -7,7 +7,7 @@ pub(crate) fn render_tab_bar_layer(
     frame: &mut eframe::Frame,
 ) {
     let ctx = root_ui.ctx().clone();
-    crate::ui::tab_bar::detach::sample_pointer(&ctx, app.native_hwnd);
+    if !app.resident_hidden { crate::ui::tab_bar::detach::sample_pointer(&ctx, app.native_hwnd); }
     crate::app::operations::tabs::render_transfer_progress(&ctx);
     egui::Panel::top("tab_bar_panel")
         .show_separator_line(false)

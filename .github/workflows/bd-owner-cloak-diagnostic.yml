@@ -1,0 +1,71 @@
+name: BD Explorer isolated owner-cloak diagnostic
+on:
+  push:
+    branches: [magi/20270101-owner-cloak-diagnostic]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  owner-cloak:
+    name: One application-only diagnostic build and exact binary A/B
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      BD_EXPLORER_EMBEDDED_ARGUS_SHA256: '9495514a9b65b47d75745a559a534586778f04a621d057ac6b96060af8831344'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18381679697'
+          path: tested-release
+          run-id: 53088596544
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18382378158'
+          path: installer-output
+          run-id: 53088596544
+          github-token: ${{ github.token }}
+      - name: Pinned Rust and MSVC, exact existing PDFium binary
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.99.0-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          rustup run 1.99.0-x86_64-pc-windows-msvc rustc -Vv
+          if ($LASTEXITCODE) { throw 'Rust toolchain unavailable' }
+          "CARGO_ENCODED_RUSTFLAGS=-Lnative=$env:GITHUB_WORKSPACE" >> $env:GITHUB_ENV
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio C++ toolchain absent' }
+          $devcmd = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          $command = 'call "{0}" -no_logo -arch=x64 -host_arch=x64 && set' -f $devcmd
+          $vars = & cmd.exe /c $command
+          if ($LASTEXITCODE) { throw 'VsDevCmd failed' }
+          $vars | Where-Object { $_ -match '^(LIB|INCLUDE)=' } | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          if (-not ($vars -match '^LIB=') -or -not ($vars -match '^INCLUDE=')) { throw 'MSVC environment incomplete' }
+          $pdf=@(Get-ChildItem -LiteralPath tested-release -Recurse -File -Filter pdfium.dll)
+          if($pdf.Count -ne 1 -or (Get-FileHash -LiteralPath $pdf[0].FullName).Hash -ne '1E87882FD4E480FC1CED12D6FB5C1B39F0D920F00A228832422CC8BBC128CB8F'){throw 'Immutable PDFium digest mismatch'}
+          "PDFIUM_DYNAMIC_LIB_PATH=$($pdf[0].Directory.FullName)" >> $env:GITHUB_ENV
+      - name: Build one opted-in application diagnostic only
+        shell: pwsh
+        run: |
+          cargo +1.99.0-x86_64-pc-windows-msvc build --locked --bin mtt-file-manager --features argus-experiment --release --jobs 4 --color never
+          if($LASTEXITCODE){throw "Single approved diagnostic build failed ($LASTEXITCODE); no retry"}
+      - name: Actual same-binary ordinary X/reopen A/B, shell and negative controls
+        shell: powershell
+        run: '& ./.github/scripts/bd-owner-cloak-diagnostic.ps1'
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: BD-Explorer-Owner-Cloak-Diagnostic-Evidence
+          path: |
+            owner-cloak-proof/
+            opening-animation-proof/
+            ${{ runner.temp }}/mtt-argus-actual-shots/
+          if-no-files-found: warn
+          retention-days: 7

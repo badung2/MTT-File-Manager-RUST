@@ -3,6 +3,8 @@
 //! fade separately from their parent. A short native cloak holds an eligible
 //! resident root only until its real queued rendering and DWM work completes.
 
+pub(crate) mod resident_precompose;
+
 use windows::core::BOOL;
 use std::{cell::{Cell, RefCell}, sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering}}, time::{Duration, Instant}};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -158,6 +160,7 @@ pub(crate) fn active(hwnd: HWND) -> bool {
 }
 
 pub(crate) fn finish(hwnd: HWND) {
+    resident_precompose::abort(hwnd,"opening_finished");
     if let Some(pending) = take_pending(hwnd) { release_cloak(&pending); }
     finish_visual(hwnd);
 }
@@ -190,6 +193,7 @@ struct Pending {
     submitted: Option<Submitted>,
     previous_foreground: HWND,
     last_input: Option<u32>,
+    retained: Option<resident_precompose::WarmFrame>,
 }
 
 impl Pending {
@@ -237,6 +241,7 @@ pub(crate) fn remember_hidden(hwnd: HWND, eligible: bool, expect_maximized: bool
 /// gate even with system motion disabled, not an animation delay. Reuse the
 /// same DWM cloak as cold startup, only for this eligible hidden root.
 pub(crate) fn prepare_resident(hwnd: HWND) {
+    let (precloaked, retained) = resident_precompose::take_for_open(hwnd);
     let target = RESIDENT.with(|state| {
         let state = state.borrow();
         if state.pending.is_some() { return Err("pending"); }
@@ -246,24 +251,30 @@ pub(crate) fn prepare_resident(hwnd: HWND) {
     let target = match target {
         Ok(target) => target,
         Err(reason) => {
+            if precloaked && !resident_precompose::discard_open(hwnd) {
+                RESIDENT.with(|state| state.borrow_mut().uncloak_retry = Some(hwnd));
+            }
             log::info!("[OPENING] resident prepare skipped reason={reason}");
             return;
         }
     };
     let reason = if WORKER_BUSY.load(Ordering::Acquire) { Some("worker_busy") }
-        else if unsafe { IsWindowVisible(hwnd).as_bool() } { Some("already_visible") }
+        else if !precloaked && unsafe { IsWindowVisible(hwnd).as_bool() } { Some("already_visible") }
         else if unsafe { IsIconic(hwnd).as_bool() } { Some("iconic") }
         else if !supports(hwnd) { Some("unsupported_visual") }
         else if independent_surface_visible(hwnd) { Some("independent_surface") }
         else { None };
     if let Some(reason) = reason {
+        if precloaked && !resident_precompose::discard_open(hwnd) {
+                RESIDENT.with(|state| state.borrow_mut().uncloak_retry = Some(hwnd));
+            }
         log::info!("[OPENING] resident prepare skipped reason={reason}");
         return;
     }
     let since = Instant::now();
     let previous_foreground = unsafe { GetForegroundWindow() };
     let last_input = last_input_tick();
-    if !super::window_cloak::set_window_cloaked(hwnd, true) {
+    if !precloaked && !super::window_cloak::set_window_cloaked(hwnd, true) {
         log::info!("[OPENING] resident prepare skipped reason=cloak_failed");
         return;
     }
@@ -271,7 +282,7 @@ pub(crate) fn prepare_resident(hwnd: HWND) {
         let mut state = state.borrow_mut();
         state.generation = state.generation.wrapping_add(1).max(1);
         state.pending = Some(Pending { target, generation: state.generation, since, after_serial: None,
-            submitted: None, previous_foreground, last_input });
+            submitted: None, previous_foreground, last_input, retained });
     });
     // Fail open on timer failure, before the ordinary native ShowWindow.
     if unsafe { SetTimer(Some(hwnd), TIMEOUT_TIMER_ID, MAX_REVEAL_WAIT.as_millis() as u32, None) } == 0 {
@@ -294,9 +305,50 @@ pub(crate) fn arm_resident(hwnd: HWND) -> bool {
     });
     if armed {
         eframe::egui_wgpu::winit::set_root_present_hook(Some(on_root_present));
+        let retained = RESIDENT.with(|state|state.borrow().pending.as_ref().is_some_and(|p|p.retained.is_some()));
+        if retained { eframe::egui_wgpu::winit::set_root_reuse_hook(Some(on_precomposed_reuse)); }
         eframe::egui_wgpu::winit::invalidate_presented_frames();
     }
     armed
+}
+
+/// Only an actual normal post-open UI pass can reuse a precomposed root.
+/// It must match the exact last hidden frame and DXGI's display receipt.
+pub(crate) fn retained_content_pending(hwnd: HWND) -> bool {
+    RESIDENT.with(|state|state.borrow().pending.as_ref().is_some_and(|p|p.target.hwnd==hwnd&&p.retained.is_some()))
+}
+pub(crate) fn retained_listing_matches(hwnd:HWND,listing:(u64,usize))->bool {
+    RESIDENT.with(|state|state.borrow().pending.as_ref().filter(|p|p.target.hwnd==hwnd).and_then(|p|p.retained).is_some_and(|frame|frame.matches_listing(listing)))
+}
+pub(crate) fn note_hidden_probe_content_change(hwnd: HWND) {
+    resident_precompose::abort(hwnd,"known_content_change");
+}
+pub(crate) fn invalidate_dirty_retained_content(hwnd: HWND) {
+    if !retained_content_pending(hwnd) {return;}
+    RESIDENT.with(|state|if let Some(p)=state.borrow_mut().pending.as_mut(){p.retained=None;});
+    eframe::egui_wgpu::winit::set_root_reuse_hook(None);
+    log::info!("[OPENING] resident retained fallback reason=known_pending_content_change");
+}
+fn on_precomposed_reuse(serial:u64,size:[u32;2],receipt:&'static str) {
+    if receipt!="composed" {
+        log::info!("[OPENING] resident retained fallback reason={receipt}");return;
+    }
+    let pending=RESIDENT.with(|state|state.borrow().pending.clone());
+    let Some(pending)=pending.filter(|p|p.submitted.is_none()&&!p.expired(Instant::now())) else {return;};
+    let hwnd=pending.target.hwnd;
+    let Some(frame)=pending.retained else {return;};
+    if !resident_precompose::owner_cloaked(hwnd)||pending.after_serial!=Some(serial)||!frame.matches(hwnd,serial,size)
+        ||!at_final_client(pending.target,size)||independent_surface_visible(hwnd) {
+        log::info!("[OPENING] resident retained fallback reason=geometry_or_serial_changed");return;
+    }
+    // A failure to commit the 250ms motion is not evidence of readiness.
+    if !system_animation_enabled()||!start(hwnd) {return;}
+    let Some(pending)=take_pending(hwnd) else {finish_visual(hwnd);return;};
+    let released=release_cloak(&pending);
+    if !released { finish_visual(hwnd); }
+    log::info!("[OPENING] resident compositor_motion={} completed=true uncloak={released} ready_ms={} effect_ms={} retained=true",
+        released,pending.since.elapsed().as_millis(),if released {eframe::wgpu::hal::dx12::OPENING_ANIMATION_MILLISECONDS}else{0});
+    log::info!("[OWNER-CLOAK] exact_composed_receipt serial={serial} released={released}");
 }
 
 fn at_final_client(target: HiddenTarget, presented: [u32; 2]) -> bool {
@@ -415,6 +467,7 @@ fn take_pending(hwnd: HWND) -> Option<Pending> {
     if let Some(pending) = &pending {
         if let Some(frame) = &pending.submitted { frame.status.store(CANCELLED, Ordering::Release); }
         eframe::egui_wgpu::winit::set_root_present_hook(None);
+        eframe::egui_wgpu::winit::set_root_reuse_hook(None);
         unsafe { let _ = KillTimer(Some(hwnd), TIMEOUT_TIMER_ID); }
     }
     pending
@@ -463,6 +516,7 @@ pub(crate) fn handle_timeout(hwnd: HWND) {
 }
 
 pub(crate) fn forget(hwnd: HWND) {
+    resident_precompose::forget(hwnd);
     finish(hwnd);
     RESIDENT.with(|state| {
         let mut state = state.borrow_mut();
@@ -488,7 +542,7 @@ mod tests {
     #[test]
     fn resident_open_does_not_accept_the_old_frame_or_a_frame_before_arming() {
         let mut p = Pending { target: HiddenTarget { hwnd: HWND::default(), expect_maximized: false },
-            generation: 3, since: Instant::now(), after_serial: None, submitted: None, previous_foreground: HWND::default(), last_input: None };
+            generation: 3, since: Instant::now(), after_serial: None, submitted: None, previous_foreground: HWND::default(), last_input: None, retained:None };
         assert!(!p.fresh(8));
         p.after_serial = Some(8);
         assert!(!p.fresh(7));
@@ -500,7 +554,7 @@ mod tests {
         let hwnd = HWND(1 as *mut _);
         let now = Instant::now();
         let mut p = Pending { target: HiddenTarget { hwnd, expect_maximized: false },
-            generation: 9, since: now, after_serial: Some(3), submitted: None, previous_foreground: HWND::default(), last_input: None };
+            generation: 9, since: now, after_serial: Some(3), submitted: None, previous_foreground: HWND::default(), last_input: None, retained:None };
         assert!(!p.accepts_ready(hwnd, 9));
         let status = Arc::new(AtomicU8::new(0));
         p.submitted = Some(Submitted { serial: 4, size: [800,600], status: Arc::clone(&status) });

@@ -124,7 +124,7 @@ pub(crate) fn tick(hwnd: HWND) {
     if !ready(hwnd) || unsafe { !GetPropW(hwnd, w!("MTT.FileManager.Exiting")).is_invalid() } {
         return;
     }
-    if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool() } {
+    if !super::super::opening_motion::resident_precompose::native_hidden_or_precomposed(hwnd) {
         mark_visible();
     }
     let owner = STATE.with(|s| {

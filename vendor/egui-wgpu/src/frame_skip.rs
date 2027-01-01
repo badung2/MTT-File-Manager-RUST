@@ -16,6 +16,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static SKIP_ENABLED: AtomicBool = AtomicBool::new(false);
 /// Bumped whenever the OS may have discarded or invalidated presented content.
 static PRESENT_EPOCH: AtomicU64 = AtomicU64::new(0);
+static TEXTURE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn invalidate_texture_content() {
+    TEXTURE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    invalidate_presented_frames();
+}
+
+pub(crate) fn texture_epoch() -> u64 {
+    TEXTURE_EPOCH.load(Ordering::Acquire)
+}
 
 /// Opts this process into skipping identical frames.
 ///
@@ -79,6 +89,55 @@ pub(crate) fn frame_signature(
         }
     }
     Some(hasher.finish())
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+pub(crate) struct FrameDiagnostic {
+    primitives: usize, meshes: usize, callbacks: usize, vertices: usize, indices: usize,
+    clip: u64, texture: u64, index: u64, xy: u64, uv: u64, color: u64, header: u64,
+}
+#[cfg(target_os = "windows")]
+impl FrameDiagnostic {
+    pub(crate) fn capture(size: [u32;2], ppp: f32, clear: [f32;4], primitives: &[epaint::ClippedPrimitive]) -> Option<Self> {
+        if !std::env::var("MTT_RESIDENT_FRAME_DIAGNOSTIC").is_ok_and(|value|value=="1") { return None; }
+        let seeds=ahash::RandomState::with_seeds(4,9,17,33);
+        let mut clip=seeds.build_hasher(); let mut texture=seeds.build_hasher();
+        let mut index=seeds.build_hasher(); let mut xy=seeds.build_hasher();
+        let mut uv=seeds.build_hasher(); let mut color=seeds.build_hasher(); let mut header=seeds.build_hasher();
+        size.hash(&mut header);ppp.to_bits().hash(&mut header);
+        for c in clear { c.to_bits().hash(&mut header); }
+        let(mut meshes,mut callbacks,mut vertices,mut indices)=(0,0,0,0);
+        for primitive in primitives {
+            for v in [primitive.clip_rect.min.x, primitive.clip_rect.min.y, primitive.clip_rect.max.x, primitive.clip_rect.max.y] {
+                v.to_bits().hash(&mut clip);
+            }
+            match &primitive.primitive {
+                epaint::Primitive::Mesh(mesh)=>{
+                    meshes+=1;vertices+=mesh.vertices.len();indices+=mesh.indices.len();
+                    mesh.texture_id.hash(&mut texture);
+                    mesh.indices.len().hash(&mut index);index.write(bytemuck::cast_slice(&mesh.indices));
+                    mesh.vertices.len().hash(&mut xy);mesh.vertices.len().hash(&mut uv);mesh.vertices.len().hash(&mut color);
+                    for v in &mesh.vertices {
+                        v.pos.x.to_bits().hash(&mut xy);v.pos.y.to_bits().hash(&mut xy);
+                        v.uv.x.to_bits().hash(&mut uv);v.uv.y.to_bits().hash(&mut uv);
+                        v.color.to_array().hash(&mut color);
+                    }
+                }
+                epaint::Primitive::Callback(_)=>callbacks+=1,
+            }
+        }
+        Some(Self{primitives:primitives.len(),meshes,callbacks,vertices,indices,clip:clip.finish(),texture:texture.finish(),index:index.finish(),xy:xy.finish(),uv:uv.finish(),color:color.finish(),header:header.finish()})
+    }
+    pub(crate) fn compare(old:Option<Self>,new:Option<Self>,old_hash:bool,new_hash:bool) {
+        if old.is_none() && new.is_none() {return;}
+        match (old,new) {
+            (Some(a),Some(b))=>log::info!("[OPENING] resident signature diagnostic previous_hash={} current_hash={} previous_primitives={} current_primitives={} previous_meshes={} current_meshes={} previous_callbacks={} current_callbacks={} previous_vertices={} current_vertices={} previous_indices={} current_indices={} same_clip={} same_texture={} same_index={} same_xy={} same_uv={} same_color={} same_header={}",
+                old_hash,new_hash,a.primitives,b.primitives,a.meshes,b.meshes,a.callbacks,b.callbacks,a.vertices,b.vertices,a.indices,b.indices,
+                a.clip==b.clip,a.texture==b.texture,a.index==b.index,a.xy==b.xy,a.uv==b.uv,a.color==b.color,a.header==b.header),
+            (a,b)=>log::info!("[OPENING] resident signature diagnostic previous_hash={} current_hash={} previous_diagnostic={} current_diagnostic={} previous_callbacks={} current_callbacks={}",old_hash,new_hash,a.is_some(),b.is_some(),a.map_or(0,|x|x.callbacks),b.map_or(0,|x|x.callbacks)),
+        }
+    }
 }
 
 /// Whether a frame can reuse what is already on screen.

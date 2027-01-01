@@ -41,6 +41,8 @@ pub mod winit;
 #[cfg(feature = "winit")]
 mod frame_skip;
 mod present_record;
+#[cfg(target_os = "windows")]
+mod resident_hidden_probe;
 
 use std::sync::Arc;
 
