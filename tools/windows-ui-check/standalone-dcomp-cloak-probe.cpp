@@ -6,6 +6,7 @@
 #include <dwmapi.h>
 #include <dcomp.h>
 #include <d3d12.h>
+#include <d3d12sdklayers.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <psapi.h>
@@ -123,7 +124,7 @@ struct Renderer{
  bool warp=false;int swapEffect=(int)DXGI_SWAP_EFFECT_FLIP_DISCARD;
  explicit Renderer(HWND hwnd){
   Check(CreateDXGIFactory2(0,IID_PPV_ARGS(&factory)),"factory");
-  for(UINT i=0;;++i){ComPtr<IDXGIAdapter1>a;if(factory->EnumAdapters1(i,&a)==DXGI_ERROR_NOT_FOUND)break;DXGI_ADAPTER_DESC1 d{};a->GetDesc1(&d);if(d.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)continue;if(SUCCEEDED(D3D12CreateDevice(a.Get(),D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&dev)))){adapter=a;break;}}
+  for(UINT i=0;;++i){ComPtr<IDXGIAdapter1>a;if(factory->EnumAdapters1(i,&a)==DXGI_ERROR_NOT_FOUND)break;DXGI_ADAPTER_DESC1 d{};a->GetDesc1(&d);if((d.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)||std::wstring(d.Description).find(L"Microsoft Basic Render Driver")!=std::wstring::npos)continue;if(SUCCEEDED(D3D12CreateDevice(a.Get(),D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&dev)))){adapter=a;break;}}
   if(!dev){ComPtr<IDXGIAdapter>a;Check(factory->EnumWarpAdapter(IID_PPV_ARGS(&a)),"WARP adapter");Check(a.As(&adapter),"WARP adapter1");Check(D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&dev)),"WARP device");warp=true;}
   adapter.As(&adapter3);DXGI_ADAPTER_DESC1 ad{};adapter->GetDesc1(&ad);std::wcout<<L"Adapter: "<<ad.Description<<L", WARP="<<warp<<std::endl;
   D3D12_COMMAND_QUEUE_DESC q{};q.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;Check(dev->CreateCommandQueue(&q,IID_PPV_ARGS(&render)),"render queue");Check(dev->CreateCommandQueue(&q,IID_PPV_ARGS(&present)),"present queue");
@@ -153,9 +154,20 @@ struct Renderer{
   D3D12_RECT r[4]={{0,0,W/2,H/2},{W/2,0,W,H/2},{0,H/2,W/2,H},{W/2,H/2,W,H}};
   for(int k=0;k<4;++k){const Color c=Patterns[p][k];float rgba[4]={(float)c.r/255,(float)c.g/255,(float)c.b/255,1};list->ClearRenderTargetView(h,rgba,1,&r[k]);}
   std::swap(b.Transition.StateBefore,b.Transition.StateAfter);list->ResourceBarrier(1,&b);Check(list->Close(),"close list");
-  auto t=Clock::now();ID3D12CommandList* ls[]={list.Get()};render->ExecuteCommandLists(1,ls);double sub=Ms(t);
-  auto pt=Clock::now();HRESULT hr=chain->Present(1,0);double pm=Ms(pt);Check(hr,"Present");
-  ++serial;Check(render->Signal(f1.Get(),serial),"render signal");Check(present->Signal(f2.Get(),serial),"present signal");
+  auto t=Clock::now();ID3D12CommandList* ls[]={list.Get()};render->ExecuteCommandLists(1,ls);
+  ++serial;Check(render->Signal(f1.Get(),serial),"render signal");
+  // The standalone two-queue renderer orders its render queue explicitly
+  // before the presentation queue; no implicit cross-queue race.
+  Check(present->Wait(f1.Get(),serial),"present queue wait");
+  double sub=Ms(t);
+  auto pt=Clock::now();HRESULT hr=chain->Present(1,0);double pm=Ms(pt);
+  if(FAILED(hr)){
+    HRESULT removed=dev->GetDeviceRemovedReason();
+    std::cerr<<"Present failed HRESULT 0x"<<std::hex<<(unsigned)hr<<" device reason 0x"<<(unsigned)removed<<std::dec<<std::endl;
+    ComPtr<ID3D12InfoQueue> info;if(SUCCEEDED(dev.As(&info))){auto n=info->GetNumStoredMessagesAllowedByRetrievalFilter();for(UINT64 k=(n>20?n-20:0);k<n;++k){SIZE_T bytes=0;if(FAILED(info->GetMessage(k,nullptr,&bytes)))continue;std::vector<char> mem(bytes);auto m=reinterpret_cast<D3D12_MESSAGE*>(mem.data());if(SUCCEEDED(info->GetMessage(k,m,&bytes)))std::cerr<<"D3D12 diagnostic "<<m->pDescription<<"\n";}}
+    Check(hr,"Present");
+  }
+  Check(present->Signal(f2.Get(),serial),"present signal");
   auto gt=Clock::now();bool ok=Wait(f1.Get(),serial)&&Wait(f2.Get(),serial);double gm=Ms(gt);
   UINT count=0;chain->GetLastPresentCount(&count);DXGI_FRAME_STATISTICS st{};HRESULT shr=chain->GetFrameStatistics(&st);
   if(!ok)throw std::runtime_error("GPU fence deadline");
@@ -232,6 +244,7 @@ int main(){
   wchar_t buf[8]{};CheckBool(GetEnvironmentVariableW(L"GITHUB_ACTIONS",buf,8)>0&&std::wstring(buf)==L"true","Disposable Actions only");
   CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);timeBeginPeriod(1);
   BOOL active=FALSE;Check(DwmIsCompositionEnabled(&active),"DWM status");CheckBool(active,"DWM unavailable");
+  wchar_t db[8]{};if(GetEnvironmentVariableW(L"BD_DCOMP_DEBUG",db,8)>0&&std::wstring(db)==L"1"){ComPtr<ID3D12Debug> debug;if(SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))){debug->EnableDebugLayer();std::cout<<"Explicit SDK debug layer enabled\n";}else std::cout<<"SDK debug layer unavailable\n";}
   HINSTANCE mod=GetModuleHandleW(nullptr);WNDCLASSEXW wc{};wc.cbSize=sizeof(wc);wc.hInstance=mod;wc.lpfnWndProc=WndProc;wc.hCursor=LoadCursor(nullptr,IDC_ARROW);wc.lpszClassName=L"BDCompNativeProbe";CheckBool(RegisterClassExW(&wc)!=0,"RegisterClass");
   RECT work{};CheckBool(SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0)!=0,"work area");CheckBool(work.right-work.left>W+100&&work.bottom-work.top>H+110,"desktop too small");
   int x=work.left+(work.right-work.left-W)/2,y=work.top+(work.bottom-work.top-H)/2;
